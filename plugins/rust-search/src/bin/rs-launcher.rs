@@ -116,6 +116,8 @@ const F_HINT: usize = 4;
 struct St {
     scale: f32,
     round_with_region: bool, // DWM could not round the corners (Windows 10): clip with a region instead
+    own: bool, // winrust-rt: WinRust's own blur is painted under the card
+    peak: u8,  // the card's alpha when fully shown: 255, less under Windows' see-through glass
     fonts: [isize; 5],
     text: Vec<u16>,
     results: Vec<String>,
@@ -226,7 +228,32 @@ unsafe fn start_anim(h: HWND) {
     SetTimer(h, T_ANIM, 15, None);
 }
 
+/// winrust-rt: the card's glass, like the bar's panels: WinRust's own blur painted under it (at its resting place), or
+/// Windows' blur behind it. Under Windows' see-through kinds the card is drawn per pixel (glass.rs Canvas: text and icons
+/// stay solid, only the background lets the blur through; its fade is then in the picture), else it stays the layered
+/// window its fade uses. On every open and on the style message.
+unsafe fn reglass(h: HWND) {
+    let pp = winrust_common::glass::per_pixel_now();
+    winrust_common::glass::per_pixel(h, pp); // back to layered when it was per pixel: popup() below sets its alpha
+    let own = if pp {
+        winrust_common::glass::apply(h, pal().bg);
+        false
+    } else {
+        winrust_common::glass::popup(h, pal().bg)
+    };
+    let peak = winrust_common::glass::panel_alpha();
+    st(|s| (s.own, s.peak) = (own, peak));
+}
+
+/// winrust-rt: where the card rests on the screen, as tall as it can get: its blur is made once for that place.
+fn rest_rect(s: &St) -> RECT {
+    let p = |v: i32| (v as f32 * s.scale).round() as i32;
+    let tall = p(INPUT_H + PAD + MAX_ROWS as i32 * ROW_H + FOOT_H).max(p(INPUT_H + PAD + PANEL_H)).max(s.th.ceil() as i32).max(s.height.ceil() as i32);
+    RECT { left: s.x, top: s.y, right: s.x + (W as f32 * s.scale) as i32, bottom: s.y + tall }
+}
+
 unsafe fn show(h: HWND, run: bool) {
+    reglass(h);
     load_mods(h);
     if run {
         let p = run::programs(); // a few thousand names, ~10 ms: fresh on every open, so new installs show up
@@ -257,7 +284,17 @@ unsafe fn show(h: HWND, run: bool) {
         (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 0.0, 1.0, 16.0 * s.scale, x, y, None);
     });
     let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
-    SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA);
+    if IsWindowVisible(h) == 0 {
+        // winrust-rt: WinRust's live blur: what is behind the card's resting place (other WinRust windows too), captured
+        // while it is not on screen (it would be in its own capture); the copy of the last open is dropped for it
+        if winrust_common::glass::effective() == winrust_common::glass::Glass::Live {
+            winrust_common::backdrop::forget(h);
+            winrust_common::glass::live_pin(h, st(|s| rest_rect(s)));
+        }
+    }
+    if !winrust_common::glass::is_per_pixel(h) {
+        SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA); // per pixel the first paint is at alpha 0 instead
+    }
     SetWindowPos(h, HWND_TOPMOST, x, y + slide, w, hgt, SWP_SHOWWINDOW);
     winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     SetTimer(h, T_CARET, 530, None);
@@ -279,7 +316,7 @@ fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
 }
 
 unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
+    let (alpha, peak, x, y, w, hgt, moving, gone, region) = st(|s| {
         let now = Instant::now();
         let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
         s.last = Some(now);
@@ -291,9 +328,11 @@ unsafe fn step(h: HWND) {
         ease(&mut s.slide, 0.0, k, 0.6, &mut moving);
         ease(&mut s.sel_f, want_row, ks, 0.01, &mut moving);
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (s.alpha, s.peak, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
     });
-    SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+    if !winrust_common::glass::is_per_pixel(h) {
+        SetLayeredWindowAttributes(h, 0, (alpha * peak as f32).round() as u8, LWA_ALPHA); // per pixel: render() fades
+    }
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
     SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
     if region {
@@ -368,6 +407,10 @@ unsafe fn open(h: HWND, reveal: bool) {
 /// (#255): folders go to rust-explorer, the rest off the UI thread.
 fn open_path(p: String) {
     use windows_sys::Win32::{System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx}, UI::Shell::{SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW}};
+    // winrust-rt: a file a Store app opens (a picture in Photos) needs Explorer as the shell for that app's window
+    if winrust_common::launch::store(&p) {
+        return;
+    }
     std::thread::spawn(move || unsafe {
         if let Some(rx) = winrust_common::file_manager().filter(|_| std::path::Path::new(&p).is_dir())
             && std::process::Command::new(rx).arg(&p).spawn().is_ok()
@@ -401,6 +444,11 @@ unsafe fn start_cmd(line: &str, admin: bool) -> bool {
     use windows_sys::Win32::UI::Shell::{SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, ShellExecuteExW};
     let (file, args) = run::split_cmd(&run::expand(line), |p| std::path::Path::new(p).exists());
     let (file, args) = run::control_applet(file, args);
+    // winrust-rt: Settings pages, Store apps and the addresses they handle (ms-settings:, shell:AppsFolder\<app id>,
+    // ms-windows-store:) open only with Explorer as the shell: the shared launcher lends it for that time
+    if !admin && args.is_empty() && winrust_common::launch::store(&file) {
+        return true;
+    }
     let (verb, file_w, args_w, dir_w) = (wide(if admin { "runas" } else { "open" }), wide(&file), wide(&args), wide(&std::env::var("USERPROFILE").unwrap_or_default()));
     let mut ei: SHELLEXECUTEINFOW = zeroed();
     ei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -769,12 +817,10 @@ unsafe fn apply_style(main: HWND) {
             DeleteObject(f as _);
         }
     }
-    // Windows 11: rounded corners (square in the terminal and tiling styles), dark frame, border colour. Windows 10 rejects the corner attribute.
+    // Windows 11: themed frame (rounded corners stay square in the terminal/tiling styles).
     let square = style().square();
-    let (round, dark, border) = (if square { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
-    let hr = DwmSetWindowAttribute(main, 33, &round as *const _ as _, 4);
-    DwmSetWindowAttribute(main, 20, &dark as *const _ as _, 4);
-    DwmSetWindowAttribute(main, 34, &border as *const _ as _, 4);
+    unsafe { winrust_common::frame::set(main) };
+    let hr = unsafe { DwmSetWindowAttribute(main, 33, &(if square { 1i32 } else { 2i32 }) as *const _ as _, 4) };
     st(|s| s.round_with_region = hr != 0 && !square);
     if square {
         SetWindowRgn(main, null_mut(), 1);
@@ -785,6 +831,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     if m == winrust_common::style::msg() {
         winrust_common::style::reload();
         apply_style(h);
+        reglass(h);
+        if IsWindowVisible(h) != 0 {
+            start_anim(h); // the next frame sets the card's alpha again (the glass may have changed it)
+        }
         InvalidateRect(h, null(), 0);
         return 0;
     }
@@ -1029,6 +1079,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             paint(h);
             0
         }
+        WM_PRINTCLIENT => {
+            render(h, wp as HDC); // winrust-rt: PrintWindow (pictures of the card) gets the same drawing
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -1133,15 +1187,48 @@ fn menu_hit(x: i32, y: i32) -> Option<Option<usize>> {
     })
 }
 
+/// The right-click menu of a result: the shared WinRust menu (winrust_common::menu, the same look as in the file manager
+/// and on the desktop) with our actions on top and the shell's own menu for the file below (the apps' entries, Open with,
+/// Send to, Properties...), minus the shell's twins of ours. The card stays open while the menu is up.
 unsafe fn open_menu(h: HWND, row: usize, x: i32, y: i32) {
-    st(|s| {
-        if let Some(path) = s.results.get(row).cloned() {
-            s.sel = row;
-            s.menu = Some(MenuSt { x, y, hot: 0, path });
-            s.th = target_height(s); // room for the menu even under a single result
+    use winrust_common::menu::{self as wm, At, Menu, Pick, Shell};
+    let Some(path) = st(|s| s.results.get(row).cloned()) else { return };
+    st(|s| s.sel = row);
+    InvalidateRect(h, null(), 0);
+    let pinned = start_pinned(&path);
+    let glyphs = ["\u{E8E5}", "\u{E7EF}", "\u{E838}", if pinned { "\u{E77A}" } else { "\u{E718}" }, "\u{E8AC}", "\u{E74D}", "\u{E74D}"];
+    let mut m = Menu::new();
+    for (i, label) in menu_labels().iter().enumerate() {
+        let label = if i == 3 && pinned { winrust_common::t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { label };
+        if i == 5 {
+            m.sep();
         }
-    });
-    start_anim(h);
+        let it = m.item(i as u32 + 1, glyphs[i], label);
+        if i == 0 {
+            it.bold();
+        }
+        if i == menu_len() - 1 {
+            it.danger();
+        }
+    }
+    if let Some(sh) = Shell::items(h, &[path.as_str()]) {
+        m.sep();
+        m.shell(sh);
+        m.hide_verbs(&["open", "runas", "opencontaining", "rename", "delete"]); // ours above do these
+    }
+    let mut pt = POINT { x, y };
+    ClientToScreen(h, &mut pt);
+    st(|s| s.busy = true); // a shell dialog may take the focus: the card must not close under the menu
+    let pick = wm::popup(h, m, At::Point(pt.x, pt.y));
+    st(|s| s.busy = false);
+    match pick {
+        Pick::Item(id) if id >= 1 => {
+            st(|s| s.menu = Some(MenuSt { x, y, hot: 0, path })); // what run_menu acts on
+            run_menu(h, id as usize - 1);
+        }
+        Pick::Ran(_) => hide(h), // a shell command ran (Properties, an app's entry): the card gets out of its way
+        _ => {}
+    }
 }
 
 unsafe fn close_menu(h: HWND) {
@@ -1506,6 +1593,10 @@ struct View {
     menu_pinned: bool, // the menu's file is already in Start: item 3 reads "Remove from Start"
     purge: Option<PView>,
     run: bool,
+    own: bool,  // winrust-rt: WinRust's own blur goes under the card
+    rest: RECT, // where the card rests on the screen, as tall as it can get (its blur is made once per place)
+    glassed: bool, // the blur (or per-pixel glass) is already under it: no background fill
+    fade: u8,   // the card's fade now (0..255): per pixel it is painted into the picture
 }
 
 /// What the purge panel shows, snapshotted for one paint.
@@ -1594,9 +1685,13 @@ unsafe fn draw_purge(dc: HDC, w: i32, v: &View, pv: &PView) {
         let (rad, l, t, bw, bh) = (8.0 * s, *l as f32, *t as f32, (*r - *l) as f32, (*b - *t) as f32);
         if *danger {
             // the destructive button stays an outline until it is the chosen one
-            round_rect(g, l, t, bw, bh, rad, DANGER);
-            if !*hot {
-                round_rect(g, l + 1.5 * s, t + 1.5 * s, bw - 3.0 * s, bh - 3.0 * s, rad - 1.5 * s, c_bg());
+            if v.glassed && !*hot {
+                round_ring(g, l, t, bw, bh, rad, 1.5 * s, DANGER); // winrust-rt: the glass shows inside
+            } else {
+                round_rect(g, l, t, bw, bh, rad, DANGER);
+                if !*hot {
+                    round_rect(g, l + 1.5 * s, t + 1.5 * s, bw - 3.0 * s, bh - 3.0 * s, rad - 1.5 * s, c_bg());
+                }
             }
         } else {
             round_rect(g, l, t, bw, bh, rad, if *hot { c_menu_hot() } else { c_menu_bg() });
@@ -1729,6 +1824,13 @@ unsafe fn ensure_icons(h: HWND) {
 }
 
 unsafe fn paint(h: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let dc = BeginPaint(h, &mut ps);
+    render(h, dc);
+    EndPaint(h, &ps);
+}
+
+unsafe fn render(h: HWND, dc: HDC) {
     ensure_icons(h);
     let v = st(|s| View {
         scale: s.scale,
@@ -1750,21 +1852,44 @@ unsafe fn paint(h: HWND) {
         menu_pinned: s.menu.as_ref().is_some_and(|m| start_pinned(&m.path)),
         purge: purge_view(s),
         run: s.run,
+        own: s.own,
+        rest: rest_rect(s),
+        glassed: false,
+        fade: (s.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
     });
-    let mut ps: PAINTSTRUCT = zeroed();
-    let dc = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
-    let old = SelectObject(mem, bmp);
+    // winrust-rt: Windows' see-through glass: drawn per pixel (glass.rs Canvas), so text and icons stay solid
+    let mut canvas = if winrust_common::glass::is_per_pixel(h) { winrust_common::glass::Canvas::new(dc, w, hgt) } else { None };
+    let (mem, bmp) = match &canvas {
+        Some(c) => (c.dc, null_mut()),
+        None => (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, w, hgt)),
+    };
+    let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
+    let glassed = match canvas.as_mut() {
+        Some(c) => {
+            fill(mem, 0, 0, w, hgt, c_bg());
+            c.snapshot(); // what is still this background at the end is glass
+            true
+        }
+        // the blur of the card's resting place, also while it slides in (it settles exactly there)
+        None => v.own && winrust_common::backdrop::paint_at(h as isize, v.rest, mem, RECT { left: 0, top: 0, right: w, bottom: hgt }, 0, 0, pal().bg, style().light()),
+    };
+    let v = View { glassed, ..v };
     draw(mem, w, hgt, &v);
-    BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    EndPaint(h, &ps);
+    match canvas.as_mut() {
+        Some(c) => {
+            c.matte(winrust_common::glass::panel_glass_alpha());
+            winrust_common::glass::present(dc, c, v.fade);
+        }
+        None => {
+            BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
 }
 
 unsafe fn fill(dc: HDC, l: i32, t: i32, r: i32, b: i32, c: Rgb) {
@@ -1774,15 +1899,34 @@ unsafe fn fill(dc: HDC, l: i32, t: i32, r: i32, b: i32, c: Rgb) {
 }
 
 unsafe fn round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, c: Rgb) {
-    let r = if style().square() { 0.5 } else { r }; // a hair of a radius: zero-size arcs would drop the whole shape
     let mut path: *mut GpPath = null_mut();
     GdipCreatePath(FillModeAlternate, &mut path);
+    add_round(path, x, y, w, h, r);
+    fill_path(g, path, c);
+}
+
+/// winrust-rt: only the edge of a rounded rectangle, `t` wide (two figures, even-odd fill), so the card's glass shows
+/// inside it.
+#[allow(clippy::too_many_arguments)]
+unsafe fn round_ring(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, c: Rgb) {
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    add_round(path, x, y, w, h, r);
+    add_round(path, x + t, y + t, w - 2.0 * t, h - 2.0 * t, (r - t).max(0.5));
+    fill_path(g, path, c);
+}
+
+unsafe fn add_round(path: *mut GpPath, x: f32, y: f32, w: f32, h: f32, r: f32) {
+    let r = if style().square() { 0.5 } else { r }; // a hair of a radius: zero-size arcs would drop the whole shape
     let d = r * 2.0;
     GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
     GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
     GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
     GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
+    GdipClosePathFigure(path); // the next figure starts a new one
+}
+
+unsafe fn fill_path(g: *mut GpGraphics, path: *mut GpPath, c: Rgb) {
     let mut b: *mut GpSolidFill = null_mut();
     GdipCreateSolidFill(argb(c), &mut b);
     GdipFillPath(g, b as *mut GpBrush, path);
@@ -1802,7 +1946,9 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, c_bg());
+    if !v.glassed {
+        fill(dc, 0, 0, w, hgt, c_bg());
+    }
 
     let (rows_top, row_h) = (p(INPUT_H + PAD), ROW_H as f32 * s);
     let nrows = v.rows.len();
@@ -1942,6 +2088,8 @@ fn search_host_guard() {
 }
 
 fn main() {
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
+    winrust_common::glass::set_app(winrust_common::glass::Part::Search); // winrust-rt: the card's and the mod store's glass switch
     if std::env::args().nth(1).as_deref() == Some("--check") {
         std::process::exit(mods_rt::check_cli(&std::env::args().nth(2).unwrap_or_default()));
     }
@@ -1987,6 +2135,7 @@ fn main() {
 
         st(|s| s.scale = scale);
         apply_style(main);
+        reglass(main);
 
         if RegisterHotKey(main, 1, MOD_ALT | MOD_NOREPEAT, VK_SPACE as u32) == 0 {
             MessageBoxW(null_mut(), wide(winrust_common::t!("Alt+Space занят (запускатель уже работает?)", "Alt+Space is taken (is the launcher already running?)", ja: "Alt+Space は使用中です（ランチャーが既に実行中では？）", pt: "Alt+Space está em uso (o iniciador já está em execução?)", zh: "Alt+Space 已被占用（启动器是否已在运行？）")).as_ptr(), wide("rs launcher").as_ptr(), MB_ICONERROR);

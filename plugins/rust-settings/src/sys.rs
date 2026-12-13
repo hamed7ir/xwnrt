@@ -88,6 +88,17 @@ pub fn wallpaper_name() -> String {
 /// Lets the user pick a picture and sets it as the wallpaper. Err(()) when cancelled or refused.
 pub fn pick_wallpaper(owner: HWND) -> Result<(), ()> {
     use windows_sys::Win32::UI::Controls::Dialogs::{GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW};
+    // winrust-rt: the COM dialog first, so the WinRust picker shows when it is turned on (the old GetOpenFileName below
+    // never reaches it: his ui kit 5 shot showed Windows' dialog here); the old dialog only if COM fails
+    match winrust_common::pick::open_file(owner, "", &[("Images", "*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp")]) {
+        winrust_common::pick::Picked::File(p) => {
+            let mut f: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+            let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, f.as_mut_ptr() as _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) };
+            return if ok != 0 { Ok(()) } else { Err(()) };
+        }
+        winrust_common::pick::Picked::Cancelled => return Err(()),
+        winrust_common::pick::Picked::Failed => {}
+    }
     let mut file = [0u16; 1024];
     let filter: Vec<u16> = "Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff;*.webp\0\0".encode_utf16().collect();
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };

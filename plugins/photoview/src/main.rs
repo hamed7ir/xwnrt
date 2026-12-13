@@ -9,14 +9,16 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
-    sync::atomic::{AtomicU32, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        HiDpi::GetDpiForSystem,
         Input::KeyboardAndMouse::*,
         Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFileOperationW, SHFILEOPSTRUCTW},
         WindowsAndMessaging::*,
@@ -28,6 +30,8 @@ const WM_IMG: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Img, String>)>
 const BG: [u8; 3] = [24, 22, 22]; // BGR of rgb(22, 22, 24), the shared graphite
 
 static GEN: AtomicU32 = AtomicU32::new(0); // newest load; older decodes that finish late are dropped
+static DECODING: AtomicBool = AtomicBool::new(false);
+static NEXT: Mutex<Option<(u32, isize, PathBuf)>> = Mutex::new(None);
 
 #[derive(Default)]
 struct App {
@@ -40,9 +44,28 @@ struct App {
     drag: Option<(i32, i32)>,
     font: isize,
     dpi: i32,
+    own: bool,
+    glass: bool,
     small: Option<(i32, i32, Vec<u8>)>, // the picture scaled down to the size it is shown at, kept until that changes
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App::default()) }
+
+/// The window's colour as 0x00BBGGRR.
+const fn bg_colour() -> u32 {
+    BG[2] as u32 | (BG[1] as u32) << 8 | (BG[0] as u32) << 16
+}
+
+/// winrust-rt: the window's glass around the picture (glass::window_look): WinRust's own blur painted there, or Windows'
+/// blur / clear glass behind a window drawn per pixel. Either way the picture and the text stay solid.
+unsafe fn reglass(hwnd: HWND) {
+    let look = unsafe { winrust_common::glass::window_look(hwnd, bg_colour(), false) }; // no real controls
+    if look == winrust_common::glass::Look::Glass {
+        unsafe { winrust_common::glass::bands(hwnd, [-1; 4]) }; // no controls: the whole client area is glass
+    }
+    APP.with_borrow_mut(|a| (a.own, a.glass) = (look == winrust_common::glass::Look::Own, look == winrust_common::glass::Look::Glass));
+    unsafe { winrust_common::backdrop::live_capture(hwnd) }; // WinRust's live blur: what is behind it now
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -74,12 +97,30 @@ fn load(hwnd: HWND) {
         return;
     };
     let g = GEN.fetch_add(1, Relaxed) + 1;
-    let h = hwnd as isize;
-    std::thread::spawn(move || {
-        decode::com_init();
-        let r = decode::decode(&path.to_string_lossy(), BG).map_err(|e| e.message());
-        unsafe { PostMessageW(h as HWND, WM_IMG, 0, Box::into_raw(Box::new((g, r))) as isize) };
-    });
+    *NEXT.lock().unwrap() = Some((g, hwnd as isize, path));
+    if !DECODING.swap(true, Relaxed) {
+        std::thread::spawn(|| {
+            decode::com_init();
+            loop {
+                let next = {
+                    let mut q = NEXT.lock().unwrap();
+                    if q.is_none() {
+                        DECODING.store(false, Relaxed);
+                        break;
+                    }
+                    q.take().unwrap()
+                };
+                let (g, h, path) = next;
+                if g != GEN.load(Relaxed) {
+                    continue; // a newer keypress already chose another picture: do not decode this one
+                }
+                let r = decode::decode(&path.to_string_lossy(), BG).map_err(|e| e.message());
+                if g == GEN.load(Relaxed) {
+                    unsafe { PostMessageW(h as HWND, WM_IMG, 0, Box::into_raw(Box::new((g, r))) as isize) };
+                }
+            }
+        });
+    }
     unsafe { InvalidateRect(hwnd, null(), 0) };
     title(hwnd);
 }
@@ -121,15 +162,31 @@ unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
+        render(hwnd, dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// Draws the window into `dc` (WM_PAINT; WM_PRINTCLIENT for PrintWindow, winrust-rt).
+unsafe fn render(hwnd: HWND, dc: HDC) {
+    unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.right, rc.bottom);
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, cw, ch);
-        let old = SelectObject(mem, bmp);
-        let b = CreateSolidBrush(BG[2] as u32 | (BG[1] as u32) << 8 | (BG[0] as u32) << 16);
-        FillRect(mem, &rc, b);
-        DeleteObject(b as _);
+        let (own, glass) = APP.with_borrow(|a| (a.own, a.glass));
+        let mut canvas = if glass { winrust_common::glass::Canvas::new(dc, cw, ch) } else { None };
+        let (mem, bmp) = match &canvas {
+            Some(c) => (c.dc, null_mut()),
+            None => (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, cw, ch)),
+        };
+        let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
+        if own {
+            winrust_common::backdrop::paint(hwnd, mem, rc, 0, 0, bg_colour(), false);
+        } else {
+            let b = CreateSolidBrush(bg_colour());
+            FillRect(mem, &rc, b);
+            DeleteObject(b as _);
+        }
         APP.with_borrow_mut(|a| {
             if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
                 let (iw, ih) = a.img.as_ref().map_or((1, 1), |i| (i.w, i.h));
@@ -157,11 +214,18 @@ unsafe fn paint(hwnd: HWND) {
                 DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         });
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
-        EndPaint(hwnd, &ps);
+        match canvas.as_mut() {
+            Some(c) => {
+                c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]); // no controls: the whole client
+                winrust_common::glass::present(dc, c, 255);
+            }
+            None => {
+                BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp as _);
+                DeleteDC(mem);
+            }
+        }
     }
 }
 
@@ -189,23 +253,52 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             GetClientRect(hwnd, &mut rc);
             (rc.right as f64, rc.bottom as f64)
         };
+        if msg == winrust_common::style::msg() {
+            winrust_common::style::reload();
+            reglass(hwnd); // the glass choice changed in the bar or in Settings
+            return 0;
+        }
         match msg {
             WM_CREATE => {
-                let dpi = GetDpiForSystem() as i32;
+                let dpi = winrust_common::dpi::system();
                 let f = CreateFontW(-(18 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 DragAcceptFiles(hwnd, 1);
+                reglass(hwnd);
                 0
             }
             WM_PAINT => {
                 paint(hwnd);
                 0
             }
+            WM_PRINTCLIENT => {
+                render(hwnd, wp as HDC); // winrust-rt: PrintWindow (pictures of the window) gets the same drawing
+                0
+            }
             WM_ERASEBKGND => 1,
             WM_SIZE => {
+                // winrust-rt: WinRust's live blur: a resize outside a drag (maximise, restore, snap) is captured at once
+                if APP.with_borrow(|a| a.own) && !winrust_common::backdrop::in_move_size() {
+                    winrust_common::backdrop::live_capture(hwnd);
+                }
                 InvalidateRect(hwnd, null(), 0);
                 title(hwnd); // a fitted picture changes its zoom with the window
                 0
+            }
+            // winrust-rt: the blur shows what is under the window, so it follows the window
+            WM_MOVE if APP.with_borrow(|a| a.own) && winrust_common::backdrop::repaint_on_move() => {
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            // WinRust's live blur: a new capture of what is behind once the move ends (not on every step of a drag)
+            WM_EXITSIZEMOVE if APP.with_borrow(|a| a.own) => {
+                winrust_common::backdrop::live_capture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_SETTINGCHANGE => {
+                reglass(hwnd); // Windows' transparency switch or the wallpaper changed
+                DefWindowProcW(hwnd, msg, wp, lp)
             }
             WM_DROPFILES => {
                 let d = wp as HDROP;
@@ -306,6 +399,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_DESTROY => {
+                winrust_common::backdrop::forget(hwnd);
                 PostQuitMessage(0);
                 0
             }
@@ -315,6 +409,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn main() {
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
+    winrust_common::glass::set_app(winrust_common::glass::Part::Photos); // winrust-rt: its own glass switch
     unsafe {
         decode::com_init();
         SetProcessDPIAware();
@@ -322,6 +418,7 @@ fn main() {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        winrust_common::frame::set(hwnd);
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));
         }

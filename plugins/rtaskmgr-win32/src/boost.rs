@@ -148,8 +148,8 @@ pub fn state(id: Id, is_admin: bool) -> State {
 }
 
 /// Запускает включение/выключение в фоне. Err — сразу понятно, что нельзя (текст для подсказки).
-pub fn start(id: Id, on: bool, donors: Vec<u32>) -> Result<(), String> {
-    match state(id, true) {
+pub fn start(id: Id, on: bool, donors: Vec<u32>, is_admin: bool) -> Result<(), String> {
+    match state(id, is_admin) {
         State::Busy => return Err(t!("уже выполняется", "already running", ja: "すでに実行中", pt: "já em execução", zh: "已在运行").into()),
         State::Unavailable(why) => return Err(why),
         _ => {}

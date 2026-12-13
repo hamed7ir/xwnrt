@@ -92,6 +92,8 @@ fn bring_running_forward(hidden: bool) -> bool {
 }
 
 fn main() {
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
+    winrust_common::glass::set_app(winrust_common::glass::Part::TaskManager); // winrust-rt: its own glass switch
     if let Some(i) = std::env::args().position(|a| a == "--net-selftest")
         && let Some(out) = std::env::args().nth(i + 1) {
             return net_selftest(&out);
@@ -220,6 +222,7 @@ fn main() {
         edit_brush: Cell::new(0),
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
         last_tick: Cell::new(Instant::now()),
+        look: Cell::new(winrust_common::glass::Look::Solid),
     });
     app.apply_theme();
     {
@@ -237,10 +240,40 @@ fn main() {
     unsafe { RegisterHotKey(hwnd, 1, (MOD_CONTROL | MOD_ALT) as u32, b'T' as u32) };
 
     let a = app.clone();
+    let style_msg = winrust_common::style::msg();
     let _raw = nwg::bind_raw_event_handler(&app.win.handle, 0x10000, move |hwnd, msg, w, l| -> Option<isize> {
         match msg {
+            // winrust-rt: the glass choice changed (WinRust's style message), or Windows' transparency / the wallpaper
+            m if m == style_msg => {
+                a.reglass();
+                Some(0)
+            }
+            WM_SETTINGCHANGE => {
+                a.reglass();
+                None
+            }
+            // the blur shows what is under the window, so it follows the window
+            WM_MOVE if a.look.get() == winrust_common::glass::Look::Own && winrust_common::backdrop::repaint_on_move() => {
+                a.invalidate();
+                None
+            }
+            // WinRust's live blur: a new capture of what is behind once the move ends (not on every step of a drag), and
+            // as the window shows (from the tray too)
+            WM_EXITSIZEMOVE if a.look.get() == winrust_common::glass::Look::Own => {
+                unsafe { winrust_common::backdrop::live_capture(hwnd as _) };
+                a.invalidate();
+                None
+            }
+            WM_SHOWWINDOW if w != 0 && a.look.get() == winrust_common::glass::Look::Own => {
+                unsafe { winrust_common::backdrop::live_capture(hwnd as _) };
+                None
+            }
             WM_PAINT => {
                 a.paint(hwnd);
+                Some(0)
+            }
+            WM_PRINTCLIENT => {
+                a.print(hwnd, w as _); // winrust-rt: PrintWindow (pictures of the window) gets the same drawing
                 Some(0)
             }
             WM_ERASEBKGND => Some(1),
@@ -250,6 +283,10 @@ fn main() {
                 Some(0)
             },
             WM_SIZE => {
+                // winrust-rt: WinRust's live blur: a resize outside a drag (maximise, restore, snap) is captured at once
+                if a.look.get() == winrust_common::glass::Look::Own && !winrust_common::backdrop::in_move_size() {
+                    unsafe { winrust_common::backdrop::live_capture(hwnd as _) };
+                }
                 a.invalidate();
                 None
             }

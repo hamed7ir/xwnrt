@@ -330,13 +330,14 @@ fn processor_info() -> (u32, [u64; 3]) {
         return (1, [0; 3]);
     }
     let (mut sockets, mut cache) = (0u32, [0u64; 3]);
-    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION на x64 — 32 байта: маска(8), тип(4)+выравнивание(4), union(16)
-    for e in buf.as_chunks::<32>().0 {
-        match u32::from_le_bytes([e[8], e[9], e[10], e[11]]) {
+    // SYSTEM_LOGICAL_PROCESSOR_INFORMATION: pointer mask, relationship + padding, 16-byte union; 24 bytes on ARM32, 32 on x64.
+    let (step, relation, cache_at) = (size_of::<usize>() * 2 + 16, size_of::<usize>(), size_of::<usize>() + 8);
+    for e in buf.chunks_exact(step) {
+        match u32::from_le_bytes([e[relation], e[relation + 1], e[relation + 2], e[relation + 3]]) {
             3 => sockets += 1, // RelationProcessorPackage
             2 => {
                 // RelationCache: Level(1) Assoc(1) LineSize(2) Size(4) Type(4)
-                let (level, size) = (e[16], u32::from_le_bytes([e[20], e[21], e[22], e[23]]) as u64);
+                let (level, size) = (e[cache_at], u32::from_le_bytes([e[cache_at + 4], e[cache_at + 5], e[cache_at + 6], e[cache_at + 7]]) as u64);
                 if (1..=3).contains(&level) {
                     cache[level as usize - 1] += size;
                 }
@@ -380,9 +381,21 @@ pub fn static_info() -> SysInfo {
         l2: cache[1],
         l3: cache[2],
         // «Виртуализация включена»: прошивка разрешила её либо уже работает гипервизор (CPUID.1:ECX[31])
-        virt: unsafe { winapi::um::processthreadsapi::IsProcessorFeaturePresent(21) } != 0 || (std::arch::x86_64::__cpuid(1).ecx >> 31) & 1 == 1,
+        virt: unsafe { winapi::um::processthreadsapi::IsProcessorFeaturePresent(21) } != 0 || hypervisor_bit(),
         gpu_name: gpus.into_iter().next().unwrap_or_default(),
     }
+}
+
+/// CPUID.1:ECX[31], "running under a hypervisor" (winrust-rt: x86_64 only; other CPUs answer through
+/// IsProcessorFeaturePresent alone)
+#[cfg(target_arch = "x86_64")]
+#[allow(unused_unsafe)]
+fn hypervisor_bit() -> bool {
+    (unsafe { std::arch::x86_64::__cpuid(1) }.ecx >> 31) & 1 == 1
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn hypervisor_bit() -> bool {
+    false
 }
 
 #[derive(Clone, Copy, Default)]

@@ -55,6 +55,8 @@ struct Store {
     scroll: i32,
     hover: Option<Hit>,
     busy: Option<String>, // the file being downloaded
+    own: bool,            // winrust-rt: WinRust's own blur is painted under the window
+    glass: bool,          // winrust-rt: Windows' blur / clear glass behind it, drawn per pixel (text and cards solid)
 }
 thread_local!(static S: RefCell<Store> = RefCell::new(Store::default()));
 
@@ -218,6 +220,7 @@ pub unsafe fn open(main: HWND) {
     }
     ss(|s| *s = Store { hwnd: hw as isize, main: main as isize, scale, ..Default::default() });
     restyle(hw);
+    reglass(hw);
     ShowWindow(hw, SW_SHOW);
     winrust_common::fg::force(hw);
     load(hw);
@@ -252,16 +255,25 @@ unsafe fn restyle(h: HWND) {
     for f in ss(|s| std::mem::replace(&mut s.fonts, fonts)) {
         DeleteObject(f as _);
     }
-    let (round, dark, border) = (if style().square() { 1i32 } else { 2i32 }, !style().light() as i32, rgb(c_border()) as i32);
-    DwmSetWindowAttribute(h, 33, &round as *const _ as _, 4);
-    DwmSetWindowAttribute(h, 20, &dark as *const _ as _, 4);
-    DwmSetWindowAttribute(h, 34, &border as *const _ as _, 4);
+    unsafe { winrust_common::frame::set(h) };
+}
+
+/// winrust-rt: the window's glass (glass::window_look): WinRust's own blur painted under it, or Windows' blur / clear
+/// glass behind a window drawn per pixel (it has no controls: the whole client area), or none.
+unsafe fn reglass(h: HWND) {
+    let look = winrust_common::glass::window_look(h, pal().bg, false); // no real controls
+    if look == winrust_common::glass::Look::Glass {
+        winrust_common::glass::bands(h, [-1; 4]); // no controls: the whole client area is glass
+    }
+    ss(|s| (s.own, s.glass) = (look == winrust_common::glass::Look::Own, look == winrust_common::glass::Look::Glass));
+    winrust_common::backdrop::live_capture(h); // WinRust's live blur: what is behind it now
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == winrust_common::style::msg() {
         winrust_common::style::reload(); // style or language switched: whichever window gets it first must not paint stale
         restyle(h);
+        reglass(h);
         InvalidateRect(h, null(), 0);
         return 0;
     }
@@ -327,7 +339,24 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             paint(h);
             0
         }
+        // winrust-rt: the blur shows what is under the window, so it follows the window
+        WM_MOVE if ss(|s| s.own) && winrust_common::backdrop::repaint_on_move() => {
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        // WinRust's live blur: a new capture of what is behind once the move ends (not on every step of a drag)
+        WM_EXITSIZEMOVE if ss(|s| s.own) => {
+            winrust_common::backdrop::live_capture(h);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            reglass(h); // Windows' transparency switch or the wallpaper changed
+            InvalidateRect(h, null(), 0);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_DESTROY => {
+            winrust_common::backdrop::forget(h);
             for f in ss(|s| std::mem::take(&mut s.fonts)) {
                 DeleteObject(f as _);
             }
@@ -392,19 +421,32 @@ unsafe fn paint(h: HWND) {
     let dc0 = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
-    let dc = CreateCompatibleDC(dc0);
-    let bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
-    let old = SelectObject(dc, bmp);
-    draw(dc, rc.right, rc.bottom);
-    BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    // winrust-rt: Windows' glass: drawn per pixel (glass.rs Canvas): what stays the window's colour is glass
+    let mut canvas = if ss(|s| s.glass) { winrust_common::glass::Canvas::new(dc0, rc.right, rc.bottom) } else { None };
+    match canvas.as_mut() {
+        Some(c) => {
+            fill(c.dc, 0, 0, rc.right, rc.bottom, c_bg());
+            c.snapshot(); // draw() paints the same colour first again: still glass
+            draw(c.dc, rc.right, rc.bottom, h);
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]); // no controls: the whole client
+            winrust_common::glass::present(dc0, c, 255);
+        }
+        None => {
+            let dc = CreateCompatibleDC(dc0);
+            let bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
+            let old = SelectObject(dc, bmp);
+            draw(dc, rc.right, rc.bottom, h);
+            BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
     EndPaint(h, &ps);
 }
 
-unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
-    let (scale, fonts, hover, tab, filter, scroll, busy) = ss(|s| (s.scale, s.fonts.clone(), s.hover, s.tab, s.filter.clone(), s.scroll, s.busy.clone()));
+unsafe fn draw(dc: HDC, w: i32, hgt: i32, h: HWND) {
+    let (scale, fonts, hover, tab, filter, scroll, busy, own) = ss(|s| (s.scale, s.fonts.clone(), s.hover, s.tab, s.filter.clone(), s.scroll, s.busy.clone(), s.own));
     if fonts.len() < 7 {
         return;
     }
@@ -412,8 +454,14 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     let rect = |(l, t, r, b): (i32, i32, i32, i32)| RECT { left: p(l), top: p(t), right: p(r), bottom: p(b) };
     let (bg, txt, dim, acc, line) = (c_bg(), c_text(), c_dim(), c_accent(), c_border());
     let card_bg = mix(bg, line, 0.38);
+    // winrust-rt: the window's background, WinRust's own blur when it is on
+    let ground = |l: i32, t: i32, r: i32, b: i32| {
+        if !(own && winrust_common::backdrop::paint(h, dc, RECT { left: l, top: t, right: r, bottom: b }, l, t, pal().bg, style().light())) {
+            fill(dc, l, t, r, b, bg);
+        }
+    };
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, bg);
+    ground(0, 0, w, hgt);
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -514,8 +562,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     RestoreDC(dc, saved);
 
     // the header and the footer go over the grid on their own background: GDI text ignores the clip while GDI+ draws
-    fill(dc, 0, 0, w, p(GRID_TOP - 4), bg);
-    fill(dc, 0, p(SH - FOOT_H), w, hgt, bg);
+    ground(0, 0, w, p(GRID_TOP - 4));
+    ground(0, p(SH - FOOT_H), w, hgt);
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);

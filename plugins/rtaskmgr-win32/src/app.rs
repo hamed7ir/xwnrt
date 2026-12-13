@@ -4,7 +4,7 @@ use native_windows_gui as nwg;
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
-    ptr::{null, null_mut},
+    ptr::null,
     time::{Duration, Instant},
 };
 use winapi::shared::windef::{HMENU, HWND};
@@ -149,6 +149,7 @@ pub struct App {
     pub edit_brush: Cell<isize>,
     pub search_rect: Cell<R>,
     pub last_tick: Cell<Instant>,
+    pub look: Cell<winrust_common::glass::Look>, // winrust-rt: how the window shows the glass (glass::window_look)
 }
 
 fn layout_log_path() -> Option<&'static std::ffi::OsString> {
@@ -265,26 +266,60 @@ impl App {
 
     // ================= рисование =================
     pub fn paint(&self, hwnd: HWND) {
+        self.paint_into(hwnd, None)
+    }
+
+    /// winrust-rt: WM_PRINTCLIENT (PrintWindow: pictures of the window) gets the same drawing.
+    pub fn print(&self, hwnd: HWND, dc: winapi::shared::windef::HDC) {
+        self.paint_into(hwnd, Some(dc))
+    }
+
+    fn paint_into(&self, hwnd: HWND, into: Option<winapi::shared::windef::HDC>) {
         let (Ok(d), Ok(mut ui)) = (self.data.try_borrow(), self.ui.try_borrow_mut()) else {
-            unsafe { InvalidateRect(hwnd, null(), 0) };
+            if into.is_none() {
+                unsafe { InvalidateRect(hwnd, null(), 0) };
+            }
             return;
         };
         unsafe {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let hdc = match into {
+                Some(dc) => dc,
+                None => BeginPaint(hwnd, &mut ps),
+            };
             let mut rc = std::mem::zeroed();
             GetClientRect(hwnd, &mut rc);
             let (w, h) = (rc.right, rc.bottom);
             if w > 0 && h > 0 {
-                let mem = winapi::um::wingdi::CreateCompatibleDC(hdc);
-                let bmp = winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h);
-                let old = winapi::um::wingdi::SelectObject(mem, bmp as *mut _);
-                let g = G { dc: mem, s: self.scale, th: ui.th, fonts: &self.fonts };
+                use winrust_common::glass::{self, Look};
+                // winrust-rt: Windows' glass: drawn per pixel (glass.rs Canvas), text and controls stay solid
+                let mut canvas = if self.look.get() == Look::Glass { glass::Canvas::new(hdc as _, w, h) } else { None };
+                let (mem, bmp): (winapi::shared::windef::HDC, winapi::shared::windef::HBITMAP) = match &canvas {
+                    Some(c) => (c.dc as _, std::ptr::null_mut()),
+                    None => (winapi::um::wingdi::CreateCompatibleDC(hdc), winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h)),
+                };
+                let old = if bmp.is_null() { std::ptr::null_mut() } else { winapi::um::wingdi::SelectObject(mem, bmp as *mut _) };
+                // winrust-rt: WinRust's own blur under the whole window (a kept copy: this paints every second)
+                let full = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                let under = if canvas.is_some() {
+                    Under::Glass
+                } else if self.look.get() == Look::Own && winrust_common::backdrop::paint(hwnd as _, mem as _, full, 0, 0, ui.th.bg.c(), !ui.th.dark) {
+                    Under::Own
+                } else {
+                    Under::Colour
+                };
+                let g = G { dc: mem, s: self.scale, th: ui.th, fonts: &self.fonts, under };
                 let lay = self.compute_layout(&g, &ui, &d, w, h);
                 // прокрутка не должна выходить за содержимое
                 let area_h = if ui.has_table() { lay.rows_area.h() } else { lay.body.h() } as f64;
                 let max_scroll = (self.content_height(&g, &ui, &lay, &d) - area_h).max(0.0);
                 ui.scroll = ui.scroll.clamp(0.0, max_scroll);
+                if let Some(c) = canvas.as_mut() {
+                    // the page and the side panel, then the snapshot: what still shows them at the end is glass
+                    g.fill_always(lay.client, ui.th.bg);
+                    g.fill_always(lay.nav, ui.th.nav);
+                    c.snapshot();
+                }
                 g.fill(lay.client, ui.th.bg);
                 match ui.page {
                     Page::Performance => self.draw_performance(&g, &ui, &d, &lay),
@@ -295,10 +330,21 @@ impl App {
                 self.draw_band(&g, &ui, &d, &lay);
                 self.draw_nav(&g, &ui, &lay);
                 self.draw_overlay(&g, &ui, lay.client);
-                winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
-                winapi::um::wingdi::SelectObject(mem, old);
-                winapi::um::wingdi::DeleteObject(bmp as *mut _);
-                winapi::um::wingdi::DeleteDC(mem);
+                match canvas.as_mut() {
+                    Some(c) => {
+                        // the search box is a real edit control (GDI draws it without alpha): the one solid rect
+                        let m = self.glass_bands(hwnd, w, h);
+                        glass::bands(hwnd as _, m);
+                        c.matte_bands(glass::window_glass_alpha(), m);
+                        glass::present(hdc as _, c, 255);
+                    }
+                    None => {
+                        winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
+                        winapi::um::wingdi::SelectObject(mem, old);
+                        winapi::um::wingdi::DeleteObject(bmp as *mut _);
+                        winapi::um::wingdi::DeleteDC(mem);
+                    }
+                }
                 if let Some(path) = layout_log_path() {
                     // только для автотестов: где лежат кнопки, шапка и первая строка (физические пиксели клиентской области)
                     let mut t = format!("scale={}\nrow0={:?}\nheader={:?}\n", self.scale, (lay.rows_area.l, lay.rows_area.t, lay.rows_area.r, lay.rows_area.b), (lay.header.l, lay.header.t, lay.header.r, lay.header.b));
@@ -313,10 +359,27 @@ impl App {
                 }
                 ui.lay = Some(lay);
             }
-            EndPaint(hwnd, &ps);
+            if into.is_none() {
+                EndPaint(hwnd, &ps);
+            }
         }
         drop(ui);
         self.place_search();
+    }
+
+    /// winrust-rt: the glass bands [left, top, right, bottom] under Look::Glass: everything but the search box while it
+    /// shows (only under Clear: the blur kinds leave the window solid then, glass.rs), else the whole client area.
+    fn glass_bands(&self, hwnd: HWND, w: i32, h: i32) -> [i32; 4] {
+        let Some(e) = self.search.handle.hwnd() else { return [-1; 4] };
+        unsafe {
+            if IsWindowVisible(e) == 0 {
+                return [-1; 4];
+            }
+            let mut r: winapi::shared::windef::RECT = std::mem::zeroed();
+            GetWindowRect(e, &mut r);
+            MapWindowPoints(std::ptr::null_mut(), hwnd, &mut r as *mut _ as *mut winapi::shared::windef::POINT, 2);
+            [r.left.max(0), r.top.max(0), (w - r.right).max(0), (h - r.bottom).max(0)]
+        }
     }
 
     /// Ставит поле поиска в шапку (оно настоящее, а рамка вокруг нарисована).
@@ -326,12 +389,20 @@ impl App {
         let show = ui.page_has_search();
         let s = self.scale;
         let r = lay.search;
-        if self.search_rect.get() != r || self.search.visible() != show {
+        let toggled = self.search.visible() != show;
+        if self.search_rect.get() != r || toggled {
             self.search_rect.set(r);
             let lg = |v: i32| (v as f64 / s).round() as i32;
             self.search.set_position(lg(r.l) + 10, lg(r.t) + 7);
             self.search.set_size((lg(r.w()) - 44).max(40) as u32, 20);
             self.search.set_visible(show);
+            if self.look.get() == winrust_common::glass::Look::Glass {
+                self.invalidate(); // winrust-rt: the solid rect follows the search box (glass_bands, under Clear)
+            }
+        }
+        drop(ui);
+        if toggled {
+            self.reglass(); // winrust-rt: the search box came or went: the glass may change (solid while it shows)
         }
     }
 
@@ -359,6 +430,9 @@ impl App {
             _ if ui.has_table() => {
                 if lay.header.contains(x, y) {
                     let cols = columns(ui.page);
+                    if lay.col_x.len() != cols.len() + 1 {
+                        return Hit::None; // a page change can leave one paint's old layout at the new page's columns
+                    }
                     return (0..cols.len()).find(|&i| x >= lay.col_x[i] && x < lay.col_x[i + 1]).map_or(Hit::None, Hit::Header);
                 }
                 if lay.rows_area.contains(x, y) {
@@ -653,6 +727,11 @@ impl App {
             ui.search.clear();
             ui.rows.clear();
             ui.tip = None;
+            ui.lay = None;
+            ui.hit = Hit::None;
+            ui.last_click = None;
+            ui.drag = None;
+            ui.perf_sel = crate::draw::PerfKind::Cpu;
         }
         self.search.set_text("");
         {
@@ -791,6 +870,9 @@ impl App {
         match id {
             SettingId::Theme => {
                 let ctl_l = r.r - (200.0 * self.scale) as i32;
+                if x < ctl_l || x >= r.r - (16.0 * self.scale) as i32 {
+                    return; // the card outside its segmented control is not a Light choice
+                }
                 let seg = ((x - ctl_l) / (((200.0 * self.scale) as i32 - (16.0 * self.scale) as i32) / 3).max(1)).clamp(0, 2);
                 self.do_act(Act::SetTheme(seg as u8));
             }
@@ -882,7 +964,7 @@ impl App {
         let menu = build_menu(items, &mut acts);
         let id = unsafe {
             SetForegroundWindow(hwnd);
-            TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, x, y, hwnd, null_mut())
+            winrust_common::menu::track(hwnd as _, menu as _, x, y) as i32 // the shared WinRust menu (also dark where Win32 menus can't be)
         };
         unsafe { DestroyMenu(menu) };
         (id > 0).then(|| acts[id as usize - 1])
@@ -1157,7 +1239,7 @@ impl App {
         }
         // донор токена для программ, которые профиль запустит обратно: sihost.exe работает в каждом сеансе без повышения
         let donors: Vec<u32> = self.data.borrow().procs.iter().filter(|p| p.name.eq_ignore_ascii_case("sihost.exe")).map(|p| p.pid).collect();
-        match crate::boost::start(id, on, donors) {
+        match crate::boost::start(id, on, donors, sys::is_admin()) {
             Ok(()) => self.toast(&tf!("{}: выполняется…", "{}: running…", ja: "{}: 実行中…", pt: "{}: executando…", zh: "{}：正在运行…", id.title())),
             Err(e) => self.toast(&format!("{}: {e}", id.title())),
         }
@@ -1205,7 +1287,7 @@ impl App {
         let th = theme(dark);
         self.ui.borrow_mut().th = th;
         if let Some(h) = self.win.handle.hwnd() {
-            sys::set_dark_titlebar(h, dark);
+            unsafe { winrust_common::frame::set(h as _) };
         }
         unsafe {
             let old = self.edit_brush.replace(winapi::um::wingdi::CreateSolidBrush(th.panel.c()) as isize);
@@ -1214,9 +1296,25 @@ impl App {
             }
         }
         set_menu_theme(dark);
+        self.reglass();
         self.invalidate();
         if let Some(h) = self.search.handle.hwnd() {
             unsafe { InvalidateRect(h, null(), 1) };
+        }
+    }
+
+    /// winrust-rt: the window's glass (glass::window_look: WinRust's own blur painted under it, or Windows' blur behind a
+    /// window drawn per pixel, the search box solid): after the theme, on WinRust's style message (the glass choice) and
+    /// when Windows' transparency switch changes.
+    pub fn reglass(&self) {
+        if let Some(h) = self.win.handle.hwnd() {
+            let tint = self.ui.borrow().th.bg.c();
+            // the search box is a real control: while it shows, Windows' blur kinds leave the window solid (glass.rs);
+            // its own style, not IsWindowVisible (false for every child before the window is shown)
+            let has_controls = self.search.handle.hwnd().is_some_and(|e| unsafe { GetWindowLongW(e, GWL_STYLE) } as u32 & WS_VISIBLE != 0);
+            self.look.set(unsafe { winrust_common::glass::window_look(h as _, tint, has_controls) });
+            unsafe { winrust_common::backdrop::live_capture(h as _) }; // WinRust's live blur: what is behind it now
+            self.invalidate();
         }
     }
 

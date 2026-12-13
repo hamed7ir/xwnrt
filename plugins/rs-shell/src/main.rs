@@ -3,6 +3,7 @@
 // rs-shell --enable     make it THIS user's shell (HKCU Winlogon\Shell; other users and the system are untouched)
 // rs-shell --disable    back to the normal shell (deletes that one value)
 // rs-shell --dry-run    print what it would start, change nothing
+// rs-shell --uwp-diag   winrust-rt: what decides whether Store apps can start here (state only; `--launch [app id]` tries a real start)
 // rs-shell --overlay    run NEXT TO explorer.exe (it stays the shell): topbar + desktop + keep the bar alive. Started at logon by the "rs-overlay" scheduled task (HKCU Run as the fallback).
 // Put it next to topbar.exe. Recovery from a black screen: Ctrl+Alt+Del -> Task Manager -> run explorer.exe,
 // then `rs-shell --disable`; or sign in as another admin and run `reg delete` on the key printed by --enable.
@@ -428,7 +429,9 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
             stable = if bar_up() && up() { stable + 1 } else { 0 };
             let missing = missing_autostart(&expected, &winrust_common::proc::list());
             last = last_start(&mut kids, winrust_common::proc::children(&winrust_common::proc::shell_explorers()), last, Instant::now());
-            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed()) {
+            // winrust-rt: not under a Store app opened in the first minute after sign-in: its window needs this Explorer
+            // (common/src/uwp.rs). Explorer goes at the first look after the app is closed.
+            if stable >= 3 && may_end_explorer(startup_run(), began.elapsed(), missing.is_empty(), untracked, last.elapsed()) && !winrust_common::uwp::in_use() {
                 log(&format!("autostart done (markers: {}, after {} s, last start {} s ago, not running: {:?})", startup_run(), began.elapsed().as_secs(), last.elapsed().as_secs(), missing));
                 kill_shell_explorer();
                 killed = true;
@@ -488,11 +491,28 @@ fn bootstrap() -> bool {
     }
 }
 
+/// winrust-rt: `rs-shell --uwp-diag [--launch [app id]]`: the Store app report of common/src/uwp.rs, on the console and
+/// appended to %ProgramData%\WinRust\uwp-diag.log (the user's WinRust folder when that cannot be written), line by
+/// line, so a report that stops half way still says where.
+fn uwp_diag(args: &[String]) {
+    use std::io::Write;
+    let mut file = ["ProgramData", "LOCALAPPDATA"].iter().filter_map(|v| std::env::var_os(v)).map(|d| PathBuf::from(d).join("WinRust")).find_map(|d| {
+        let _ = std::fs::create_dir_all(&d);
+        std::fs::OpenOptions::new().create(true).append(true).open(d.join("uwp-diag.log")).ok()
+    });
+    winrust_common::uwp::diag(args, &mut |line| {
+        println!("{line}");
+        if let Some(f) = file.as_mut() { let _ = write!(f, "{line}\r\n"); }
+    });
+}
+
 fn main() {
+    winrust_common::crash::install("rs-shell"); // winrust-rt: crash-rs-shell.log on a panic
     let a: Vec<String> = std::env::args().skip(1).collect();
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => { if !bootstrap() { run_shell(); } 0 }
         ["--overlay"] => { overlay(); 0 }
+        ["--uwp-diag", ..] => { uwp_diag(&a[1..]); 0 }
         ["--dry-run"] => {
             println!("desktop policy: {:?}", DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1)));
             println!("wallpaper: {:?}", reg::get_text(r"HKCU\Control Panel\Desktop", "WallPaper"));

@@ -158,12 +158,26 @@ impl Drop for Fonts {
     }
 }
 
+/// winrust-rt: what is under the page.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Under {
+    /// The page colour, as before.
+    Colour,
+    /// WinRust's own blur, already painted: the page colour is left out (the blur shows there), the side panel is a
+    /// veil over it.
+    Own,
+    /// Windows' glass, drawn per pixel: the page and the side panel are painted before the snapshot (glass.rs Canvas),
+    /// so their fills are left out here and stay glass wherever nothing else is drawn.
+    Glass,
+}
+
 /// Контекст рисования: DC + масштаб + тема + шрифты.
 pub struct G<'a> {
     pub dc: HDC,
     pub s: f64,
     pub th: Theme,
     pub fonts: &'a Fonts,
+    pub under: Under,
 }
 
 impl<'a> G<'a> {
@@ -172,6 +186,22 @@ impl<'a> G<'a> {
     }
 
     pub fn fill(&self, r: R, c: Rgb) {
+        match self.under {
+            Under::Colour => {}
+            _ if c == self.th.bg => return,
+            Under::Glass if c == self.th.nav => return,
+            Under::Own if c == self.th.nav => {
+                let rc = windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b };
+                unsafe { winrust_common::glass::veil(self.dc as _, rc, c.c(), 110) };
+                return;
+            }
+            _ => {}
+        }
+        self.fill_always(r, c);
+    }
+
+    /// A fill whatever is under the page (the background itself).
+    pub fn fill_always(&self, r: R, c: Rgb) {
         unsafe {
             let b = CreateSolidBrush(c.c());
             FillRect(self.dc, &r.rc(), b);
@@ -196,6 +226,10 @@ impl<'a> G<'a> {
     }
 
     pub fn round(&self, r: R, radius: i32, fill: Option<Rgb>, border: Option<Rgb>) {
+        let fill = fill.filter(|c| !(self.under != Under::Colour && *c == self.th.bg)); // winrust-rt: the glass shows there
+        if fill.is_none() && border.is_none() {
+            return;
+        }
         unsafe {
             let brush: HBRUSH = match fill {
                 Some(c) => CreateSolidBrush(c.c()),

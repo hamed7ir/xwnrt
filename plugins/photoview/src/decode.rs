@@ -1,7 +1,7 @@
 // Decodes any picture Windows has a codec for into top-down opaque BGRA, rotated by its EXIF orientation,
 // transparent pixels composited over `bg` (BGR).
 use windows::{
-    Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*},
+    Win32::{Foundation::{E_OUTOFMEMORY, GENERIC_READ}, Graphics::Imaging::*, System::Com::*},
     core::*,
 };
 
@@ -56,7 +56,11 @@ pub fn decode(path: &str, bg: [u8; 3]) -> Result<Img> {
         }
         let (mut w, mut h) = (0u32, 0u32);
         src.GetSize(&mut w, &mut h)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
+        const MAX_PIXELS: usize = 32_000_000; // 128 MB of BGRA on a 2 GB tablet, before WIC's own working memory
+        let pixels = (w as usize).checked_mul(h as usize).filter(|&n| n <= MAX_PIXELS).ok_or_else(|| {
+            Error::new(E_OUTOFMEMORY, winrust_common::t!("Изображение слишком велико", "Picture is too large", ja: "画像が大きすぎます", pt: "Imagem grande demais", zh: "图片过大"))
+        })?;
+        let mut bgra = vec![0u8; pixels * 4];
         src.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
         for p in bgra.chunks_exact_mut(4) {
             let inv = 255 - p[3] as u32; // premultiplied: result = colour + bg * (1 - alpha)

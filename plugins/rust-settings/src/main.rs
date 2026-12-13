@@ -40,7 +40,7 @@ use windows_sys::Win32::{
         Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE},
         SystemInformation::*,
     },
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
 const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
@@ -101,6 +101,20 @@ enum Op {
     HotName, // asks for the hotspot's network name
     HotPass, // asks for the hotspot's password
     UiLang, // the language of every WinRust program
+    StartMenu, // winrust-rt: how Start looks (Windows 11, 10 tiles, 8.1 full screen, 7)
+    StartTileGlass, // winrust-rt: see-through Start tiles (Windows 10 / 8.1 models)
+    StartTileRound, // winrust-rt: rounded Start tiles (Windows 10 / 8.1 models)
+    Start81SeeThrough, // winrust-rt: 8.1 Start shows the live desktop behind the tiles
+    Charms,        // winrust-rt: the charms on / off
+    CharmsEdges,   // winrust-rt: swipes in from the screen edges open them
+    CharmsCorners, // winrust-rt: the mouse in the free corners opens them
+    FastEdgePrev, // winrust-rt: fast left-edge swipe switches to the previous app
+    // winrust-rt: the glass of every WinRust window (common glass.rs)
+    Glass,      // which glass
+    BlurLevel,  // how strong WinRust's own blur is
+    GlassLevel, // how much the glass's colour covers it (the bar's opacity setting)
+    GlassAccent, // the glass takes the accent colour
+    GlassPart(u8), // one part's glass on / off (glass::PARTS index)
 }
 
 /// The languages the drop-down offers, in the order it shows them.
@@ -108,6 +122,102 @@ const LANGS: [winrust_common::Lang; 6] = [winrust_common::Lang::En, winrust_comm
 
 fn lang_text() -> String {
     lang!().name().to_string()
+}
+
+fn start_menu_text() -> String {
+    winrust_common::style::start_menu().label().to_string()
+}
+
+fn start_tile_glass_on() -> Option<bool> {
+    Some(winrust_common::style::start_tile_glass())
+}
+
+fn start_tile_round_on() -> Option<bool> {
+    Some(winrust_common::style::start_tile_round())
+}
+
+fn charms_on() -> Option<bool> {
+    Some(winrust_common::style::charms().0)
+}
+
+fn charms_edges_on() -> Option<bool> {
+    let (on, edges, _) = winrust_common::style::charms();
+    on.then_some(edges) // drawn disabled while the charms are off
+}
+
+fn charms_corners_on() -> Option<bool> {
+    let (on, _, corners) = winrust_common::style::charms();
+    on.then_some(corners)
+}
+
+fn start81_see_through_on() -> Option<bool> {
+    Some(winrust_common::style::start81_see_through())
+}
+
+fn fast_edge_prev_on() -> Option<bool> {
+    Some(winrust_common::style::fast_edge_prev())
+}
+
+/// winrust-rt: the glass rows (Hamed: "the app should allow users to choose between the available blurs ... maybe
+/// someone wants less blur or different blur"). The levels are the bar's opacity setting, shared with the topbar.
+const LEVELS: [u8; 5] = [100, 85, 70, 55, 40];
+
+fn glass_text() -> String {
+    winrust_common::glass::glass().label().to_string()
+}
+
+fn strength_text() -> String {
+    winrust_common::glass::strength_label(winrust_common::glass::strength()).to_string()
+}
+
+fn level_text() -> String {
+    format!("{} %", winrust_common::style::bar_opacity())
+}
+
+// the switches' live values, one per glass part (Row::Switch takes plain functions)
+macro_rules! part_on_fns {
+    ($($f:ident = $p:ident),* $(,)?) => {
+        $(fn $f() -> Option<bool> {
+            Some(winrust_common::glass::part_on(winrust_common::glass::Part::$p))
+        })*
+    };
+}
+part_on_fns!(
+    glass_on_taskbar = Taskbar,
+    glass_on_panels = Panels,
+    glass_on_menus = Menus,
+    glass_on_explorer = Explorer,
+    glass_on_settings = Settings,
+    glass_on_taskmgr = TaskManager,
+    glass_on_photos = Photos,
+    glass_on_diskusage = DiskUsage,
+    glass_on_search = Search,
+    glass_on_picker = Picker,
+);
+
+/// The switch row of glass part `i` (glass::PARTS order).
+fn part_row(i: usize, on: fn() -> Option<bool>) -> Row {
+    Row::Switch(winrust_common::glass::PARTS[i].label().into(), on, Op::GlassPart(i as u8))
+}
+
+fn glass_accent_on() -> Option<bool> {
+    Some(winrust_common::glass::accent_tint())
+}
+
+/// Puts the chosen glass on this window (again): after it is made, on the style message, on a settings change, and when
+/// the prompt's edit box comes or goes (a real control: under Windows' blur the window is solid meanwhile, glass.rs).
+unsafe fn reglass(hwnd: HWND) {
+    let prompt = APP.with(|c| c.try_borrow().is_ok_and(|a| a.edit != 0));
+    let look = unsafe { winrust_common::glass::window_look(hwnd, theme().bg, prompt) };
+    // (a settings change can arrive while a COM call inside a borrow pumps messages: never panic on the borrow)
+    APP.with(|c| {
+        if let Ok(mut a) = c.try_borrow_mut() {
+            a.own_glass = look == winrust_common::glass::Look::Own;
+            a.pp_glass = look == winrust_common::glass::Look::Glass;
+        }
+    });
+    unsafe { winrust_common::glass::live_capture(hwnd) }; // the live blur: what is below this window now (else nothing)
+    unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
 #[derive(Clone)]
@@ -152,10 +262,13 @@ struct App {
     connecting: Option<(String, String, bool)>, // (SSID, profile, profile made just now): waiting for the result
     ticks: u32,             // network refreshes since start: every 8th also scans
     pick: Option<Pick>,     // an open drop-down list of values
+    pan: Option<Pan>,       // a touch press that may scroll instead of click
     arr: Option<ArrDrag>,   // a display of the arrangement picture is being dragged
     layout: Vec<display::Mon>, // the displays as the picture shows them
     armed: Option<String>,  // the row (by label) whose destructive action waits for a second click
     apps: Option<Vec<ext::App>>, // the installed programs, read when the page opens
+    own_glass: bool,        // winrust-rt: WinRust's own blur: the window paints the blurred wallpaper behind its content
+    pp_glass: bool,         // winrust-rt: Windows' blur or clear glass: the window paints per pixel (solid text)
 }
 
 /// A display being dragged in the arrangement picture (desktop pixels).
@@ -179,6 +292,14 @@ struct Pick {
 
 const PICK_ROW: i32 = 36;
 const PICK_MAX: usize = 8;
+
+struct Pan {
+    pick: bool,
+    x: i32,
+    y: i32,
+    scroll: i32,
+    moved: bool,
+}
 
 enum Prompt {
     Ssid,
@@ -285,7 +406,7 @@ fn orient_names() -> [&'static str; 4] {
 
 /// Rows whose value is picked from a list (the others act on a click). Screen modes need a second screen.
 fn listed(op: Op) -> bool {
-    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang)
+    matches!(op, Op::Res | Op::Hz | Op::Orient | Op::Scale | Op::Monitor | Op::Plan | Op::Screen | Op::Sleep | Op::OutDev | Op::InDev | Op::Night | Op::UiLang | Op::Glass | Op::BlurLevel | Op::GlassLevel | Op::StartMenu)
         || (matches!(op, Op::Topology) && display::connected() > 1)
 }
 
@@ -293,6 +414,19 @@ fn listed(op: Op) -> bool {
 fn choices(op: Op) -> Option<(Vec<String>, Option<usize>)> {
     let list = match op {
         Op::UiLang => (LANGS.iter().map(|l| l.name().to_string()).collect(), LANGS.iter().position(|l| *l == lang!())),
+        Op::StartMenu => {
+            let m = winrust_common::style::START_MENUS;
+            (m.iter().map(|x| x.label().to_string()).collect(), m.iter().position(|&x| x == winrust_common::style::start_menu()))
+        }
+        Op::Glass => {
+            let o = winrust_common::glass::options();
+            (o.iter().map(|g| g.label().to_string()).collect(), o.iter().position(|&g| g == winrust_common::glass::glass()))
+        }
+        Op::BlurLevel => {
+            let s = winrust_common::glass::STRENGTHS;
+            (s.iter().map(|&v| winrust_common::glass::strength_label(v).to_string()).collect(), s.iter().position(|&v| v == winrust_common::glass::strength()))
+        }
+        Op::GlassLevel => (LEVELS.iter().map(|v| format!("{v} %")).collect(), LEVELS.iter().position(|&v| v == winrust_common::style::bar_opacity())),
         Op::Res => {
             let (modes, c) = (display::modes(), display::current()?);
             let r = display::resolutions(&modes);
@@ -352,12 +486,35 @@ unsafe fn choose(hwnd: HWND, op: Op, i: usize) {
         (Op::Orient, _) if display::orientation() != Some(i as u32) && display::set_orientation(i as u32, false) => confirm(),
         (Op::Scale, _) => drop(display::set_scale_index(i)),
         (Op::Monitor, _) => display::select_monitor(i),
+        // winrust-rt: each of these tells every WinRust window (the style message), this one included
+        (Op::Glass, _) => {
+            if let Some(&g) = winrust_common::glass::options().get(i) {
+                winrust_common::glass::set_glass(g);
+            }
+        }
+        (Op::BlurLevel, _) => {
+            if let Some(&s) = winrust_common::glass::STRENGTHS.get(i) {
+                winrust_common::glass::set_strength(s);
+            }
+        }
+        (Op::GlassLevel, _) => {
+            if let Some(&v) = LEVELS.get(i) {
+                winrust_common::style::set_bar_opacity(v);
+                unsafe { PostMessageW(HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
+            }
+        }
+        (Op::StartMenu, _) => {
+            if let Some(&m) = winrust_common::style::START_MENUS.get(i) {
+                winrust_common::style::set_start_menu(m); // tells the topbar: the next Start opens in it
+            }
+        }
         (Op::UiLang, _) => {
             if let Some(&l) = LANGS.get(i) {
                 if l != lang!() {
                     let written = winrust_common::set_lang(l);
                     // the titles and rows of this window are read again right away; the other programs follow the broadcast
-                    APP.with_borrow_mut(|a| a.pages = pages());
+                    let pg = pages(); // read outside APP's borrow: the STA queries can run the window procedure again
+                    APP.with_borrow_mut(|a| a.pages = pg);
                     unsafe { refresh_page(hwnd) };
                     note(if written {
                         t!(
@@ -775,6 +932,14 @@ fn pages() -> Vec<Page> {
             title: t!("Персонализация", "Personalization", ja: "個人用設定", pt: "Personalização", zh: "个性化").into(),
             rows: vec![
                 Row::Cycle(t!("Язык интерфейса", "Interface language", ja: "表示言語", pt: "Idioma da interface", zh: "界面语言").into(), lang_text, Op::UiLang),
+                Row::Cycle(t!("Меню «Пуск»", "Start menu", ja: "スタート メニュー", pt: "Menu Iniciar", zh: "开始菜单").into(), start_menu_text, Op::StartMenu), // winrust-rt
+                Row::Switch(t!("Стеклянные плитки «Пуска» (Windows 10 и 8.1)", "Glass Start tiles (Windows 10 and 8.1)", ja: "ガラスのスタート タイル (Windows 10 と 8.1)", pt: "Blocos de vidro no Iniciar (Windows 10 e 8.1)", zh: "玻璃“开始”磁贴（Windows 10 和 8.1）").into(), start_tile_glass_on, Op::StartTileGlass), // winrust-rt
+                Row::Switch(t!("Скруглённые плитки «Пуска»", "Rounded Start tiles", ja: "角の丸いスタート タイル", pt: "Blocos arredondados no Iniciar", zh: "圆角“开始”磁贴").into(), start_tile_round_on, Op::StartTileRound), // winrust-rt
+                Row::Switch(t!("Рабочий стол за плитками Windows 8.1", "Desktop behind Windows 8.1 tiles", ja: "Windows 8.1 タイルの背後にデスクトップ", pt: "Área de trabalho atrás dos blocos do Windows 8.1", zh: "Windows 8.1 磁贴后方显示桌面").into(), start81_see_through_on, Op::Start81SeeThrough), // winrust-rt
+                Row::Switch(t!("Чудо-кнопки (как в Windows 8.1)", "Charms (like Windows 8.1)", ja: "チャーム (Windows 8.1 風)", pt: "Botões (como no Windows 8.1)", zh: "超级按钮（如同 Windows 8.1）").into(), charms_on, Op::Charms), // winrust-rt
+                Row::Switch(t!("Открывать чудо-кнопки жестом от края экрана", "Swipe in from the screen edges", ja: "画面の端からスワイプ", pt: "Deslizar a partir das bordas da tela", zh: "从屏幕边缘轻扫").into(), charms_edges_on, Op::CharmsEdges), // winrust-rt
+                Row::Switch(t!("Открывать чудо-кнопки мышью в углах экрана", "Mouse in the screen corners", ja: "画面の隅にマウスを移動", pt: "Mouse nos cantos da tela", zh: "将鼠标移到屏幕角落").into(), charms_corners_on, Op::CharmsCorners), // winrust-rt
+                Row::Switch(t!("Быстрый свайп слева — предыдущее приложение", "Fast left swipe switches to previous app", ja: "左の高速スワイプで前のアプリへ", pt: "Deslize rápido da esquerda: app anterior", zh: "左侧快速轻扫切换到上一个应用").into(), fast_edge_prev_on, Op::FastEdgePrev), // winrust-rt
                 head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
                 head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")),
@@ -782,6 +947,25 @@ fn pages() -> Vec<Page> {
                 toggle_row(t!("Тёмная тема для системы", "Dark theme for the system", ja: "システムのダーク テーマ", pt: "Tema escuro para o sistema", zh: "系统深色主题"), PERSONALIZE, "SystemUsesLightTheme", 0, 1),
                 toggle_row(t!("Эффекты прозрачности", "Transparency effects", ja: "透明効果", pt: "Efeitos de transparência", zh: "透明效果"), PERSONALIZE, "EnableTransparency", 1, 1),
                 toggle_row(t!("Акцентный цвет на заголовках окон", "Accent color on title bars", ja: "タイトル バーにアクセント カラーを表示", pt: "Cor de destaque nas barras de título", zh: "标题栏上的强调色"), r"Software\Microsoft\Windows\DWM", "ColorPrevalence", 1, 0),
+                // winrust-rt: the glass of the bar, its panels and menus and the WinRust windows (common glass.rs)
+                head(t!("Стекло и размытие", "Glass and blur", ja: "ガラスとぼかし", pt: "Vidro e desfoque", zh: "玻璃与模糊")),
+                Row::Cycle(t!("Стекло", "Glass", ja: "ガラス", pt: "Vidro", zh: "玻璃效果").into(), glass_text, Op::Glass),
+                Row::Cycle(t!("Сила размытия WinRust", "WinRust blur strength", ja: "WinRust のぼかしの強さ", pt: "Força do desfoque WinRust", zh: "WinRust 模糊强度").into(), strength_text, Op::BlurLevel),
+                Row::Cycle(t!("Плотность цвета стекла", "Glass tint", ja: "ガラスの色の濃さ", pt: "Cor do vidro", zh: "玻璃颜色浓度").into(), level_text, Op::GlassLevel),
+                Row::Switch(t!("Стекло цвета акцента", "Glass in the accent color", ja: "ガラスをアクセント カラーに", pt: "Vidro na cor de destaque", zh: "玻璃使用强调色").into(), glass_accent_on, Op::GlassAccent),
+                // one switch per part (Hamed: "people disable blurs for explorer and settings and other parts or apps
+                // separately"); this replaces the single "glass in app windows too" switch
+                head(t!("Где показывать стекло", "Where the glass shows", ja: "ガラスを使う場所", pt: "Onde o vidro aparece", zh: "在哪里显示玻璃效果")),
+                part_row(0, glass_on_taskbar),
+                part_row(1, glass_on_panels),
+                part_row(2, glass_on_menus),
+                part_row(3, glass_on_explorer),
+                part_row(4, glass_on_settings),
+                part_row(5, glass_on_taskmgr),
+                part_row(6, glass_on_photos),
+                part_row(7, glass_on_diskusage),
+                part_row(8, glass_on_search),
+                part_row(9, glass_on_picker),
             ],
         },
         Page { title: t!("Меню правой кнопки", "Right-click menu", ja: "右クリック メニュー", pt: "Menu do botão direito", zh: "右键菜单").into(), rows: menu_rows() },
@@ -970,18 +1154,12 @@ fn arr_box(a: &App, cw: i32) -> Option<RECT> {
 
 /// The most the rows of `rows` rows can be scrolled in a client area `ch` px high (logical px).
 fn max_scroll(rows: usize, ch: i32) -> i32 {
-    (ROWS_TOP + ROW_H * rows as i32 + 24 - ch).max(0)
+    (ROWS_TOP + ROW_H * rows as i32 + 84 - ch).max(0)
 }
 
 /// Paints the title bar and border in the style's colours (Windows 11; older Windows ignores the calls and keeps its own).
 unsafe fn frame(hwnd: HWND) {
-    let t = theme();
-    let set = |attr: u32, v: u32| unsafe { windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute(hwnd, attr, &v as *const u32 as _, 4) };
-    set(20, !winrust_common::style::style().light() as u32); // dark caption buttons, except on the light style
-    set(35, t.side); // caption colour: one surface with the sidebar
-    set(36, t.fg); // caption text
-    set(34, t.sep); // border
-    set(33, if t.square { 1 } else { 2 }); // corners: square / round
+    unsafe { winrust_common::frame::set(hwnd) };
 }
 
 /// (Re)creates the fonts when the style's face (Segoe UI Variable / Consolas) differs from the one in use.
@@ -1010,8 +1188,21 @@ unsafe fn paint(hwnd: HWND) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.right, rc.bottom);
-        let (mem, bmp) = (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, cw, ch));
-        let old = SelectObject(mem, bmp);
+        // winrust-rt: Windows' blur or clear glass: painted per pixel (glass.rs Canvas): glass behind, text, cards and the
+        // prompt's edit box solid (that box is a real control: no glass around it)
+        let (pp, edit, dpi) = APP.with_borrow(|a| (a.pp_glass, a.edit, a.dpi));
+        let bands = if edit != 0 {
+            let (b, _) = bar(cw, ch, dpi);
+            [b.left, b.top, cw - b.right, ch - b.bottom]
+        } else {
+            [-1; 4]
+        };
+        if pp {
+            winrust_common::glass::bands(hwnd, bands);
+        }
+        let mut canvas = if pp { winrust_common::glass::Canvas::new(dc, cw, ch) } else { None };
+        let (mem, bmp) = match &canvas { Some(c) => (c.dc, null_mut()), None => (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, cw, ch)) };
+        let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
         let t = theme();
         APP.with_borrow(|a| {
             let p = |v: i32| (v as f64 * (a.dpi as f64 / 96.0)) as i32;
@@ -1029,11 +1220,27 @@ unsafe fn paint(hwnd: HWND) {
                 let kx = if lit { l + w - k - p(2) } else { l + p(2) };
                 shape(mem, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, if on.is_none() { mix(t.fg, t.card, 0.5) } else { rgb(255, 255, 255) }, rd(k));
             };
-            shape(mem, rc, t.bg, 0);
+            // winrust-rt: WinRust's own blur (common glass.rs): the blurred wallpaper under the window instead of the
+            // flat colours; the cards stay solid on it
+            let own = a.own_glass && {
+                let mut o = POINT { x: 0, y: 0 };
+                ClientToScreen(hwnd, &mut o);
+                winrust_common::glass::paint_own(mem, RECT { left: o.x, top: o.y, right: o.x + cw, bottom: o.y + ch }, t.bg, winrust_common::style::style().light())
+            };
+            if !own {
+                shape(mem, rc, t.bg, 0);
+            }
             // sidebar: one surface with the title bar, a hairline to the content
             winrust_common::style::backdrop(mem, RECT { left: p(SIDE), ..rc }, a.dpi as f32 / 96.0);
-            shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
+            if own {
+                winrust_common::glass::veil(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 90);
+            } else {
+                shape(mem, RECT { left: 0, top: 0, right: p(SIDE), bottom: ch }, t.side, 0);
+            }
             shape(mem, RECT { left: p(SIDE), top: 0, right: p(SIDE) + 1, bottom: ch }, t.sep, 0);
+            if let Some(c) = canvas.as_mut() {
+                c.snapshot(); // what is still this background at the end is glass
+            }
             for (i, pg) in a.pages.iter().enumerate() {
                 let r = RECT { left: p(10), top: p(NAV_TOP + NAV_H * i as i32), right: p(SIDE - 10), bottom: p(NAV_TOP + NAV_H * (i as i32 + 1) - 2) };
                 let sel = i == a.page;
@@ -1291,10 +1498,21 @@ unsafe fn paint(hwnd: HWND) {
                 RestoreDC(mem, saved);
             }
         });
-        BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
+        match canvas.as_mut() {
+            Some(c) => {
+                c.matte_bands(winrust_common::glass::window_glass_alpha(), bands);
+                winrust_common::glass::present(dc, c, 255);
+            }
+            None => {
+                BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY);
+            }
+        }
+        if !bmp.is_null() {
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+        }
+        drop(canvas);
         EndPaint(hwnd, &ps);
     }
 }
@@ -1396,6 +1614,26 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::HotPass => unsafe { open_prompt(_hwnd, Prompt::HotPass) },
         Op::Proxy => unsafe { open_prompt(_hwnd, Prompt::Proxy(false)) },
         Op::Pac => unsafe { open_prompt(_hwnd, Prompt::Proxy(true)) },
+        Op::GlassAccent => winrust_common::glass::set_accent_tint(!winrust_common::glass::accent_tint()), // winrust-rt
+        Op::StartTileGlass => winrust_common::style::set_start_tile_glass(!winrust_common::style::start_tile_glass()), // winrust-rt
+        Op::StartTileRound => winrust_common::style::set_start_tile_round(!winrust_common::style::start_tile_round()), // winrust-rt
+        Op::Start81SeeThrough => winrust_common::style::set_start81_see_through(!winrust_common::style::start81_see_through()), // winrust-rt
+        Op::Charms | Op::CharmsEdges | Op::CharmsCorners => {
+            // winrust-rt: the charms' switches (charms.txt)
+            let (on, edges, corners) = winrust_common::style::charms();
+            match op {
+                Op::Charms => winrust_common::style::set_charms(!on, edges, corners),
+                Op::CharmsEdges if on => winrust_common::style::set_charms(on, !edges, corners),
+                Op::CharmsCorners if on => winrust_common::style::set_charms(on, edges, !corners),
+                _ => {}
+            }
+        }
+        Op::FastEdgePrev => winrust_common::style::set_fast_edge_prev(!winrust_common::style::fast_edge_prev()), // winrust-rt
+        Op::GlassPart(i) => {
+            if let Some(&p) = winrust_common::glass::PARTS.get(i as usize) {
+                winrust_common::glass::set_part_on(p, !winrust_common::glass::part_on(p));
+            }
+        }
         _ => {}
     }
 }
@@ -1513,7 +1751,17 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                     }
                     Cmd::Wallpaper => {
                         if sys::pick_wallpaper(hwnd).is_ok() {
-                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado").into());
+                            let name = sys::wallpaper_name();
+                            APP.with_borrow_mut(|a| {
+                                if let Some(p) = a.pages.get_mut(7) {
+                                    for row in &mut p.rows {
+                                        if let Row::Item(l, _, Cmd::Wallpaper) = row {
+                                            *l = name.clone();
+                                        }
+                                    }
+                                }
+                            });
+                            say(t!("Обои изменены", "Wallpaper changed", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", zh: "壁纸已更改").into());
                         }
                     }
                     Cmd::EmptyBin => {
@@ -1607,6 +1855,7 @@ unsafe fn close_prompt(hwnd: HWND) {
             SetWindowTextW(ed as HWND, wide("").as_ptr());
             DestroyWindow(ed as HWND);
             SetFocus(hwnd);
+            reglass(hwnd); // winrust-rt: no edit box now: the glass may come back
         }
     }
 }
@@ -1639,6 +1888,7 @@ unsafe fn open_prompt(hwnd: HWND, pr: Prompt) {
         EDIT_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
         SetFocus(ed);
         APP.with_borrow_mut(|a| (a.prompt, a.edit, a.msg) = (Some(pr), ed as isize, None));
+        reglass(hwnd); // winrust-rt: an edit box now: solid under Windows' blur
         InvalidateRect(hwnd, null(), 0);
     }
 }
@@ -1783,7 +2033,7 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
         AppendMenuW(m, MF_STRING, 2, forget.as_ptr());
         let mut pt = POINT { x, y };
         ClientToScreen(hwnd, &mut pt);
-        let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, null());
+        let cmd = winrust_common::menu::track(hwnd, m, pt.x, pt.y) as i32; // the shared WinRust menu
         DestroyMenu(m);
         match cmd {
             1 if n.connected => drop(wifi::disconnect()),
@@ -1796,11 +2046,77 @@ unsafe fn wifi_menu(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
+fn touch_press() -> bool {
+    unsafe { GetMessageExtraInfo() as usize & 0xFFFF_FF00 == 0xFF51_5700 }
+}
+
+unsafe fn do_click(hwnd: HWND, x: i32, y: i32, cw: i32) {
+    unsafe {
+    let rc = RECT { left: 0, top: 0, right: cw, bottom: 0 };
+    match click(x, y, cw) {
+        Some(Act::Do(Op::Radio)) => {
+            wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
+            SetTimer(hwnd, 2, 1500, None);
+        }
+        Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
+        Some(Act::Do(op)) => display_or_mute(hwnd, op),
+        Some(Act::Pick(op, row)) => open_pick(hwnd, op, row),
+        Some(Act::Menu(clsid, on)) => {
+            menu::set(&clsid, on);
+            refresh_page(hwnd);
+        }
+        Some(Act::Volume(v, src)) => {
+            audio::set_volume(src, v);
+            SetCapture(hwnd);
+            APP.with_borrow_mut(|a| a.drag = Some(src));
+        }
+        Some(Act::Cmd(cmd)) => {
+            let label = APP.with_borrow(|a| row_at_scrolled(a, y).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
+                Row::Item(l, ..) => Some(l.clone()),
+                _ => None,
+            }));
+            run_cmd(hwnd, &label.unwrap_or_default(), cmd);
+        }
+        Some(Act::Arr(x, y)) => {
+            let started = APP.with_borrow_mut(|a| {
+                let bx = arr_box(a, rc.right)?;
+                let (px, py) = arr_map(&a.layout, bx).desk(x, y);
+                let i = a.layout.iter().position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)?;
+                let m = a.layout[i];
+                a.arr = Some(ArrDrag { idx: i, grab: (px - m.x, py - m.y), cur: (m.x, m.y), moved: false });
+                Some(())
+            });
+            if started.is_some() {
+                SetCapture(hwnd);
+            }
+        }
+        Some(Act::Page(i)) => goto(hwnd, i),
+        Some(Act::Flip(k, n, v)) => {
+            if sys::set_hkcu_dword(k, n, v) {
+                if k == PERSONALIZE {
+                    sys::announce_theme();
+                } else if k == ext::INET {
+                    ext::proxy_changed();
+                }
+            }
+        }
+        Some(Act::Wifi(n)) => wifi_click(hwnd, n),
+        Some(Act::Adapter(name)) => {
+            EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
+            refresh_page(hwnd);
+        }
+        None => {}
+    }
+    InvalidateRect(hwnd, null(), 0);
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the topbar menu: repaint in it
             frame(hwnd);
+            reglass(hwnd); // winrust-rt: and the glass (it may be what changed)
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
@@ -1810,7 +2126,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_ERASEBKGND => 1,
+            // winrust-rt: WinRust's own blur shows the wallpaper under the window: moved, it shows another part. The live
+            // blur captures the screen for it, so that waits for the end of the move (WM_EXITSIZEMOVE).
+            WM_MOVE => {
+                let live = winrust_common::glass::effective() == winrust_common::glass::Glass::Live;
+                if !live && APP.with(|c| c.try_borrow().is_ok_and(|a| a.own_glass)) {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                if APP.with(|c| c.try_borrow().is_ok_and(|a| a.own_glass)) {
+                    winrust_common::glass::live_capture(hwnd); // the live blur: what is below it at its new place
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
             WM_SIZE | WM_SETTINGCHANGE => {
+                if msg == WM_SETTINGCHANGE {
+                    reglass(hwnd); // winrust-rt: Windows' transparency switch or the wallpaper changed
+                }
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
                 if ed != 0 {
@@ -1909,6 +2244,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_TIMER if wp == 2 => {
+                if IsIconic(hwnd) != 0 {
+                    SetTimer(hwnd, 2, 4000, None);
+                    return 0; // no COM, WLAN, RAS or audio refresh while the window is minimised
+                }
                 let (page, n) = APP.with_borrow_mut(|a| {
                     a.ticks += 1;
                     (a.page, a.ticks)
@@ -1935,6 +2274,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSEMOVE => {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                let panning = APP.with_borrow_mut(|a| {
+                    let Some(p) = a.pan.as_mut() else { return false };
+                    if !p.moved && (x - p.x).abs() + (y - p.y).abs() < a.dpi * 10 / 96 {
+                        return false;
+                    }
+                    p.moved = true;
+                    if p.pick {
+                        if let Some(pk) = a.pick.as_mut() {
+                            let max = pk.items.len().saturating_sub(PICK_MAX) as i32;
+                            pk.top = ((p.scroll - (y - p.y) * 96 / a.dpi.max(1)) / PICK_ROW).clamp(0, max) as usize;
+                        }
+                    } else {
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        let n = a.pages.get(a.page).map_or(0, |pg| pg.rows.len());
+                        a.scroll = (p.scroll - (y - p.y) * 96 / a.dpi.max(1)).clamp(0, max_scroll(n, rc.bottom * 96 / a.dpi.max(1)));
+                    }
+                    true
+                });
+                if panning {
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
                 if let Some(src) = APP.with_borrow(|a| a.drag) {
                     let (mut rc, dpi) = (std::mem::zeroed::<RECT>(), APP.with_borrow(|a| a.dpi));
                     GetClientRect(hwnd, &mut rc);
@@ -1985,6 +2348,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
                 0
             }
+            WM_CAPTURECHANGED => {
+                APP.with_borrow_mut(|a| a.pan = None);
+                0
+            }
             WM_MOUSELEAVE => {
                 if APP.with_borrow_mut(|a| a.hover.take().is_some()) {
                     InvalidateRect(hwnd, null(), 0);
@@ -1992,6 +2359,30 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_LBUTTONUP => {
+                let pan = APP.with_borrow_mut(|a| a.pan.take());
+                if let Some(p) = pan {
+                    ReleaseCapture();
+                    if p.moved {
+                        return 0;
+                    }
+                    if p.pick {
+                        let picked = APP.with_borrow_mut(|a| {
+                            let mut rc: RECT = std::mem::zeroed();
+                            GetClientRect(hwnd, &mut rc);
+                            let it = pick_item(a, rc.right, rc.bottom, p.x, p.y);
+                            a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
+                        });
+                        if let Some(Some((op, i))) = picked {
+                            choose(hwnd, op, i);
+                        }
+                    } else {
+                        let mut rc: RECT = std::mem::zeroed();
+                        GetClientRect(hwnd, &mut rc);
+                        do_click(hwnd, p.x, p.y, rc.right);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                    return 0;
+                }
                 ReleaseCapture();
                 let dropped = APP.with_borrow_mut(|a| {
                     a.drag = None;
@@ -2019,6 +2410,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut rc);
                 // an open list takes the click: an item is chosen, anywhere else only closes it
                 let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                if touch_press() && APP.with_borrow(|a| a.pick.is_some()) {
+                    let scroll = APP.with_borrow(|a| a.pick.as_ref().map_or(0, |pk| pk.top as i32 * PICK_ROW));
+                    APP.with_borrow_mut(|a| a.pan = Some(Pan { pick: true, x, y, scroll, moved: false }));
+                    SetCapture(hwnd);
+                    return 0;
+                }
                 if let Some(picked) = APP.with_borrow_mut(|a| {
                     let it = pick_item(a, rc.right, rc.bottom, x, y);
                     a.pick.take().map(|pk| it.map(|i| (pk.op, i)))
@@ -2029,67 +2426,31 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     InvalidateRect(hwnd, null(), 0);
                     return 0;
                 }
+                // a visible floating bar owns its clicks; do not activate the row covered by it
+                let on_bar = APP.with_borrow(|a| {
+                    if a.pending == 0 && a.prompt.is_none() && a.msg.is_none() {
+                        return false;
+                    }
+                    let (r, _) = bar(rc.right, rc.bottom, a.dpi);
+                    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+                });
+                if on_bar {
+                    return 0;
+                }
                 // a finished Wi-Fi message goes with the next click; a prompt or a running connection keeps its own
                 APP.with_borrow_mut(|a| {
                     if a.prompt.is_none() && a.connecting.is_none() {
                         a.msg = None;
                     }
                 });
-                match click((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32, rc.right) {
-                    Some(Act::Do(Op::Radio)) => {
-                        wifi::set_radio(!RADIO.get().is_some_and(|r| r.0));
-                        SetTimer(hwnd, 2, 1500, None);
-                    }
-                    Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
-                    Some(Act::Do(op)) => display_or_mute(hwnd, op),
-                    Some(Act::Pick(op, row)) => open_pick(hwnd, op, row),
-                    Some(Act::Volume(v, src)) => {
-                        audio::set_volume(src, v);
-                        SetCapture(hwnd);
-                        APP.with_borrow_mut(|a| a.drag = Some(src));
-                    }
-                    Some(Act::Cmd(cmd)) => {
-                        let label = APP.with_borrow(|a| row_at_scrolled(a, (lp >> 16) as i16 as i32).and_then(|i| match a.pages.get(a.page)?.rows.get(i)? {
-                            Row::Item(l, ..) => Some(l.clone()),
-                            _ => None,
-                        }));
-                        run_cmd(hwnd, &label.unwrap_or_default(), cmd);
-                    }
-                    Some(Act::Arr(x, y)) => {
-                        let started = APP.with_borrow_mut(|a| {
-                            let bx = arr_box(a, rc.right)?;
-                            let (px, py) = arr_map(&a.layout, bx).desk(x, y);
-                            let i = a.layout.iter().position(|m| px >= m.x && px < m.x + m.w && py >= m.y && py < m.y + m.h)?;
-                            let m = a.layout[i];
-                            a.arr = Some(ArrDrag { idx: i, grab: (px - m.x, py - m.y), cur: (m.x, m.y), moved: false });
-                            Some(())
-                        });
-                        if started.is_some() {
-                            SetCapture(hwnd);
-                        }
-                    }
-                    Some(Act::Page(i)) => goto(hwnd, i),
-                    Some(Act::Flip(k, n, v)) => {
-                        if sys::set_hkcu_dword(k, n, v) {
-                            if k == PERSONALIZE {
-                                sys::announce_theme();
-                            } else if k == ext::INET {
-                                ext::proxy_changed();
-                            }
-                        }
-                    }
-                    Some(Act::Menu(clsid, on)) => {
-                        menu::set(&clsid, on);
-                        refresh_page(hwnd);
-                    }
-                    Some(Act::Wifi(n)) => wifi_click(hwnd, n),
-                    Some(Act::Adapter(name)) => {
-                        EXPANDED.with_borrow_mut(|e| *e = if e.as_deref() == Some(name.as_str()) { None } else { Some(name) });
-                        refresh_page(hwnd);
-                    }
-                    None => {}
+                let direct_drag = matches!(click(x, y, rc.right), Some(Act::Volume(..) | Act::Arr(..)));
+                if touch_press() && !direct_drag {
+                    let scroll = APP.with_borrow(|a| a.scroll);
+                    APP.with_borrow_mut(|a| a.pan = Some(Pan { pick: false, x, y, scroll, moved: false }));
+                    SetCapture(hwnd);
+                    return 0;
                 }
-                InvalidateRect(hwnd, null(), 0);
+                do_click(hwnd, x, y, rc.right);
                 0
             }
             WM_RBUTTONUP => {
@@ -2144,6 +2505,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_DESTROY => {
+                if APP.with_borrow(|a| a.pending > 0) {
+                    display::revert(); // an unconfirmed mode must not strand the user with a blank screen
+                }
                 PostQuitMessage(0);
                 0
             }
@@ -2153,6 +2517,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn main() {
+    winrust_common::crash::install("rust-settings"); // winrust-rt: crash-rust-settings.log on a panic
+    winrust_common::glass::set_app(winrust_common::glass::Part::Settings); // winrust-rt: its glass switch
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
     if std::env::args().nth(1).as_deref() == Some("--nightlight") {
         return ext::night_helper(); // the colour filter's background process, see ext.rs
     }
@@ -2166,7 +2533,7 @@ fn main() {
         input.GdiplusVersion = 1;
         windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut token, &input, null_mut()); // for the smooth rounded shapes
         SetProcessDPIAware();
-        let dpi = GetDpiForSystem() as i32;
+        let dpi = winrust_common::dpi::system();
         let start = std::env::args().nth(1).map_or(0, |a| page_for(&a));
         let (pg, lay) = (pages(), display::layout()); // read before the borrow: COM calls inside can run the window procedure
         APP.with_borrow_mut(|a| (a.pages, a.page, a.dpi, a.layout) = (pg, start, dpi, lay));
@@ -2176,6 +2543,7 @@ fn main() {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 940 * dpi / 96, 620 * dpi / 96, null_mut(), null_mut(), inst, null());
         frame(hwnd);
+        reglass(hwnd); // winrust-rt: the chosen glass (common glass.rs)
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         wifi::watch(hwnd);
         goto(hwnd, start); // reads the page fresh and starts what it needs (a Wi-Fi scan, the Bluetooth lists)
@@ -2211,7 +2579,7 @@ mod tests {
     #[test]
     fn short_pages_do_not_scroll_and_long_ones_stop_at_the_end() {
         assert_eq!(max_scroll(3, 620), 0);
-        assert_eq!(max_scroll(20, 620), ROWS_TOP + ROW_H * 20 + 24 - 620);
+        assert_eq!(max_scroll(20, 620), ROWS_TOP + ROW_H * 20 + 84 - 620);
     }
 
     #[test]

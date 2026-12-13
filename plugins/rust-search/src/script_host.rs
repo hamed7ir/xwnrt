@@ -103,6 +103,9 @@ fn ft(f: windows_sys::Win32::Foundation::FILETIME) -> u64 {
 
 impl Host for WinHost {
     fn open(&self, t: &str) {
+        if winrust_common::launch::store(t) {
+            return;
+        }
         unsafe { ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(t).as_ptr(), null(), null(), SW_SHOWNORMAL) };
     }
     fn say(&self, title: &str, text: &str) {

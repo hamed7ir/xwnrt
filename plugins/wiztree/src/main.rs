@@ -5,17 +5,22 @@
 // shortcuts: one level of the tree at a time, the 300 biggest items; a folder's own index size is not counted (see common/src/mft.rs).
 use winrust_common::{t, tf};
 use winrust_common::mft::*;
-use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ptr::{null, null_mut},
+    sync::atomic::{AtomicU32, Ordering::Relaxed},
+};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::Dwm::*,
     Graphics::Gdi::*,
     Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives},
     System::LibraryLoader::GetModuleHandleW,
-    UI::{HiDpi::GetDpiForSystem, Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::*, Shell::{IsUserAnAdmin, ShellExecuteW}, WindowsAndMessaging::*},
 };
 
-const WM_DONE: u32 = WM_APP + 1; // lparam = Box<Result<Tree, String>>
+const WM_DONE: u32 = WM_APP + 1; // lparam = Box<(u32, Result<Tree, String>)>
+static GEN: AtomicU32 = AtomicU32::new(0);
 const DRIVE_FIXED: u32 = 3;
 const MAX_CELLS: usize = 300;
 
@@ -53,8 +58,22 @@ struct App {
     hot: Option<usize>,
     dpi: i32,
     font: isize,
+    own: bool,   // winrust-rt: WinRust's own blur under the map
+    glass: bool, // winrust-rt: Windows' blur / clear glass behind it, drawn per pixel (text and the map stay solid)
 }
 thread_local! { static APP: RefCell<App> = RefCell::new(App { drive: 'C', cur: ROOT, dpi: 96, ..Default::default() }) }
+
+/// winrust-rt: the window's glass (glass::window_look): WinRust's own blur painted under the map, or Windows' blur /
+/// clear glass behind a window drawn per pixel, or none.
+unsafe fn reglass(hwnd: HWND) {
+    let look = unsafe { winrust_common::glass::window_look(hwnd, winrust_common::style::pal().bg, false) }; // no real controls
+    if look == winrust_common::glass::Look::Glass {
+        unsafe { winrust_common::glass::bands(hwnd, [-1; 4]) }; // no controls: the whole client area is glass
+    }
+    APP.with_borrow_mut(|a| (a.own, a.glass) = (look == winrust_common::glass::Look::Own, look == winrust_common::glass::Look::Glass));
+    unsafe { winrust_common::backdrop::live_capture(hwnd) }; // WinRust's live blur: what is behind it now
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
@@ -132,29 +151,41 @@ fn rescan(hwnd: HWND, drive: char) {
         a.status = tf!("Чтение MFT диска {drive}: ...", "Reading the MFT of {drive}: ...", ja: "ドライブ {drive}: の MFT を読み込んでいます...", pt: "Lendo a MFT de {drive}: ...", zh: "正在读取 {drive}: 的 MFT…");
     });
     unsafe { InvalidateRect(hwnd, null(), 0) };
+    let generation = GEN.fetch_add(1, Relaxed) + 1;
     let h = hwnd as isize;
     std::thread::spawn(move || {
         let r: Result<Tree, String> = scan(drive).map(build);
-        unsafe { PostMessageW(h as HWND, WM_DONE, 0, Box::into_raw(Box::new(r)) as isize) };
+        unsafe { PostMessageW(h as HWND, WM_DONE, 0, Box::into_raw(Box::new((generation, r))) as isize) };
     });
 }
 
-/// A dark caption on the dark styles (#301).
+/// Match the window frame to the WinRust theme.
 unsafe fn title_bar(hwnd: HWND) {
-    let dark = !winrust_common::style::style().light() as i32;
-    unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE as u32, &dark as *const _ as _, 4) };
+    unsafe { winrust_common::frame::set(hwnd) };
 }
 
 unsafe fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
+        render(hwnd, dc);
+        EndPaint(hwnd, &ps);
+    }
+}
+
+/// Draws the window into `dc` (WM_PAINT; WM_PRINTCLIENT for PrintWindow, winrust-rt).
+unsafe fn render(hwnd: HWND, dc: HDC) {
+    unsafe {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, w, h);
-        let old = SelectObject(mem, bmp);
+        // winrust-rt: Windows' glass: drawn per pixel (glass.rs Canvas), what stays background is glass
+        let mut canvas = if APP.with_borrow(|a| a.glass) { winrust_common::glass::Canvas::new(dc, w, h) } else { None };
+        let (mem, bmp) = match &canvas {
+            Some(c) => (c.dc, null_mut()),
+            None => (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, w, h)),
+        };
+        let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
         APP.with_borrow_mut(|a| {
             let k = a.dpi as f64 / 96.0;
             let (top, bot) = ((44.0 * k) as i32, (30.0 * k) as i32);
@@ -164,7 +195,13 @@ unsafe fn paint(hwnd: HWND) {
                 DeleteObject(b as _);
             };
             let pal = winrust_common::style::pal();
-            fill(&rc, pal.bg);
+            // winrust-rt: WinRust's own blur under the map (a kept copy: hovering repaints)
+            if !(a.own && winrust_common::backdrop::paint(hwnd, mem, rc, 0, 0, pal.bg, winrust_common::style::style().light())) {
+                fill(&rc, pal.bg);
+            }
+            if let Some(c) = canvas.as_mut() {
+                c.snapshot();
+            }
             SelectObject(mem, a.font as _);
             SetBkMode(mem, TRANSPARENT as _);
             let text = |s: &str, mut r: RECT, c: u32, fmt: u32| {
@@ -207,11 +244,18 @@ unsafe fn paint(hwnd: HWND) {
             text(&head, RECT { left: (12.0 * k) as i32, top: 0, right: w - 12, bottom: top }, pal.accent, one);
             text(&foot, RECT { left: (12.0 * k) as i32, top: h - bot, right: w - 12, bottom: h }, pal.dim, one);
         });
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
-        EndPaint(hwnd, &ps);
+        match canvas.as_mut() {
+            Some(c) => {
+                c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]); // no controls: the whole client
+                winrust_common::glass::present(dc, c, 255);
+            }
+            None => {
+                BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp as _);
+                DeleteDC(mem);
+            }
+        }
     }
 }
 
@@ -230,12 +274,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the bar's menu
             title_bar(hwnd);
+            reglass(hwnd);
             InvalidateRect(hwnd, null(), 0);
             return 0;
         }
         match msg {
             WM_CREATE => {
-                let dpi = GetDpiForSystem() as i32;
+                let dpi = winrust_common::dpi::system();
                 let f = CreateFontW(-(15 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
                 0
@@ -244,16 +289,46 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 paint(hwnd);
                 0
             }
+            WM_PRINTCLIENT => {
+                render(hwnd, wp as HDC); // winrust-rt: PrintWindow (pictures of the window) gets the same drawing
+                0
+            }
             WM_ERASEBKGND => 1,
-            WM_DONE => {
-                match *Box::from_raw(lp as *mut Result<Tree, String>) {
-                    Ok(t) => APP.with_borrow_mut(|a| {
-                        a.status = String::new();
-                        a.tree = Some(t);
-                    }),
-                    Err(e) => APP.with_borrow_mut(|a| a.status = e),
-                }
+            // winrust-rt: the blur shows what is under the window, so it follows the window
+            WM_MOVE if APP.with_borrow(|a| a.own) && winrust_common::backdrop::repaint_on_move() => {
                 InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            // WinRust's live blur: a new capture of what is behind once the move ends (not on every step of a drag)
+            WM_EXITSIZEMOVE if APP.with_borrow(|a| a.own) => {
+                winrust_common::backdrop::live_capture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
+            WM_SIZE => {
+                // winrust-rt: WinRust's live blur: a resize outside a drag (maximise, restore, snap) is captured at once
+                if APP.with_borrow(|a| a.own) && !winrust_common::backdrop::in_move_size() {
+                    winrust_common::backdrop::live_capture(hwnd);
+                }
+                InvalidateRect(hwnd, null(), 0); // the map is laid out for the new size (and the blur made again)
+                0
+            }
+            WM_SETTINGCHANGE => {
+                reglass(hwnd); // Windows' transparency switch or the wallpaper changed
+                DefWindowProcW(hwnd, msg, wp, lp)
+            }
+            WM_DONE => {
+                let (generation, r) = *Box::from_raw(lp as *mut (u32, Result<Tree, String>));
+                if generation == GEN.load(Relaxed) {
+                    match r {
+                        Ok(t) => APP.with_borrow_mut(|a| {
+                            a.status = String::new();
+                            a.tree = Some(t);
+                        }),
+                        Err(e) => APP.with_borrow_mut(|a| a.status = e),
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_MOUSEMOVE => {
@@ -310,6 +385,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_DESTROY => {
+                winrust_common::backdrop::forget(hwnd);
                 PostQuitMessage(0);
                 0
             }
@@ -366,6 +442,8 @@ fn take_note() -> Option<Vec<String>> {
 }
 
 fn main() {
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
+    winrust_common::glass::set_app(winrust_common::glass::Part::DiskUsage); // winrust-rt: its own glass switch
     unsafe {
         let mut args: Vec<String> = std::env::args().skip(1).collect();
         if args.is_empty() {
@@ -399,6 +477,7 @@ fn main() {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         title_bar(hwnd);
+        reglass(hwnd);
         rescan(hwnd, drive);
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {

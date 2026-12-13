@@ -48,6 +48,27 @@ fn radios() -> Vec<Radio> {
     Radio::GetRadiosAsync().and_then(|a| a.join()).map(|v| v.into_iter().collect()).unwrap_or_default()
 }
 
+/// The Win32 radio present on builds whose WinRT radio list is empty (15035). Presence enables device enumeration;
+/// it is not a claim that Windows' newer radio switch exists.
+fn win32_radio() -> Option<bool> {
+    use windows_sys::Win32::{Devices::Bluetooth::*, Foundation::CloseHandle};
+    let find;
+    let mut radio = std::ptr::null_mut();
+    let params = BLUETOOTH_FIND_RADIO_PARAMS { dwSize: size_of::<BLUETOOTH_FIND_RADIO_PARAMS>() as u32 };
+    unsafe {
+        find = BluetoothFindFirstRadio(&params, &mut radio);
+        if find.is_null() {
+            return None;
+        }
+        BluetoothFindRadioClose(find);
+        let mut info: BLUETOOTH_RADIO_INFO = std::mem::zeroed();
+        info.dwSize = size_of::<BLUETOOTH_RADIO_INFO>() as u32;
+        let ok = BluetoothGetRadioInfo(radio, &mut info) == 0;
+        CloseHandle(radio);
+        ok.then_some(true)
+    }
+}
+
 /// Radio and device lists, read again in a thread (one at a time); `done` runs afterwards (to repaint).
 pub fn refresh(done: impl FnOnce() + Send + 'static) {
     if BUSY.swap(true, Relaxed) {
@@ -56,7 +77,7 @@ pub fn refresh(done: impl FnOnce() + Send + 'static) {
     std::thread::spawn(move || {
         let rs = radios();
         let bt: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).collect();
-        let bt_on = (!bt.is_empty()).then(|| bt.iter().any(|r| r.State().is_ok_and(|s| s == RadioState::On)));
+        let bt_on = if bt.is_empty() { win32_radio() } else { Some(bt.iter().any(|r| r.State().is_ok_and(|s| s == RadioState::On))) };
         let air = (!rs.is_empty()).then(|| rs.iter().all(|r| r.State().is_ok_and(|s| s != RadioState::On)));
         let paired = if bt_on == Some(true) { list(true) } else { vec![] };
         with(|s| (s.bt, s.air, s.paired) = (bt_on, air, paired));
