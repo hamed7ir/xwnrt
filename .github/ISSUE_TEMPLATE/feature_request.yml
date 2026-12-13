@@ -1,0 +1,22 @@
+name: Feature request
+description: Suggest something for the arm32 fork.
+title: '[feat] '
+labels: ['enhancement']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        We are focused on arm32 Windows tablets and Windows RT 8.1 right now, but we read every suggestion.
+  - type: textarea
+    id: idea
+    attributes:
+      label: What do you want?
+      description: Describe the feature and why it matters for arm32 / Windows RT.
+      placeholder: I want the 8.1 start screen to show live tile badges for mail.
+    validations:
+      required: true
+  - type: textarea
+    id: upstream
+    attributes:
+      label: Upstream status
+      description: Is this in upstream WinRust already? If yes, does it work there?

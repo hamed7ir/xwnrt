@@ -1,0 +1,46 @@
+name: Bug report
+description: Report something that does not work on arm32 Windows.
+title: '[bug] '
+labels: ['bug']
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for trying winrust-next. The more details you give, the faster we can reproduce it.
+  - type: input
+    id: device
+    attributes:
+      label: Device and Windows build
+      description: e.g. Surface 2, Windows 10 15035 arm32
+      placeholder: Surface 2, Windows 10 15035
+    validations:
+      required: true
+  - type: input
+    id: kit
+    attributes:
+      label: Kit version
+      description: The winrust-rt-ui-kit file you installed, e.g. kit 27
+      placeholder: kit 27
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: Describe the problem and what you expected.
+      placeholder: The start menu opened but tapping a tile did nothing.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: List the clicks / taps / keys that trigger it.
+      placeholder: |
+        1. Open start
+        2. Tap Notepad tile
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Run collect.cmd from the kit and attach the results, or add screenshots.
