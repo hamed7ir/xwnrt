@@ -211,8 +211,43 @@ pub(crate) fn task_user() -> String {
 
 /// PowerShell: `$p` = this shell's CurrentUserCurrentHost profile of the target user (Documents may be redirected: the
 /// User Shell Folders value of that user's hive says where).
+/// winrust-rt: a scheduled task for the signed-in user, written as Task Scheduler XML (version 1.2) and registered with
+/// schtasks.exe. PowerShell's ScheduledTasks commands fail on Windows 10 15035 ARM32 (and cost 30-60 MB and 0.3 s
+/// elsewhere); schtasks.exe with task XML works from Windows 7 to 11. `logon`: start at that user's sign-in; `highest`:
+/// the highest run level (no UAC prompt for an administrator); `parallel`: several instances may run.
+pub(crate) fn xml_task(name: &str, exe: &Path, args: &str, logon: bool, highest: bool, parallel: bool) -> bool {
+    let Ok(s) = init() else { return false };
+    let esc = |v: &str| v.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;");
+    let user = esc(&s.sid);
+    let trigger = if logon { format!("<Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{user}</UserId></LogonTrigger></Triggers>") } else { String::new() };
+    let args = if args.is_empty() { String::new() } else { format!("<Arguments>{}</Arguments>", esc(args)) };
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">{trigger}\
+         <Principals><Principal id=\"Author\"><UserId>{user}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>{}</RunLevel></Principal></Principals>\
+         <Settings><MultipleInstancesPolicy>{}</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority></Settings>\
+         <Actions Context=\"Author\"><Exec><Command>{}</Command>{args}</Exec></Actions></Task>",
+        if highest { "HighestAvailable" } else { "LeastPrivilege" },
+        if parallel { "Parallel" } else { "IgnoreNew" },
+        esc(&exe.display().to_string())
+    );
+    let path = env::temp_dir().join(format!("winrust-task-{name}.xml"));
+    let mut bytes = vec![0xFF, 0xFE]; // UTF-16LE with its BOM, as the XML declaration says
+    bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+    if fs::write(&path, bytes).is_err() {
+        return false;
+    }
+    let ok = run("schtasks", &["/Create", "/TN", name, "/XML", &path.to_string_lossy(), "/F"]).is_ok();
+    let _ = fs::remove_file(&path);
+    log(&format!("task {name}: {}", if ok { "made with schtasks /xml" } else { "schtasks /xml failed, trying PowerShell" }));
+    ok
+}
+
 /// Logon task (Limited) for the signed-in user: unlike a HKCU Run value it cannot land in an MSIX package's private registry copy.
 pub(crate) fn logon_task(name: &str, exe: &Path) -> bool {
+    if xml_task(name, exe, "", true, false, false) {
+        return true;
+    }
     let task = format!("{} Register-ScheduledTask -TaskName {name} -Force -Action (New-ScheduledTaskAction -Execute '{}') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), exe.display());
     ps(&task).is_ok()
 }

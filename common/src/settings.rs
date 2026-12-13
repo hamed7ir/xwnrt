@@ -86,14 +86,28 @@ fn settings_window(pid: u32) -> Option<(HWND, HWND)> {
 
 /// A fullscreen game keeps the screen: Settings opens behind it unless it is brought to the front.
 fn raise() {
-    let Some((_, frame)) = proc::pids(SETTINGS).into_iter().find_map(settings_window) else { return };
-    unsafe {
+    let Some(sp) = proc::pids(SETTINGS).first().copied() else { return };
+    let front = |o: HWND| unsafe {
         keybd_event(0x12, 0, 0, 0); // an Alt tap lets SetForegroundWindow through
         keybd_event(0x12, 0, 2, 0);
-        if IsIconic(frame) != 0 {
-            ShowWindow(frame, 9); // SW_RESTORE, only when minimized: a maximized window stays maximized
+        ShowWindow(o, 9); // SW_RESTORE
+        SetForegroundWindow(o);
+    };
+    let cls = w("Windows.UI.Core.CoreWindow");
+    let mut c = std::ptr::null_mut();
+    loop {
+        c = unsafe { FindWindowExW(std::ptr::null_mut(), c, cls.as_ptr(), std::ptr::null()) };
+        if c.is_null() {
+            break;
         }
-        SetForegroundWindow(frame);
+        if pid_of(c) == sp {
+            let o = unsafe { GetWindow(c, 4) }; // GW_OWNER
+            return front(if o.is_null() { c } else { o });
+        }
+    }
+    // winrust-rt: a shown app's window is a child of its frame, not a top-level window: the frame is what comes to the front
+    if let Some(f) = crate::uwp::frame_of(sp) {
+        front(f);
     }
 }
 
@@ -121,7 +135,7 @@ fn seen(h: HWND) -> bool {
 /// Whether a Settings process shows a window. A child CoreWindow is judged by its frame only: the cloak is on the frame,
 /// and asking a child window for it fails, which `seen` would take as "not cloaked".
 fn showing(pid: u32) -> bool {
-    settings_window(pid).is_some_and(|(core, frame)| if frame == core { seen(core) } else { seen(frame) || (unsafe { GetAncestor(core, GA_ROOT) } == core && seen(core)) })
+    crate::uwp::showing(pid)
 }
 
 /// A Settings process that is no use: hung (opened before the shell was ready), or closed but kept alive suspended with
@@ -136,7 +150,7 @@ fn any_hung() -> bool {
 }
 
 /// Before a launch: every Settings process that does not show a window. After it: only hung ones (a fresh one has no window yet).
-fn kill_stale() {
+pub(crate) fn kill_stale() {
     proc::pids(SETTINGS).into_iter().filter(|&p| stale(p)).for_each(proc::kill);
 }
 
@@ -220,80 +234,29 @@ const LENT: &str = "Local\\WinRust-ExplorerLent";
 /// True while a Settings page holds Explorer as the shell (rs-shell must not raise our desktop then: a desktop raised under it
 /// leaves Settings cloaked, and Explorer stays forever waiting for a window that never shows). A named object, set before our
 /// desktop is ended, so there is no moment where the desktop is gone and Explorer not yet visible as the shell.
-pub fn explorer_lent() -> bool {
-    use windows_sys::Win32::{Foundation::{CloseHandle, ERROR_ACCESS_DENIED, GetLastError}, System::Threading::OpenMutexW};
-    let h = unsafe { OpenMutexW(0x0010_0000 /* SYNCHRONIZE */, 0, w(LENT).as_ptr()) };
-    if h.is_null() {
-        return unsafe { GetLastError() } == ERROR_ACCESS_DENIED; // made by the elevated bar: exists, just not ours to open
-    }
-    unsafe { CloseHandle(h) };
-    true
-}
+pub use crate::uwp::explorer_lent;
 
 fn run(uri: &str) {
     kill_stale();
-    let mut started = false;
-    let mut lent = std::ptr::null_mut();
-    if !explorer_shell() {
-        lent = unsafe { windows_sys::Win32::System::Threading::CreateMutexW(std::ptr::null(), 0, w(LENT).as_ptr()) };
-        // our desktop is a window of class Progman too: with it up Explorer thinks a shell exists and starts as a plain folder host
-        proc::pids("rust-explorer.exe").into_iter().filter(|&p| has_desktop(p)).for_each(proc::kill);
-        // a frame host left from an earlier Explorer stays tied to that dead shell: the Settings frame it hosts is cloaked for
-        // good. Without a shell its windows are not on screen anyway; COM starts a fresh one for the new Explorer.
-        proc::pids("ApplicationFrameHost.exe").into_iter().for_each(proc::kill);
-        mark_autostart_done();
-        let _ = proc::start_shell_explorer();
-        wait(200, explorer_shell);
-        // the shell window appears before the immersive shell services behind it are up
-        wait(150, explorer_tray);
-        sleep(Duration::from_secs(1));
-        started = true;
-    }
-    // through explorer.exe: the page opens with the user's normal token even when this process is elevated
-    // Explorer that never became the shell would take the address for a folder and show a file window (#328)
-    for _ in 0..if explorer_shell() { 2 } else { 0 } {
-        let _ = Command::new(r"C:\Windows\explorer.exe").arg(uri).status();
-        wait(80, || !proc::pids(SETTINGS).is_empty());
-        // a cold start takes several seconds to make its window: raise it once it is there, not at a fixed moment
-        wait(100, || proc::pids(SETTINGS).into_iter().any(showing));
-        sleep(Duration::from_millis(300));
-        raise();
-        sleep(Duration::from_secs(3));
-        raise();
-        if !any_hung() {
-            break;
-        }
-        kill_hung();
-    }
-    if started {
-        // ends when Settings is closed, or when it hangs for good
-        // the PIN / Windows Hello dialog is a process of its own hosted by Explorer's immersive shell, and Settings looks hung
-        // while it waits on it: Explorer stays until both are gone (ending it under the dialog left it blank, #110)
-        let (mut bad, mut shown, mut waited) = (0, false, 0);
-        loop {
-            let enrolling = !proc::pids(ENROLL).is_empty();
-            // never on screen within a minute: it will not show any more (Explorer must not stay as the shell for good)
-            if !enrolling && (bad >= 5 || proc::pids(SETTINGS).is_empty() || (!shown && waited >= 30)) {
+    crate::uwp::hosted(uri, true, &mut || {
+        let mut ok = false;
+        // through explorer.exe: the page opens with the user's normal token even when this process is elevated
+        // Explorer that never became the shell would take the address for a folder and show a file window (#328)
+        for _ in 0..if crate::uwp::explorer_shell() { 2 } else { 0 } {
+            let _ = Command::new(r"C:\Windows\explorer.exe").arg(uri).status();
+            wait(80, || !proc::pids(SETTINGS).is_empty());
+            sleep(Duration::from_secs(1));
+            raise();
+            sleep(Duration::from_secs(3));
+            raise();
+            if !any_hung() {
+                ok = true;
                 break;
             }
-            sleep(Duration::from_secs(2));
-            waited += 1;
-            // closing Settings leaves its process suspended with the window cloaked: that counts as closed, but only once it
-            // was on screen (while the blue splash shows, its window is still cloaked)
-            let on_screen = proc::pids(SETTINGS).into_iter().any(showing);
-            shown |= on_screen;
-            bad = if !enrolling && (any_hung() || (shown && !on_screen)) { bad + 1 } else { 0 };
+            kill_hung();
         }
-        kill_stale();
-        proc::kill_shell_explorers();
-        let rx = std::path::PathBuf::from(std::env::var_os("ProgramFiles").unwrap_or_default()).join(r"rust-explorer\rust-explorer.exe");
-        if rx.is_file() && !proc::pids("rust-explorer.exe").into_iter().any(has_desktop) {
-            let _ = Command::new(rx).arg("--desktop").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
-        }
-    }
-    if !lent.is_null() {
-        unsafe { windows_sys::Win32::Foundation::CloseHandle(lent) };
-    }
+        crate::uwp::Started { ok, pid: proc::pids(SETTINGS).first().copied().unwrap_or(0), hr: 0 }
+    });
 }
 
 /// The rust-settings page that stands for an exact `ms-settings:` address (a bare `ms-settings:` is Win+I: the first page).

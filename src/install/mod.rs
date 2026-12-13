@@ -5,6 +5,7 @@ mod explorer;
 mod journal;
 mod search;
 mod session;
+mod shortcut;
 mod taskmgr;
 mod tools;
 mod topbar;
@@ -45,7 +46,7 @@ pub(crate) fn start_lnk(name: &str) -> PathBuf {
 }
 
 pub(crate) fn shortcut(lnk: &Path, target: &Path, args: &str) -> Result<(), String> {
-    run("powershell", &["-NoProfile", "-Command", &format!("$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{}'); $s.TargetPath='{}'; $s.Arguments='{args}'; $s.Save()", lnk.display(), target.display())])
+    shortcut::create(lnk, target, args)
 }
 
 pub(crate) fn log(s: &str) {
@@ -124,14 +125,30 @@ pub(crate) fn checkpoint() -> Result<(), String> {
     rx.recv_timeout(std::time::Duration::from_secs(120)).unwrap_or_else(|_| Err("Checkpoint-Computer: > 120 s".into()))
 }
 
+/// winrust-rt: without real administrator rights (the Administrators group enabled; a "basic user" token also says
+/// "elevated") every Program Files write fails with "access denied" halfway, and so does the rollback (his Surface 2,
+/// 12-06). Stop before anything is changed.
+pub(crate) fn need_admin() -> Result<(), String> {
+    if winrust_common::launch::is_admin() {
+        return Ok(());
+    }
+    let e = t!("нужны права администратора: запустите WinRust.exe от имени администратора (правый клик > Запуск от имени администратора)", "administrator rights are needed: run WinRust.exe as administrator (right-click > Run as administrator)", ja: "管理者権限が必要です: WinRust.exe を管理者として実行してください (右クリック > 管理者として実行)", pt: "são necessários direitos de administrador: execute o WinRust.exe como administrador (botão direito > Executar como administrador)", zh: "需要管理员权限：请以管理员身份运行 WinRust.exe（右键 > 以管理员身份运行）");
+    log(e);
+    Err(e.into())
+}
+
 // Shared by the window and the command line, so both do exactly the same thing.
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
+    need_admin()?;
     let p = &PLUGINS[i];
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用"))?;
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", p.name)))?; // before anything is written: no user, no install
     let was = (p.installed)(); // already installed = an update: a failure must not remove the working copy
     WARN.lock().unwrap().clear();
-    soft(t!("точка восстановления не создана", "restore point was not created", ja: "復元ポイントを作成できませんでした", pt: "o ponto de restauração não foi criado", zh: "未创建还原点"), checkpoint());
+    // winrust-rt: ARM Windows has no System Restore (Checkpoint-Computer: SystemRestoreNotSupported on RT 8.1 / 15035)
+    if !cfg!(target_arch = "arm") {
+        soft(t!("точка восстановления не создана", "restore point was not created", ja: "復元ポイントを作成できませんでした", pt: "o ponto de restauração não foi criado", zh: "未创建还原点"), checkpoint());
+    }
     if let Err(e) = inst() {
         log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", p.name));
         if was {
@@ -152,6 +169,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 }
 
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
+    need_admin()?;
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用"))?;
     WARN.lock().unwrap().clear();
@@ -165,6 +183,7 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 }
 
 pub(crate) fn rollback() -> Result<String, String> {
+    need_admin()?;
     WARN.lock().unwrap().clear();
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell

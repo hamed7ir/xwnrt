@@ -32,7 +32,6 @@ use std::{
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{
-        Dwm::DwmSetWindowAttribute,
         Gdi::*,
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath,
@@ -199,6 +198,7 @@ fn main() {
     if !args.is_empty() {
         std::process::exit(cli(&args));
     }
+    winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
     refresh();
     reset_selection();
     unsafe {
@@ -221,8 +221,7 @@ fn main() {
                 InvalidateRect(h as HWND, null(), 0);
             }
         });
-        DwmSetWindowAttribute(hwnd, 20, &1i32 as *const i32 as *const _, 4); // dark title bar
-        DwmSetWindowAttribute(hwnd, 35, &ui::HEAD as *const u32 as *const _, 4); // caption colour = the header's (Win11; ignored on Win10)
+        winrust_common::frame::set(hwnd); // themed title bar, caption text, accent border and corners
         let mut m: MSG = zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

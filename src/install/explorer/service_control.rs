@@ -67,6 +67,10 @@ fn settled_status(name: &str) -> Result<u32, String> {
     Handle::open(name, SERVICE_QUERY_STATUS)?.wait_for(name, is_settled)
 }
 
+pub(super) fn can_configure(name: &str) -> bool {
+    Handle::open(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS).is_ok()
+}
+
 pub(super) fn is_stopped(name: &str) -> Result<bool, String> {
     Ok(settled_status(name)? == ServiceState::Stopped as u32)
 }

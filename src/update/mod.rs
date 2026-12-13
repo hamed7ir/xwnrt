@@ -67,6 +67,10 @@ fn sweep() {
 
 /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
 pub(crate) fn autoupdate() -> Result<String, String> {
+    if cfg!(target_arch = "arm") {
+        // winrust-rt: see enable(): the official releases are x64; an ARM32 build never swaps its programs for them
+        return Err("automatic updates are off in the ARM32 build (the official releases are x64)".into());
+    }
     sweep();
     // an older release left WinRust Disk in the real WizTree's folder (#410): move it to its own before anything else
     if wz_old_install() {
@@ -215,6 +219,12 @@ fn enable() -> Result<(), String> {
     let vals = [("DisplayName", "REG_SZ", "WinRust"), ("DisplayVersion", "REG_SZ", env!("CARGO_PKG_VERSION")), ("Publisher", "REG_SZ", "Lemxy"), ("DisplayIcon", "REG_SZ", &exe), ("UninstallString", "REG_SZ", &uninstall), ("NoModify", "REG_DWORD", "1"), ("NoRepair", "REG_DWORD", "1")];
     for (name, kind, data) in vals {
         soft(t!("нет записи в «Установленных приложениях»", "no entry in Installed apps", ja: "インストール済みアプリに登録されませんでした", pt: "sem entrada em Aplicativos instalados", zh: "未添加到“已安装的应用”"), run("reg", &["add", ARP, "/v", name, "/t", kind, "/d", data, "/f"]));
+    }
+    // winrust-rt: the official releases are x64 only, so an ARM32 build must never fetch them (the swap would replace
+    // the ARM32 programs with x64 ones that cannot run). No update task until the fork has its own signed releases.
+    if cfg!(target_arch = "arm") {
+        let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);
+        return Ok(());
     }
     // SYSTEM: writes Program Files without asking. At boot (after 5 min: the network is up) and daily at a random time.
     let task = format!(

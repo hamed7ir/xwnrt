@@ -9,7 +9,7 @@ mod dword_snapshot;
 mod service_control;
 mod service_state;
 use dword_snapshot::{Dword, backup_and_set, restore};
-use service_control::{change_start, current_state, ensure_state, is_stopped};
+use service_control::{can_configure, change_start, current_state, ensure_state, is_stopped};
 use service_state::{ServiceState, restore_start_and_state};
 
 pub(crate) fn rx_dir() -> PathBuf {
@@ -112,6 +112,9 @@ fn write_service_start(name: &str, start: u32) -> Result<(), String> {
 }
 
 fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
+    if !can_configure(name) {
+        return Ok(());
+    }
     let key = svc_key(name);
     let changed = backup_and_set((&key, "Start"), (RX_STATE, name), start, trim_read, |address, value| {
         if address.0 == RX_STATE {
@@ -132,22 +135,39 @@ fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
 fn restore_service_setting(name: &str) -> Result<bool, String> {
     let Some(start) = trim_read((RX_STATE, name))? else { return Ok(false) };
     let key = svc_key(name);
-    let Some(state) = saved_service_state(name)? else {
-        return restore((&key, "Start"), (RX_STATE, name), trim_read, trim_write);
-    };
-    let needs_temporary_enable = || {
-        if trim_read((&key, "Start"))? == Some(4) {
-            return is_stopped(name);
+    let scm = (|| {
+        let Some(state) = saved_service_state(name)? else {
+            return restore((&key, "Start"), (RX_STATE, name), trim_read, trim_write);
+        };
+        let needs_temporary_enable = || {
+            if trim_read((&key, "Start"))? == Some(4) {
+                return is_stopped(name);
+            }
+            Ok(false)
+        };
+        restore_start_and_state(start, state, needs_temporary_enable, |start| {
+            if trim_read((&key, "Start"))? != Some(start) {
+                write_service_start(name, start)?;
+            }
+            Ok(())
+        }, |state| ensure_state(name, state))?;
+        Ok(true)
+    })();
+    match scm {
+        Ok(restored) => Ok(restored),
+        Err(service_error) => {
+            // Some RT installations expose the service through its registry key but not through SCM. Restore only the
+            // saved mode there; the old service's runtime state cannot be driven through a handle Windows did not open.
+            restore((&key, "Start"), (RX_STATE, name), trim_read, trim_write).map_err(|registry_error| {
+                format!("{service_error}; {registry_error}")
+            }).map(|restored| {
+                if restored {
+                    log(&format!("{name}: startup mode restored through the registry"));
+                }
+                restored
+            })
         }
-        Ok(false)
-    };
-    restore_start_and_state(start, state, needs_temporary_enable, |start| {
-        if trim_read((&key, "Start"))? != Some(start) {
-            write_service_start(name, start)?;
-        }
-        Ok(())
-    }, |state| ensure_state(name, state))?;
-    Ok(true)
+    }
 }
 
 /// Still restored on uninstall (older versions turned them off), never turned off any more: cbdhsvc is the clipboard history
@@ -178,8 +198,15 @@ fn restore_service_trim() -> Result<(), String> {
             Err(e) => errors.push(e),
         }
     }
+    // winrust-rt: a service that cannot be put back (lfsvc on his Surface 2, 15035: "the system cannot find the file
+    // specified") must not stop the uninstall: the hand-back of the shell and the rollback of every other component
+    // matter more. Each one becomes a warning; its saved value stays, so a later uninstall can try again (12-06).
     if !errors.is_empty() {
-        return Err(errors.join("; "));
+        for e in &errors {
+            log(&format!("service not restored: {e}"));
+            WARN.lock().unwrap().push(tf!("служба не восстановлена: {e}", "a service setting was not restored: {e}"));
+        }
+        return Ok(());
     }
     if !restored && rx_dir().join("rust-explorer.exe").is_file() {
         WARN.lock().unwrap().push(t!(
@@ -409,7 +436,8 @@ pub(crate) fn rx_install() -> Result<(), String> {
         // A logon task starts the overlay right at sign-in; Explorer runs the Run key only after its own startup delay (~20 s of
         // plain Windows on screen). Limited run level: the shell side must never run elevated. Fallback: the Run key.
         let task = format!("{} Register-ScheduledTask -TaskName rs-overlay -Force -Action (New-ScheduledTaskAction -Execute '{}' -Argument '--overlay') -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $u) -Principal (New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Limited) -Settings (New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)) | Out-Null", task_user(), sh.display());
-        let task_ok = run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
+        // winrust-rt: task XML through schtasks.exe first (PowerShell's task commands fail on Windows 10 15035 ARM32)
+        let task_ok = xml_task("rs-overlay", &sh, "--overlay", true, false, false) || run("powershell", &["-NoProfile", "-Command", &task]).is_ok();
         if task_ok {
             let _ = run("reg", &["delete", RUN_KEY, "/v", "rs-overlay", "/f"]);
         } else {
