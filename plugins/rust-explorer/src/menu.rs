@@ -1,16 +1,14 @@
-//! The folder's own menu, painted in the window's palette (glyph, label, check mark, submenus) instead of the grey system one.
-//! Each owner-drawn item starts with an MSAAMENUINFO, so screen readers still read its label.
+//! The folder's own menu. It is still built as an HMENU (`item`, `sep`, `submenu`: glyph, label, check mark), but shown
+//! with the shared WinRust menu (winrust_common::menu): the same look as everywhere else, dark or light with the style, on
+//! systems without dark Win32 menus too (Windows 10 before 1809, RT 8.1). Where `shell_here` was called, the shell's own
+//! items for the folder's background go (New, the apps' "... here" entries).
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::ui::{fill, font, pal, sc, text, ui_face};
-use std::cell::RefCell;
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, WindowsAndMessaging::*}};
+use std::{cell::RefCell, path::{Path, PathBuf}};
+use windows_sys::Win32::{Foundation::*, UI::WindowsAndMessaging::*};
+use winrust_common::menu as wm;
 
-#[repr(C)]
 struct Entry {
-    msaa_sig: u32, // MSAAMENUINFO: signature, length, text
-    msaa_len: u32,
-    msaa_text: *const u16,
-    label: Vec<u16>,
+    label: String,
     glyph: &'static str,
     checked: bool,
     sep: bool,
@@ -20,6 +18,7 @@ struct Entry {
 
 thread_local! {
     static ITEMS: RefCell<Vec<Box<Entry>>> = const { RefCell::new(Vec::new()) }; // alive while the menu is open
+    static SHELL_DIR: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
 }
 
 unsafe fn insert(m: HMENU, id: usize, label: &str, glyph: &'static str, checked: bool, sep: bool, sub: HMENU) {
@@ -44,7 +43,7 @@ unsafe fn insert_as(m: HMENU, id: usize, label: &str, glyph: &'static str, check
 }
 
 pub unsafe fn item(m: HMENU, id: usize, glyph: &'static str, label: &str, checked: bool) {
-    insert(m, id, label, glyph, checked, false, std::ptr::null_mut());
+    insert(m, id, label, glyph, checked, false, std::ptr::null_mut(), false);
 }
 
 /// An item that is there but greyed out, as Windows shows Paste with nothing to paste (#438).
@@ -53,37 +52,47 @@ pub unsafe fn item_off(m: HMENU, id: usize, glyph: &'static str, label: &str) {
 }
 
 pub unsafe fn sep(m: HMENU) {
-    insert(m, 0, "", "", false, true, std::ptr::null_mut());
+    insert(m, 0, "", "", false, true, std::ptr::null_mut(), false);
 }
 
 pub unsafe fn submenu(m: HMENU, glyph: &'static str, label: &str, sub: HMENU) {
-    insert(m, 0, label, glyph, false, false, sub);
+    insert(m, 0, label, glyph, false, false, sub, false);
 }
 
-/// Shows the menu at the pointer and returns the picked id (0: none). Destroys the menu.
-pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
-    let bg = CreateSolidBrush(pal().bg);
-    let mut info: MENUINFO = std::mem::zeroed();
-    info.cbSize = size_of::<MENUINFO>() as u32;
-    info.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
-    info.hbrBack = bg;
-    SetMenuInfo(m, &info);
-    let mut pt: POINT = std::mem::zeroed();
-    GetCursorPos(&mut pt);
-    let id = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, std::ptr::null());
-    DestroyMenu(m);
-    DeleteObject(bg as _);
-    ITEMS.with_borrow_mut(|v| v.clear());
-    id
+/// The shell's own items for the background of `dir` go here (shown only if the shell has a menu for it).
+pub unsafe fn shell_here(m: HMENU, dir: &Path) {
+    insert(m, 0, "", "", false, true, std::ptr::null_mut(), true);
+    SHELL_DIR.set(Some(dir.to_path_buf()));
 }
 
-/// The entry behind a menu message's item data, if it is one of ours (the shell's context menu draws its own).
-fn ours<'a>(ctl: u32, data: usize) -> Option<&'a Entry> {
-    if ctl != ODT_MENU {
-        return None;
+/// Our HMENU as a shared menu; the shell's rows at the `shell_here` mark.
+unsafe fn convert(m: HMENU, shell: &mut Option<wm::Shell>) -> wm::Menu {
+    let mut out = wm::Menu::new();
+    for pos in 0..GetMenuItemCount(m).max(0) as u32 {
+        let mut mi: MENUITEMINFOW = std::mem::zeroed();
+        mi.cbSize = size_of::<MENUITEMINFOW>() as u32;
+        mi.fMask = MIIM_ID | MIIM_DATA | MIIM_SUBMENU;
+        if GetMenuItemInfoW(m, pos, 1, &mut mi) == 0 {
+            continue;
+        }
+        let found = ITEMS.with_borrow(|v| v.iter().find(|e| &***e as *const Entry as usize == mi.dwItemData).map(|e| (e.label.clone(), e.glyph, e.checked, e.sep, e.shell)));
+        let Some((label, glyph, checked, is_sep, is_shell)) = found else { continue };
+        if is_shell {
+            if let Some(sh) = shell.take() {
+                out.sep();
+                out.shell(sh);
+                out.sep();
+            }
+        } else if is_sep {
+            out.sep();
+        } else if !mi.hSubMenu.is_null() {
+            let sub = convert(mi.hSubMenu, shell);
+            out.submenu(glyph, &label, sub);
+        } else {
+            out.item(mi.wID, glyph, &label).checked(checked);
+        }
     }
-    let p = ITEMS.with_borrow(|v| v.iter().map(|e| &**e as *const Entry).find(|&p| p as usize == data))?;
-    Some(unsafe { &*p }) // boxed: stays put until `track` clears the list, after the menu is gone
+    out
 }
 
 /// WM_MEASUREITEM / WM_DRAWITEM for our items; false: not ours.
@@ -139,5 +148,9 @@ pub unsafe fn message(h: HWND, msg: u32, lp: LPARAM) -> bool {
     if e.sub {
         ExcludeClipRect(dc, r.left, r.top, r.right, r.bottom); // keeps the system from painting its own arrow over ours
     }
-    true
+}
+
+/// WM_MEASUREITEM / WM_DRAWITEM of the old owner-drawn menu: the shared menu draws itself, so nothing comes here now.
+pub unsafe fn message(_h: HWND, _msg: u32, _lp: LPARAM) -> bool {
+    false
 }

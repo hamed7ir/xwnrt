@@ -4,7 +4,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, collections::HashMap, path::Path};
-use windows_sys::Win32::{Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*}, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
+use windows_sys::Win32::{Graphics::Gdi::*, System::{LibraryLoader::{GetProcAddress, LoadLibraryW}, SystemInformation::GetTickCount64}, UI::Input::KeyboardAndMouse::{GetFocus, TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
 
 // The colours come from the WinRust style the topbar gear picks (normal, terminal, dock, tiling): the same palette as the bar.
 pub use winrust_common::style::{pal, ui_face};
@@ -133,16 +133,9 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 
 // ---------- window frame ----------
 
-/// Dark title bar in the bar's colours, rounded corners.
+/// Dark title bar in the bar's colours, rounded corners, accent border.
 pub fn dark_title(h: HWND) {
-    unsafe {
-        let set = |attr: u32, v: i32| { DwmSetWindowAttribute(h, attr, &v as *const _ as _, 4); };
-        set(20, !winrust_common::style::style().light() as i32); // immersive dark mode, except on the light style
-        set(33, if winrust_common::style::style().square() { 1 } else { 2 }); // round corners, square in the terminal and tiling styles
-        set(35, pal().bg as i32); // caption
-        set(36, pal().text as i32); // caption text
-        set(34, pal().line as i32); // border
-    }
+    unsafe { winrust_common::frame::set(h) };
 }
 
 /// Dark context menus / scrollbars for the whole process (uxtheme's unnamed exports 135 and 136). Missing = stays light.
@@ -199,10 +192,60 @@ fn style_list_with_font(list: HWND, body: isize) {
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
         SetWindowSubclass(list, Some(list_sub), 1, 0); // paints the column header (the theme alone leaves it dim)
+        winrust_common::scrollbars::attach(list); // winrust-rt: dark scrollbars on 15035 / RT 8.1 (no DarkMode_Explorer there)
+        crate::glassbg::list_mode(list); // winrust-rt: with our own blur the list shows it through (its parent paints it)
     }
 }
 
 pub const ROW_H: i32 = 36;
+
+static BOXES: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+pub fn checkbox_file() -> PathBuf {
+    PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join(r"rust-explorer\item-checkboxes")
+}
+
+/// Explorer-style item checkboxes: checking a row selects it without clearing the other selected rows.
+pub fn checkboxes() -> bool {
+    let on = BOXES.load(Relaxed);
+    if on >= 0 {
+        return on != 0;
+    }
+    let on = if checkbox_file().exists() {
+        true
+    } else if unsafe { GetSystemMetrics(SM_MAXIMUMTOUCHES) } > 0 {
+        true
+    } else {
+        false
+    };
+    BOXES.store(on as i8, Relaxed);
+    on
+}
+
+pub fn toggle_checkboxes() {
+    let on = !checkboxes();
+    BOXES.store(on as i8, Relaxed);
+    let file = checkbox_file();
+    if on {
+        if let Some(parent) = file.parent() { let _ = fs::create_dir_all(parent); }
+        let _ = fs::write(file, "1");
+    } else {
+        let _ = fs::remove_file(file);
+    }
+}
+
+unsafe fn checkbox(dc: HDC, r: RECT, selected: bool) {
+    let (pen, old) = (CreatePen(PS_SOLID, 1, if selected { pal().accent } else { pal().dim }), SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    let old_pen = SelectObject(dc, pen);
+    RoundRect(dc, r.left, r.top, r.right, r.bottom, sc(4), sc(4));
+    if selected {
+        let points = [POINT { x: r.left + sc(4), y: r.top + sc(8) }, POINT { x: r.left + sc(7), y: r.top + sc(11) }, POINT { x: r.right - sc(3), y: r.top + sc(4) }];
+        Polyline(dc, points.as_ptr(), points.len() as i32);
+    }
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old);
+    DeleteObject(pen);
+}
 
 /// Details rows get ROW_H tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
 /// Off for the thumbnail view, where a state image would take room next to every thumbnail.
@@ -258,7 +301,21 @@ fn items_text(k: usize) -> String {
 pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
-    if ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) { return CDRF_DODEFAULT as isize; }
+    if ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) {
+        if checkboxes() && cd.nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT {
+            let i = cd.nmcd.dwItemSpec;
+            let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+            SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
+            let selected = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
+            let box_rc = rc(r.left + sc(4), r.top + sc(4), r.left + sc(22), r.top + sc(22));
+            checkbox(cd.nmcd.hdc, box_rc, selected);
+        }
+        return match cd.nmcd.dwDrawStage {
+            CDDS_PREPAINT if checkboxes() => CDRF_NOTIFYITEMDRAW as isize,
+            CDDS_ITEMPREPAINT if checkboxes() => CDRF_NOTIFYPOSTPAINT as isize,
+            _ => CDRF_DODEFAULT as isize,
+        };
+    }
     let dc = cd.nmcd.hdc;
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(list, &mut cr);
@@ -294,9 +351,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let row_r = rc(0, r.top, cr.right, r.bottom);
-            let b = CreateSolidBrush(listbg());
-            FillRect(dc, &row_r, b);
-            DeleteObject(b);
+            if !crate::glassbg::own() {
+                // (with our own blur the parent painted this row's background: the blur stays)
+                let b = CreateSolidBrush(listbg());
+                FillRect(dc, &row_r, b);
+                DeleteObject(b);
+            }
             if hdr {
                 // a date heading: only its name, in the accent colour, never highlighted
                 let x0 = r.left;
@@ -325,14 +385,22 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let himl = SendMessageW(list, LVM_GETIMAGELIST, LVSIL_SMALL as usize, 0);
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
-            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16), (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
-            let (f_name, f_det) = list_fonts();
+            let box_w = if checkboxes() {
+                let box_rc = rc(x[0] + sc(6), (r.top + r.bottom - sc(18)) / 2, x[0] + sc(24), (r.top + r.bottom + sc(18)) / 2);
+                checkbox(dc, box_rc, sel);
+                sc(26)
+            } else {
+                0
+            };
+            if icon >= 0 { ImageList_Draw(himl as _, icon, dc, x[0] + sc(16) + box_w, (r.top + r.bottom - ih) / 2, ILD_TRANSPARENT); }
+            if FONTS.get().0 == 0 { FONTS.set((font(14, 400, ui_face()), font(13, 400, ui_face()))); }
+            let (f_name, f_det) = FONTS.get();
             SetBkMode(dc, TRANSPARENT as i32);
             let of = SelectObject(dc, f_name as HFONT);
             let p = Path::new(&name);
             let hit_of_search = p.is_absolute(); // search hits are absolute paths: show the name, and where it lies in the type column
             let shown = if hit_of_search { p.file_name().map_or(name.clone(), |n| n.to_string_lossy().into_owned()) } else { name.clone() };
-            text(dc, &shown, rc(x[0] + sc(16) + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
+            text(dc, &shown, rc(x[0] + sc(16) + box_w + iw + sc(12), r.top, x[1] - sc(8), r.bottom), pal().text, DT_LEFT);
             SelectObject(dc, f_det as HFONT);
             let dim = if sel { mix(pal().dim, pal().text, 0.45) } else { pal().dim };
             text(dc, &friendly_date(time), rc(x[1] + sc(10), r.top, x[2] - sc(8), r.bottom), dim, DT_LEFT);
@@ -368,9 +436,43 @@ unsafe fn redraw_row(list: HWND, i: isize) {
     }
 }
 
+unsafe fn checkbox_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
+    if !checkboxes() {
+        return None;
+    }
+    let thumbs = ST.with_borrow(|st| st.thumbs);
+    let mut ht: LVHITTESTINFO = std::mem::zeroed();
+    ht.pt = POINT { x, y };
+    let i = SendMessageW(list, LVM_HITTEST, 0, &mut ht as *mut _ as isize);
+    if i < 0 || ST.with_borrow(|st| st.rows.get(i as usize).is_some_and(|r| r.hdr)) {
+        return None;
+    }
+    let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
+    SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize);
+    let on = if thumbs {
+        inside(&rc(r.left, r.top, r.left + sc(28), r.top + sc(28)), x, y)
+    } else {
+        inside(&rc(r.left, r.top, r.left + sc(34), r.bottom), x, y)
+    };
+    on.then_some(i as usize)
+}
+
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_LBUTTONDOWN {
+        let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+        if let Some(i) = checkbox_hit(h, x, y) {
+            let old = SendMessageW(h, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32;
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+            item.state = (old ^ LVIS_SELECTED) | LVIS_FOCUSED;
+            SendMessageW(h, LVM_SETITEMSTATE, i, &item as *const _ as isize);
+            SetFocus(h);
+            redraw_row(h, i as isize);
+            return 0;
+        }
+    }
     if m == WM_MOUSEMOVE {
         // hover row for list_draw
         let mut ht: LVHITTESTINFO = std::mem::zeroed();
@@ -394,16 +496,24 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
             return match nm.dwDrawStage {
                 CDDS_PREPAINT => {
-                    let b = CreateSolidBrush(pal().bg); // the bar behind the columns too
-                    FillRect(nm.hdc, &nm.rc, b);
-                    DeleteObject(b);
+                    // winrust-rt: the blur behind the columns with our own glass, else the bar colour
+                    let hm = crate::glassbg::rect_of(hdr);
+                    let part = rc(hm.left + nm.rc.left, hm.top + nm.rc.top, hm.left + nm.rc.right, hm.top + nm.rc.bottom);
+                    if !crate::glassbg::paint(nm.hdc, part, nm.rc.left, nm.rc.top) {
+                        let b = CreateSolidBrush(pal().bg); // the bar behind the columns too
+                        FillRect(nm.hdc, &nm.rc, b);
+                        DeleteObject(b);
+                    }
                     CDRF_NOTIFYITEMDRAW as isize
                 }
                 CDDS_ITEMPREPAINT => {
                     let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
-                    let b = CreateSolidBrush(pal().bg);
-                    FillRect(dc, &r, b);
-                    DeleteObject(b);
+                    let hm = crate::glassbg::rect_of(hdr);
+                    if !crate::glassbg::paint(dc, rc(hm.left + r.left, hm.top + r.top, hm.left + r.right, hm.top + r.bottom), r.left, r.top) {
+                        let b = CreateSolidBrush(pal().bg);
+                        FillRect(dc, &r, b);
+                        DeleteObject(b);
+                    }
                     fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), pal().line, 0);
                     let mut buf = [0u16; 128];
                     let mut it: HDITEMW = std::mem::zeroed();
@@ -558,12 +668,23 @@ unsafe fn paint_chrome(hwnd: HWND) {
     let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(label).collect::<Vec<_>>(), s.active, s.hist.pos > 0, s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone())));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir)) = snap else { EndPaint(hwnd, &ps); return };
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp);
-    let bg = CreateSolidBrush(pal().bg);
-    FillRect(dc, &cr, bg);
-    DeleteObject(bg);
+    // winrust-rt: Windows' glass: the chrome is a glass band (not while the address box shows: a real edit control)
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, IsWindowVisible(edit) == 0);
+    let (dc, bmp) = match &canvas {
+        Some(c) => (c.dc, ptr::null_mut()),
+        None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom)),
+    };
+    let old = if bmp.is_null() { ptr::null_mut() } else { SelectObject(dc, bmp) };
+    // winrust-rt: WinRust's own blur (its piece of the window's one blurred bitmap), else the colour
+    if !crate::glassbg::paint(dc, crate::glassbg::rect_of(hwnd), 0, 0) {
+        let bg = CreateSolidBrush(pal().bg);
+        FillRect(dc, &cr, bg);
+        DeleteObject(bg);
+    }
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() {
+        c.snapshot(); // what still shows this background at the end is glass
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
@@ -650,12 +771,17 @@ unsafe fn paint_chrome(hwnd: HWND) {
     CRUMBS.set(crumbs);
 
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
     for f in [f_txt, f_glyph, f_small] { DeleteObject(f); }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    match canvas.as_mut() {
+        Some(c) => crate::glassbg::finish(wdc, c, 0, 0),
+        None => {
+            BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
     if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
 }
@@ -663,15 +789,27 @@ unsafe fn paint_chrome(hwnd: HWND) {
 /// Item / selection counts and the sort order, along the bottom edge.
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(h, &mut ps);
+    let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
-    let bg = CreateSolidBrush(pal().bg);
-    FillRect(dc, &strip, bg);
-    DeleteObject(bg);
-    winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
-    fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0); // hairline above the status line
+    // winrust-rt: Windows' glass: the status line is the bottom glass band, painted into a canvas of its own size; `s` is
+    // the strip in the coordinates of the DC it is drawn into
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, strip.bottom - strip.top, true);
+    let (dc, s) = match &canvas {
+        Some(c) => (c.dc, rc(0, 0, strip.right - strip.left, strip.bottom - strip.top)),
+        None => (wdc, strip),
+    };
+    if !crate::glassbg::paint(dc, strip, s.left, s.top) {
+        let bg = CreateSolidBrush(pal().bg);
+        FillRect(dc, &s, bg);
+        DeleteObject(bg);
+    }
+    winrust_common::style::backdrop(dc, s, sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() {
+        c.snapshot();
+    }
+    fill(dc, rc(0, s.top, cr.right, s.top + 1), pal().line, 0); // hairline above the status line
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
@@ -704,12 +842,38 @@ pub unsafe fn paint_status(h: HWND) {
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
-        text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+        text(dc, &left, rc(s.left + sc(14), s.top, s.right / 2, s.bottom), pal().dim, DT_LEFT);
+        text(dc, &right, rc(s.right / 2, s.top, s.right - sc(14), s.bottom), pal().dim, DT_RIGHT);
         SelectObject(dc, of);
         DeleteObject(f);
     }
+    if let Some(c) = canvas.as_mut() {
+        crate::glassbg::finish(wdc, c, 0, strip.top);
+    }
     EndPaint(h, &ps);
+}
+
+/// winrust-rt: the glass bands under Windows' glass (glassbg::set_bands): the chrome on top (not while the address box
+/// shows: a real edit control), the folders pane on the left, the status line at the bottom; the list between them, a
+/// real control, stays solid.
+pub unsafe fn glass_bands(main: HWND) {
+    if !crate::glassbg::glass() {
+        return;
+    }
+    let nav = NAVWND.get() as HWND;
+    let mut nr: RECT = std::mem::zeroed();
+    // its own style, not IsWindowVisible: that is false for every child until the window is first shown
+    let shown = !nav.is_null() && GetWindowLongW(nav, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+    let nw = if shown && GetWindowRect(nav, &mut nr) != 0 { nr.right - nr.left } else { 0 };
+    // while typing the chrome is solid; the pane's band would reach into the chrome's left end: solid too meanwhile
+    let typing = typing();
+    crate::glassbg::set_bands(main, [if typing { 0 } else { nw }, if typing { 0 } else { sc(CHROME_H) }, 0, sc(STATUS_H)]);
+}
+
+/// The address box shows (a path being typed): under Windows' glass the chrome and the pane are solid meanwhile.
+unsafe fn typing() -> bool {
+    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+    !edit.is_null() && IsWindowVisible(edit) != 0
 }
 
 pub unsafe fn status_dirty(h: HWND) {
@@ -788,13 +952,10 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         WM_RBUTTONUP => {
             // right click on a pinned folder: unpin it
             if let Some(p) = nav_hit(y).and_then(nav_path).filter(|p| pins().contains(p)) {
-                let menu = CreatePopupMenu();
-                AppendMenuW(menu, MF_STRING, 1, w(t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定")).as_ptr());
-                let mut pt: POINT = std::mem::zeroed();
-                GetCursorPos(&mut pt);
-                let id = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, ptr::null());
-                DestroyMenu(menu);
-                if id == 1 { toggle_pin(&p); }
+                use winrust_common::menu::{self as wm, At, Menu, Pick};
+                let mut menu = Menu::new();
+                menu.item(1, "\u{E77A}", t!("Открепить от быстрого доступа", "Unpin from Quick access", ja: "クイック アクセスからピン留めを解除", pt: "Desafixar do Acesso rápido", zh: "从快速访问取消固定"));
+                if wm::popup(h, menu, At::Cursor) == Pick::Item(1) { toggle_pin(&p); }
             }
         }
         _ => return DefWindowProcW(h, m, wp, lp),
@@ -962,6 +1123,9 @@ pub unsafe fn layout_children(cw: i32, ch: i32) {
     MoveWindow(nav, 0, top, nw, h, 1);
     MoveWindow(list, nw, top, cw - nw, h, 1);
     fit_columns(list);
+    if !chrome.is_null() {
+        glass_bands(GetParent(chrome)); // winrust-rt: the glass bands follow the layout
+    }
 }
 
 /// The pane's scroll offset after moving by `by` px: never past the first or the last item.
@@ -997,12 +1161,23 @@ unsafe fn paint_nav(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     BUSY.set(false);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1)));
-    let old = SelectObject(dc, bmp);
-    let bg = CreateSolidBrush(pal().bg);
-    FillRect(dc, &cr, bg);
-    DeleteObject(bg);
+    // winrust-rt: Windows' glass: the folders pane is the left glass band (not while a path is typed: glass_bands)
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right.max(1), cr.bottom.max(1), !typing());
+    let (dc, bmp) = match &canvas {
+        Some(c) => (c.dc, ptr::null_mut()),
+        None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right.max(1), cr.bottom.max(1))),
+    };
+    let old = if bmp.is_null() { ptr::null_mut() } else { SelectObject(dc, bmp) };
+    // winrust-rt: WinRust's own blur (its piece of the window's one blurred bitmap), else the colour
+    if !crate::glassbg::paint(dc, crate::glassbg::rect_of(hwnd), 0, 0) {
+        let bg = CreateSolidBrush(pal().bg);
+        FillRect(dc, &cr, bg);
+        DeleteObject(bg);
+    }
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() {
+        c.snapshot(); // what still shows this background at the end is glass
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let (f_txt, f_head, f_glyph, f_small) = (font(13, 400, ui_face()) as HFONT, font(12, 600, ui_face()) as HFONT, font(16, 400, winrust_common::style::icon_face()) as HFONT, font(11, 400, ui_face()) as HFONT);
     let of = SelectObject(dc, f_txt);
@@ -1045,12 +1220,17 @@ unsafe fn paint_nav(hwnd: HWND) {
         }
     });
     fill(dc, rc(cr.right - 1, 0, cr.right, cr.bottom), pal().line, 0); // hairline between the pane and the list
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, of);
     for f in [f_txt, f_head, f_glyph, f_small] { DeleteObject(f); }
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    match canvas.as_mut() {
+        Some(c) => crate::glassbg::finish(wdc, c, 0, 0),
+        None => {
+            BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
     if BUSY.get() { SetTimer(hwnd, 4, 16, None); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);
 }

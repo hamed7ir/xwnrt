@@ -2,7 +2,7 @@
 //! and restores / deletes by moving or removing the $R files, so it works without Explorer. It looks like the file
 //! manager: a painted header (bin icon, title, summary, search box, pill buttons) over a list whose rows are drawn by hand.
 #![allow(unsafe_op_in_unsafe_fn)] // Win32 calls throughout, as in main.rs
-use super::{icon_of, menu, put, size_text, ui, w, warn, SORT_ASC, SORT_COL};
+use super::{icon_of, put, size_text, ui, w, warn, SORT_ASC, SORT_COL};
 use std::{cell::{Cell, RefCell}, fs, io, path::{Path, PathBuf}, ptr, sync::atomic::Ordering::Relaxed};
 use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL}, Shell::*, WindowsAndMessaging::*}};
 use winrust_common::{style::mix, t, tf};
@@ -245,13 +245,23 @@ unsafe fn paint(h: HWND) {
     let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    let (dc, bmp) = (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom));
-    let old = SelectObject(dc, bmp as _);
+    // winrust-rt: Windows' glass: drawn per pixel (glass.rs Canvas), glass in the bands (the header, the margins)
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, true);
+    let (dc, bmp) = match &canvas {
+        Some(c) => (c.dc, ptr::null_mut()),
+        None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom)),
+    };
+    let old = if bmp.is_null() { ptr::null_mut() } else { SelectObject(dc, bmp as _) };
     let pal = ui::pal();
-    let b = CreateSolidBrush(pal.bg);
-    FillRect(dc, &cr, b);
-    DeleteObject(b as _);
+    if !crate::glassbg::paint(dc, cr, 0, 0) {
+        let b = CreateSolidBrush(pal.bg);
+        FillRect(dc, &cr, b);
+        DeleteObject(b as _);
+    }
     winrust_common::style::backdrop(dc, cr, ui::sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() {
+        c.snapshot(); // what still shows this background at the end is glass
+    }
     SetBkMode(dc, TRANSPARENT as i32);
     let [f_title, f_body, f_small, f_glyph] = fonts();
     // the bin's own icon, full or empty, on a soft tile
@@ -276,6 +286,13 @@ unsafe fn paint(h: HWND) {
     ui::fill(dc, rc(sr.left + 2, sr.top + 2, sr.right - 2, sr.bottom - 2), ui::pill(), ui::sc(10));
     SelectObject(dc, f_glyph as _);
     ui::text(dc, "\u{E721}", rc(sr.left + ui::sc(14), sr.top, sr.left + ui::sc(34), sr.bottom), pal.dim, DT_LEFT);
+    if IsWindowVisible(EDIT.get()) == 0 {
+        // winrust-rt: the box hides under Windows' glass while it has no focus: its text (or the hint) painted in its place
+        let q = QUERY.with_borrow(|q| q.clone());
+        let (s, c) = if q.is_empty() { (t!("Поиск в корзине", "Search the Recycle Bin", ja: "ごみ箱を検索", pt: "Pesquisar na Lixeira", zh: "搜索回收站").to_string(), pal.dim) } else { (q, pal.text) };
+        SelectObject(dc, f_body as _);
+        ui::text(dc, &s, rc(sr.left + ui::sc(42), sr.top, sr.right - ui::sc(14), sr.bottom), c, DT_LEFT | DT_END_ELLIPSIS);
+    }
     // pill buttons: restore in the accent colour, emptying in red, the rest plain; greyed when they have nothing to act on
     for (id, r) in buttons(h) {
         let (en, hot) = (enabled(id), HOT.get() == id);
@@ -292,10 +309,19 @@ unsafe fn paint(h: HWND) {
         ui::text(dc, label(id), rc(r.left + ui::sc(38), r.top, r.right - ui::sc(12), r.bottom), fg, DT_LEFT);
     }
     SelectObject(dc, of);
-    BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old);
-    DeleteObject(bmp as _);
-    DeleteDC(dc);
+    match canvas.as_mut() {
+        Some(c) => {
+            let m = bands();
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), m); // the solid rect stays solid
+            winrust_common::glass::present(wdc, c, 255);
+        }
+        None => {
+            BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+        }
+    }
     EndPaint(h, &ps);
 }
 
@@ -336,9 +362,12 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
             let Some((name, from, deleted, size, icon)) = row else { return CDRF_DODEFAULT as isize };
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
-            let b = CreateSolidBrush(ui::listbg());
-            FillRect(dc, &rc(0, r.top, cr.right, r.bottom), b);
-            DeleteObject(b as _);
+            if !crate::glassbg::own() {
+                // (with our own blur the parent painted this row's background: the blur stays)
+                let b = CreateSolidBrush(ui::listbg());
+                FillRect(dc, &rc(0, r.top, cr.right, r.bottom), b);
+                DeleteObject(b as _);
+            }
             let sel = put(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
             let hot = ui::row_hot() == i as isize;
             let focus = GetFocus() == list;
@@ -391,6 +420,7 @@ pub fn run() {
 }
 
 unsafe fn create(h: HWND) {
+    crate::glassbg::reglass(h); // winrust-rt: the chosen glass, before the list is made (its background follows it)
     let inst = GetModuleHandleW(ptr::null());
     let style = WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT as u32 | LVS_SHOWSELALWAYS as u32 | LVS_SHAREIMAGELISTS as u32 | LVS_OWNERDATA as u32;
     let list = CreateWindowExW(0, w("SysListView32").as_ptr(), ptr::null(), style, 0, 0, 0, 0, h, ptr::null_mut(), inst, ptr::null());
@@ -419,6 +449,7 @@ unsafe fn create(h: HWND) {
     EDIT.set(edit);
     style_edit(edit);
     SetWindowSubclass(edit, Some(edit_sub), 1, 0);
+    sync_edit(h);
     reload(h);
 }
 
@@ -526,7 +557,32 @@ unsafe fn layout(h: HWND) {
     let sr = search_rect(h);
     let eh = ui::sc(20);
     MoveWindow(EDIT.get(), sr.left + ui::sc(42), (sr.top + sr.bottom - eh) / 2, (sr.right - sr.left - ui::sc(56)).max(0), eh, 1);
+    crate::glassbg::set_bands(h, bands());
     InvalidateRect(h, ptr::null(), 0);
+}
+
+/// winrust-rt: the glass bands under Windows' glass [left, top, right, bottom]: the header (not while the search box
+/// shows: a real edit control) and the margins around the list; the list, a real control too, stays solid.
+unsafe fn bands() -> [i32; 4] {
+    let pad = ui::sc(12);
+    [pad, if IsWindowVisible(EDIT.get()) != 0 { 0 } else { ui::sc(HEAD_H) }, pad, pad]
+}
+
+/// winrust-rt: under Windows' glass the search box shows only while it has the focus (the header is glass otherwise and
+/// the pill shows the search text); else always, as before. After the glass changes, and when the box gets or loses the
+/// focus.
+unsafe fn sync_edit(h: HWND) {
+    let edit = EDIT.get();
+    let show = !crate::glassbg::glass() || GetFocus() == edit;
+    ShowWindow(edit, if show { SW_SHOWNA } else { SW_HIDE });
+    crate::glassbg::set_bands(h, bands());
+    InvalidateRect(h, ptr::null(), 0);
+}
+
+/// The search box with the focus (shown first: under Windows' glass it hides while it has none).
+unsafe fn focus_search() {
+    ShowWindow(EDIT.get(), SW_SHOWNA);
+    SetFocus(EDIT.get());
 }
 
 unsafe fn hit(h: HWND, lp: LPARAM) -> usize {
@@ -541,6 +597,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         let old = FONTS.replace([0; 4]);
         for f in old.into_iter().filter(|&f| f != 0) { DeleteObject(f as _); }
         style_edit(EDIT.get());
+        crate::glassbg::reglass(h);
+        sync_edit(h);
         ui::restyle(h);
         layout(h);
         return 0;
@@ -555,7 +613,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     QUERY.set(String::from_utf16_lossy(&buf[..n]));
                     apply(h);
                 }
-                EN_SETFOCUS | EN_KILLFOCUS => { InvalidateRect(h, ptr::null(), 0); } // the accent ring
+                EN_SETFOCUS | EN_KILLFOCUS => { sync_edit(h); } // the accent ring; under Windows' glass shown only now
                 _ => {}
             }
             0
@@ -567,8 +625,28 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             if EDIT_BRUSH.get() == 0 { EDIT_BRUSH.set(CreateSolidBrush(ui::pill()) as isize); }
             EDIT_BRUSH.get()
         }
-        WM_SIZE => { layout(h); 0 }
-        WM_ERASEBKGND => 1, // WM_PAINT covers it all, double buffered
+        WM_SIZE => {
+            layout(h);
+            // WinRust's live blur: a resize outside a drag (maximise, restore, snap) is captured again at once
+            if crate::glassbg::own() && !winrust_common::backdrop::in_move_size() { crate::glassbg::live_capture(h); }
+            if crate::glassbg::own() { crate::glassbg::repaint(h); }
+            0
+        }
+        // winrust-rt: WinRust's own blur shows the wallpaper under the window: moved, every part shows another piece
+        WM_MOVE if crate::glassbg::own() && winrust_common::backdrop::repaint_on_move() => { crate::glassbg::repaint(h); 0 }
+        // WinRust's live blur (a capture of what is behind): taken again once the move or size ends, not on every step,
+        // and as the window shows
+        WM_EXITSIZEMOVE if crate::glassbg::own() => { crate::glassbg::live_capture(h); crate::glassbg::repaint(h); 0 }
+        WM_SHOWWINDOW if wp != 0 && crate::glassbg::own() => { crate::glassbg::live_capture(h); DefWindowProcW(h, m, wp, lp) }
+        // WM_PAINT covers the window itself, double buffered; the list asks here for its background (our own blur)
+        WM_ERASEBKGND => {
+            if crate::glassbg::own() {
+                let mut cr: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut cr);
+                crate::glassbg::paint(wp as _, cr, 0, 0);
+            }
+            1
+        }
         WM_PAINT => { paint(h); 0 }
         WM_GETMINMAXINFO => {
             let mm = &mut *(lp as *mut MINMAXINFO);
@@ -589,9 +667,10 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         WM_LBUTTONUP => {
             let id = hit(h, lp);
             if id != 0 && enabled(id) { command(h, id); }
+            let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
+            if id == 0 && inside(&search_rect(h), x, y) { focus_search(); } // the pill around the box (all of it while hidden)
             0
         }
-        WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
         WM_NOTIFY => {
             let nm = &*(lp as *const NMHDR);
             let list = LIST.get();
@@ -619,7 +698,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     0x2E => command(h, DELETE),
                     0x0D => command(h, RESTORE),
                     0x74 => reload(h), // F5
-                    0x46 if GetKeyState(VK_CONTROL as i32) < 0 => { SetFocus(EDIT.get()); }
+                    0x46 if GetKeyState(VK_CONTROL as i32) < 0 => { focus_search(); }
                     0x41 if GetKeyState(VK_CONTROL as i32) < 0 => {
                         let mut all: LVITEMW = std::mem::zeroed();
                         (all.stateMask, all.state) = (LVIS_SELECTED, LVIS_SELECTED);
@@ -628,10 +707,11 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     _ => {}
                 },
                 NM_RCLICK if !selected().is_empty() => {
-                    let pm = CreatePopupMenu();
-                    menu::item(pm, RESTORE, "\u{E7A7}", label(RESTORE), false);
-                    menu::item(pm, DELETE, "\u{E74D}", t!("Удалить навсегда", "Delete permanently", ja: "完全に削除", pt: "Excluir permanentemente", zh: "永久删除"), false);
-                    let id = menu::track(h, pm);
+                    // winrust-rt: the shared menu directly (the HMENU detour is gone); the permanent delete in red
+                    let mut pm = winrust_common::menu::Menu::new();
+                    pm.item(RESTORE as u32, "\u{E7A7}", label(RESTORE));
+                    pm.item(DELETE as u32, "\u{E74D}", t!("Удалить навсегда", "Delete permanently", ja: "完全に削除", pt: "Excluir permanentemente", zh: "永久删除")).danger();
+                    let id = match winrust_common::menu::popup(h, pm, super::menu_at()) { winrust_common::menu::Pick::Item(i) => i, _ => 0 };
                     if id > 0 { command(h, id as usize); }
                 }
                 _ => {}
