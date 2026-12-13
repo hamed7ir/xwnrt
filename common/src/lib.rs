@@ -10,21 +10,30 @@ use std::{
     sync::atomic::{AtomicU8, AtomicU64, Ordering::Relaxed},
 };
 
+pub mod backdrop;
+pub mod crash;
 pub mod desktop;
+pub mod dpi;
+pub mod glass;
 pub mod eco;
 pub mod fg;
+pub mod frame;
 pub mod journal;
 pub mod launch;
 pub mod mem;
+pub mod menu;
+pub mod pick;
 pub mod mft;
 pub mod mods;
 pub mod power;
 pub mod proc;
 pub mod reg;
+pub mod scrollbars;
 pub mod search;
 pub mod settings;
 pub mod style;
 pub mod svc;
+pub mod uwp;
 pub mod wallpaper;
 
 /// Console programs print the UI language, and Rust writes UTF-8: a console decodes those bytes with its output code page,

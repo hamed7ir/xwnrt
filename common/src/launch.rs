@@ -59,14 +59,54 @@ pub fn program(target: &str) -> bool {
         return false;
     }
     if matches!(ext_of(target).as_str(), "exe" | "com" | "scr") {
+        // winrust-rt: a program whose manifest asks for administrator rights (an installer such as WinRust.exe) must get
+        // them: with the session's normal token or a "basic user" one it starts without them, nothing can raise them
+        // afterwards, and it fails with "access denied" (his Surface 2, 12-06). ShellExecute "runas" elevates it the way
+        // Explorer does (no prompt when this caller already is an administrator).
+        if wants_admin(target) {
+            return shell_execute_verb(target, "runas");
+        }
         if elevated() && as_session_user(&format!("\"{target}\"")) {
             return true;
+        }
+        // winrust-rt: with UAC off a "basic user" token can never be raised again (see proc::start_shell_explorer); there
+        // the program simply gets this caller's token, as it would from Explorer
+        if !crate::proc::uac_enabled() {
+            return Command::new(target).spawn().is_ok() || shell_execute(target);
         }
         if Command::new("runas").args(["/trustlevel:0x20000", target]).creation_flags(NO_WINDOW).spawn().is_ok() {
             return true;
         }
     }
     shell_execute(target)
+}
+
+/// winrust-rt: the one door for everything a Store app shows: Windows' Settings (`ms-settings:...`), a Store app by its
+/// app id (`shell:AppsFolder\<family>!<app>`), and an address or file whose default program is a Store app
+/// (`ms-windows-store:`, a picture that opens in Photos). Such a window only comes on screen while Explorer is the shell
+/// (see `uwp.rs`), so these are started with Explorer lent for as long as the app is open. Returns at once; true = taken
+/// care of here (a failure is told to the user), false = not such a target: the caller starts it its usual way.
+/// Every WinRust program that starts things for the user (the bar, Start, search, the charms, the file manager) asks here first.
+pub fn store(target: &str) -> bool {
+    let t = target.trim().trim_matches('"');
+    if t.len() >= 12 && t.is_char_boundary(12) && t[..12].eq_ignore_ascii_case("ms-settings:") {
+        crate::settings::open(t);
+        return true;
+    }
+    if let Some(id) = crate::uwp::store_id(t) {
+        crate::uwp::store_app(id);
+        return true;
+    }
+    if crate::uwp::store_handled(t) {
+        crate::uwp::store_target(t);
+        return true;
+    }
+    false
+}
+
+/// winrust-rt: the same check for the installer (it must stop before changing anything without real rights).
+pub fn is_admin() -> bool {
+    elevated()
 }
 
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
@@ -155,11 +195,47 @@ fn as_session_user(cmdline: &str) -> bool {
 
 /// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.cpl` / `.bat`.
 fn shell_execute(target: &str) -> bool {
+    shell_execute_verb(target, "open")
+}
+
+fn shell_execute_verb(target: &str, verb: &str) -> bool {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{UI::Shell::ShellExecuteW, UI::WindowsAndMessaging::SW_SHOWNORMAL};
     let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file) = (wide("open"), wide(target));
+    let (verb, file) = (wide(verb), wide(target));
     unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), file.as_ptr(), null(), null(), SW_SHOWNORMAL) as isize > 32 }
+}
+
+/// winrust-rt: the exe's embedded manifest asks for `requireAdministrator` or `highestAvailable` (read as a data file:
+/// nothing of it runs). False when there is no manifest or it cannot be read.
+pub fn wants_admin(exe: &str) -> bool {
+    use windows_sys::Win32::{
+        Foundation::FreeLibrary,
+        System::LibraryLoader::{FindResourceW, LOAD_LIBRARY_AS_DATAFILE, LOAD_LIBRARY_AS_IMAGE_RESOURCE, LoadLibraryExW, LoadResource, LockResource, SizeofResource},
+    };
+    let path: Vec<u16> = exe.encode_utf16().chain([0]).collect();
+    unsafe {
+        let m = LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+        if m.is_null() {
+            return false;
+        }
+        let mut admin = false;
+        for id in [1usize, 2] {
+            // CREATEPROCESS_MANIFEST_RESOURCE_ID / ISOLATIONAWARE_MANIFEST_RESOURCE_ID, type RT_MANIFEST (24)
+            let r = FindResourceW(m, id as *const u16, 24usize as *const u16);
+            if r.is_null() {
+                continue;
+            }
+            let (data, len) = (LockResource(LoadResource(m, r)) as *const u8, SizeofResource(m, r) as usize);
+            if !data.is_null() && len > 0 {
+                let text = String::from_utf8_lossy(std::slice::from_raw_parts(data, len)).to_ascii_lowercase();
+                admin = text.contains("requireadministrator") || text.contains("highestavailable");
+            }
+            break;
+        }
+        FreeLibrary(m);
+        admin
+    }
 }
 
 #[cfg(test)]

@@ -55,7 +55,27 @@ pub fn can_hibernate() -> bool {
 
 /// Sleep (S3 / modern standby), never hibernate. SetSuspendState needs the shutdown privilege switched on in our token.
 /// Not `rundll32 powrprof.dll,SetSuspendState`: rundll32 passes garbage arguments and the PC hibernates instead.
+/// winrust-rt: tablets with Connected Standby (AoAc: Surface RT / 2, many ARM and Atom tablets) have no S3 state, so
+/// SetSuspendState does nothing there. Turning the display off is what their power button does, and it puts them into
+/// standby; it is also the fallback when SetSuspendState fails.
 pub fn sleep_now() {
+    use windows_sys::Win32::{
+        System::Power::{GetPwrCapabilities, SYSTEM_POWER_CAPABILITIES},
+        UI::WindowsAndMessaging::{HWND_BROADCAST, SC_MONITORPOWER, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SYSCOMMAND},
+    };
+    unsafe {
+        let mut caps: SYSTEM_POWER_CAPABILITIES = std::mem::zeroed();
+        let aoac = GetPwrCapabilities(&mut caps) != false && caps.AoAc as u8 != 0;
+        if !aoac && suspend() {
+            return;
+        }
+        let mut r = 0usize;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SYSCOMMAND, SC_MONITORPOWER as usize, 2, SMTO_ABORTIFHUNG, 2000, &mut r);
+    }
+}
+
+/// S3 through SetSuspendState, with the shutdown privilege switched on. false = refused.
+fn suspend() -> bool {
     unsafe {
         let mut tok = null_mut();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) != 0 {
@@ -68,7 +88,7 @@ pub fn sleep_now() {
             }
             CloseHandle(tok);
         }
-        SetSuspendState(false, false, false);
+        SetSuspendState(false, false, false) != false
     }
 }
 

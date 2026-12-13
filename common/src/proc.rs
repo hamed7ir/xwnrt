@@ -11,7 +11,11 @@ use windows_sys::Win32::{
     },
 };
 
-const _: () = assert!(size_of::<usize>() == 8, "the PEB offsets below are x64"); // shortcut: x64 only, add the x86 offsets if a 32-bit build appears
+// winrust-rt: PEB offsets for 64-bit and 32-bit Windows (ARM32 and x86 share the 32-bit layout; on ARM32 Windows every
+// process is ARM32, so the target has our bitness): PEB.ProcessParameters, RTL_USER_PROCESS_PARAMETERS.CommandLine
+const PTR: usize = size_of::<usize>();
+const PEB_PARAMS: usize = if PTR == 8 { 0x20 } else { 0x10 };
+const PARAMS_CMDLINE: usize = if PTR == 8 { 0x70 } else { 0x40 };
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -100,19 +104,20 @@ pub fn cmdline(pid: u32) -> Option<String> {
         let read = |addr: usize, buf: *mut c_void, n: usize| ReadProcessMemory(h, addr as *const c_void, buf, n, null_mut()) != 0;
         let r = (|| {
             let mut pbi = [0usize; 6]; // PROCESS_BASIC_INFORMATION: [1] = PebBaseAddress
-            if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), 48, null_mut()) != 0 {
+            if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), (6 * PTR) as u32, null_mut()) != 0 {
                 return None;
             }
             let mut params = 0usize; // PEB.ProcessParameters
-            if !read(pbi[1] + 0x20, (&mut params as *mut usize).cast(), 8) {
+            if !read(pbi[1] + PEB_PARAMS, (&mut params as *mut usize).cast(), PTR) {
                 return None;
             }
-            let mut us = [0u8; 16]; // RTL_USER_PROCESS_PARAMETERS.CommandLine, a UNICODE_STRING: len u16, max u16, pad, buffer ptr
-            if !read(params + 0x70, us.as_mut_ptr().cast(), 16) {
+            // RTL_USER_PROCESS_PARAMETERS.CommandLine, a UNICODE_STRING: len u16, max u16 (+ pad on 64-bit), buffer ptr
+            let mut us = [0usize; 2];
+            if !read(params + PARAMS_CMDLINE, us.as_mut_ptr().cast(), 2 * PTR) {
                 return None;
             }
-            let len = u16::from_le_bytes([us[0], us[1]]) as usize;
-            let buf = usize::from_le_bytes(us[8..16].try_into().ok()?);
+            let len = us[0] & 0xFFFF;
+            let buf = us[1];
             let mut w = vec![0u16; len / 2];
             if !read(buf, w.as_mut_ptr().cast(), len) {
                 return None;
@@ -173,13 +178,27 @@ pub fn elevated() -> bool {
 /// Starts Explorer as the shell with the user's normal token. Started straight from an unelevated process: under the
 /// `runas /trustlevel` token it is a shell that never shows a Store app (Settings stays a blue splash, its window cloaked).
 /// That token is only for an elevated caller, which must not hand Explorer its admin rights.
+/// winrust-rt: with UAC off (EnableLUA = 0, his Surface 2) there is no separate normal token: an administrator's desktop
+/// runs with the full one, and a "basic user" token can never be raised again. An Explorer started that way left every
+/// program started from it, "run as administrator" included, without admin rights (the installer failed with "access
+/// denied", 12-06). So the basic-user token is only used while UAC is on.
 pub fn start_shell_explorer() -> std::io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
-    if elevated() {
+    if elevated() && uac_enabled() {
         Command::new("runas.exe").args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"]).creation_flags(0x0800_0000).status().map(|_| ())
     } else {
         Command::new(r"C:\Windows\explorer.exe").spawn().map(|_| ())
     }
+}
+
+/// winrust-rt: UAC is on (HKLM ...\Policies\System EnableLUA, 1 when the value is missing).
+pub fn uac_enabled() -> bool {
+    use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW};
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System".encode_utf16().chain([0]).collect();
+    let name: Vec<u16> = "EnableLUA".encode_utf16().chain([0]).collect();
+    let (mut v, mut n) = (1u32, 4u32);
+    let rc = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key.as_ptr(), name.as_ptr(), RRF_RT_REG_DWORD, null_mut(), (&mut v as *mut u32).cast(), &mut n) };
+    rc != 0 || v != 0
 }
 
 #[cfg(test)]
