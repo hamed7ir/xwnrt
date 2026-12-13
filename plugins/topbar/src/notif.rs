@@ -19,6 +19,7 @@ pub const ROWS: usize = 3;
 /// None: not read yet or Windows does not let us.
 pub static LIST: Mutex<Option<Vec<Note>>> = Mutex::new(None);
 static BUSY: AtomicBool = AtomicBool::new(false);
+static BLOCKED: AtomicBool = AtomicBool::new(false);
 
 /// One line out of a toast's text elements.
 fn one_line(parts: &[String]) -> String {
@@ -34,7 +35,18 @@ fn note(n: &UserNotification) -> windows::core::Result<Note> {
 
 fn read() -> windows::core::Result<Option<Vec<Note>>> {
     let l = UserNotificationListener::Current()?;
-    if l.GetAccessStatus()? != UserNotificationListenerAccessStatus::Allowed {
+    let mut status = l.GetAccessStatus()?;
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        status = match l.RequestAccessAsync().and_then(|a| a.join()) {
+            Ok(s) => s,
+            Err(_) => {
+                BLOCKED.store(true, Relaxed); // unpackaged processes cannot ask on this Windows build
+                return Ok(None);
+            }
+        };
+    }
+    if status != UserNotificationListenerAccessStatus::Allowed {
+        BLOCKED.store(true, Relaxed);
         return Ok(None);
     }
     let all = l.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
@@ -45,6 +57,9 @@ fn read() -> windows::core::Result<Option<Vec<Note>>> {
 
 /// Runs `f` on the listener (if given), then reads the list again. One thread at a time.
 fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>) {
+    if BLOCKED.load(Relaxed) {
+        return;
+    }
     if BUSY.swap(true, Relaxed) && f.is_none() {
         return;
     }
@@ -75,6 +90,9 @@ fn fresh(seen: &mut Option<Vec<u32>>, now: &[Note]) -> Vec<Note> {
 /// Looks for new notifications and tells the bar; nothing pops up over a game, a presentation or in quiet hours.
 // shortcut: asked every 4 s; Windows gives its own event only to packaged apps
 pub fn poll() {
+    if BLOCKED.load(Relaxed) {
+        return;
+    }
     if BUSY.swap(true, Relaxed) {
         return;
     }
@@ -91,16 +109,6 @@ pub fn poll() {
             }
         }
         BUSY.store(false, Relaxed);
-    });
-}
-
-/// The row has room for one line: the whole text in a box (#339).
-pub fn open(id: u32) {
-    let Some(n) = LIST.lock().unwrap().iter().flatten().find(|n| n.id == id).cloned() else { return };
-    std::thread::spawn(move || {
-        use windows_sys::Win32::UI::WindowsAndMessaging::{MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
-        let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-        unsafe { MessageBoxW(std::ptr::null_mut(), wide(&n.text).as_ptr(), wide(&n.app).as_ptr(), MB_TOPMOST | MB_SETFOREGROUND) };
     });
 }
 

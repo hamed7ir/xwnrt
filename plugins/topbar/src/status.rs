@@ -1,42 +1,23 @@
 //! topbar: status (split out of main.rs; shares its items through `super::*`).
 use super::*;
 
-thread_local! {
-    static AUDIO_EN: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) }; // created once
-    static EP_ID: RefCell<String> = const { RefCell::new(String::new()) }; // id of the device EP belongs to
-}
-
-/// The volume control of the device that plays now. The default device changes after logon (Bluetooth headphones
-/// connect, HDMI audio wakes up): a cached endpoint of the old one keeps answering, so the bar showed and changed the
-/// speakers' volume while the sound came from the headset. The default's id is compared on every call (cheap).
 pub(crate) unsafe fn endpoint() -> Option<IAudioEndpointVolume> {
-    let en = AUDIO_EN.with_borrow_mut(|en| {
-        if en.is_none() {
-            *en = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+    EP.with_borrow_mut(|e| {
+        if e.is_none() {
+            *e = (|| -> windows::core::Result<IAudioEndpointVolume> {
+                let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                en.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)
+            })()
+            .ok();
         }
-        en.clone()
-    })?;
-    let Ok(dev) = en.GetDefaultAudioEndpoint(eRender, eConsole) else {
-        AUDIO_EN.set(None); // audio service restarted: a new enumerator next time
-        EP.set(None);
-        return None;
-    };
-    let id = dev.GetId().ok().map(|p| {
-        let s = p.to_string().unwrap_or_default();
-        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
-        s
-    })?;
-    if EP_ID.with_borrow(|cur| *cur != id) || EP.with_borrow(Option::is_none) {
-        EP.set(dev.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None).ok());
-        EP_ID.set(id);
-    }
-    EP.with_borrow(Clone::clone)
+        e.clone()
+    })
 }
 
 pub(crate) unsafe fn read_volume() {
     let v = endpoint().and_then(|e| Some(((e.GetMasterVolumeLevelScalar().ok()? * 100.0).round() as i32, e.GetMute().ok()?.as_bool())));
     if v.is_none() {
-        EP.set(None); // device gone: look the endpoint up again next time
+        EP.set(None); // device changed: look the endpoint up again next time
     }
     VOL.set(v.unwrap_or((-1, false)));
 }
@@ -44,26 +25,23 @@ pub(crate) unsafe fn read_volume() {
 pub(crate) unsafe fn set_volume(v: i32) {
     if let Some(e) = endpoint() {
         let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
-        let _ = e.SetMute(v <= 0, null()); // some drivers still play at 0 (#340)
+        let _ = e.SetMute(false, null());
         read_volume();
     }
 }
 
 pub(crate) unsafe fn add_volume(delta: i32) {
     if let Some(e) = endpoint() {
-        // from the device itself, not the last poll: it may be up to a second old or from the previous device
-        let now = e.GetMasterVolumeLevelScalar().map(|f| (f * 100.0).round() as i32).unwrap_or(VOL.get().0);
-        let v = (now.max(0) + delta).clamp(0, 100);
+        let v = (VOL.get().0.max(0) + delta).clamp(0, 100);
         let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
-        let _ = e.SetMute(v == 0, null());
+        let _ = e.SetMute(false, null());
         read_volume();
     }
 }
 
 pub(crate) unsafe fn toggle_mute() {
     if let Some(e) = endpoint() {
-        let muted = e.GetMute().map(|m| m.as_bool()).unwrap_or(VOL.get().1);
-        let _ = e.SetMute(!muted, null());
+        let _ = e.SetMute(!VOL.get().1, null());
         read_volume();
     }
 }
@@ -77,7 +55,7 @@ pub(crate) unsafe fn read_wifi() {
     let mut q = -1;
     if h.is_null() {
         let mut ver = 0u32;
-        if !winrust_common::wlan_api() || WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
+        if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
             h = null_mut();
         }
         WLAN.set(h as usize);

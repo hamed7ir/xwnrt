@@ -2,6 +2,7 @@
 use super::*;
 
 static TILE_KEY_DOWN: AtomicBool = AtomicBool::new(false);
+static CHARMS_KEY_DOWN: AtomicBool = AtomicBool::new(false); // winrust-rt: Win+C was taken: its release is ours too
 static WIN_DOWN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0); // LWin 1, RWin 2, from every event the hook sees
 
 /// The Win keys Windows still holds down although their release already went by.
@@ -57,10 +58,6 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
                 return 1;
             }
         }
-        // 0xE8 means "Win was used": reshell swallows Win+E before this hook sees E (#452)
-        if k.vkCode == 0xE8 && down0 {
-            WIN_ALONE.store(false, Relaxed);
-        }
         let win_bit = match k.vkCode as u16 { VK_LWIN => 1, VK_RWIN => 2, _ => 0 };
         if win_bit != 0 {
             if down0 { WIN_DOWN.fetch_or(win_bit, Relaxed) } else { WIN_DOWN.fetch_and(!win_bit, Relaxed) };
@@ -78,7 +75,24 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
             // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
             let held = |vk: u16| GetAsyncKeyState(vk as i32) < 0;
-            // Ctrl+Alt+T runs the same tiling action as the bar settings window, once per key press.
+            // winrust-rt: Win+C opens the charm bar (while the charms are on), once per key press
+            if k.vkCode == b'C' as u32 {
+                if !down0 {
+                    if CHARMS_KEY_DOWN.swap(false, Relaxed) {
+                        return 1;
+                    }
+                } else if (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_SHIFT) && !held(VK_CONTROL) && !held(VK_MENU) && crate::charms::config().on {
+                    WIN_ALONE.store(false, Relaxed);
+                    // a key between Win down and up, so Windows does not open its Start menu on the release
+                    keybd_event(0xE8, 0, 0, 0);
+                    keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
+                    if !CHARMS_KEY_DOWN.swap(true, Relaxed) {
+                        PostMessageW(BAR.load(Relaxed) as HWND, CHARMS_KEY, 0, 0);
+                    }
+                    return 1;
+                }
+            }
+            // Ctrl+Alt+T runs the same tiling action as the gear menu, once per key press.
             if k.vkCode == b'T' as u32 {
                 if !down0 {
                     if TILE_KEY_DOWN.swap(false, Relaxed) { return 1; }
@@ -116,7 +130,7 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // Win+Space / Win+Shift+Space: without explorer nobody switches the keyboard layout (Alt+Shift still works, the
             // system handles that one itself). Our own Start in front: the system switcher's request never reaches the elevated
             // bar (UIPI drops it), so it is done here too (#105).
-            if (!system_switcher() || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
+            if (!EXPLORER_UP.load(Relaxed) || own_foreground()) && k.vkCode == VK_SPACE as u32 && (held(VK_LWIN) || held(VK_RWIN)) && !held(VK_CONTROL) && !held(VK_MENU) {
                 if down0 {
                     WIN_ALONE.store(false, Relaxed);
                     keybd_event(0xE8, 0, 0, 0); // a key between Win down and up: no Start menu on release

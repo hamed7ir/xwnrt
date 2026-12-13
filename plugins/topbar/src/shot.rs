@@ -5,20 +5,20 @@ use super::*;
 /// The system's own capture overlay (ms-screenclip:) does not come up without explorer as the shell. Returns the file name.
 /// `topbar --shot` does the same from a command line.
 pub(crate) unsafe fn screenshot() -> Option<String> {
-    let prev = windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(-4isize as _); // real pixels of every monitor (#77)
+    let awareness = winrust_common::dpi::physical_pixels(); // real pixels of every monitor (#77)
     let (x, y, w, h) = (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79)); // virtual screen
     if w <= 0 || h <= 0 {
-        windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
         return None;
     }
-    let (scr, mem) = (GetDC(null_mut()), CreateCompatibleDC(GetDC(null_mut())));
+    let scr = GetDC(null_mut());
+    let mem = CreateCompatibleDC(scr);
     let bmp = CreateCompatibleBitmap(scr, w, h);
     let old = SelectObject(mem, bmp);
     BitBlt(mem, 0, 0, w, h, scr, x, y, SRCCOPY | 0x4000_0000); // CAPTUREBLT: layered windows (the wallpaper, overlays) too
     SelectObject(mem, old);
     DeleteDC(mem);
     ReleaseDC(null_mut(), scr);
-    windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(prev);
+    drop(awareness);
     save_bitmap(bmp)
 }
 
@@ -61,9 +61,21 @@ pub(crate) unsafe fn clip_notice(bar: HWND) {
     SetTimer(bar, 6, 2500, None);
 }
 
-/// PrtSc pressed: take the screenshot, then say so above the bar for a moment.
+static SHOT_DONE: std::sync::Mutex<Option<Option<String>>> = std::sync::Mutex::new(None);
+
+/// PrtSc pressed: capture and encode on a worker; the bar only shows the finished notice.
 pub(crate) unsafe fn screenshot_notice(bar: HWND) {
-    let msg = match screenshot() {
+    let target = bar as usize;
+    std::thread::spawn(move || {
+        let name = screenshot();
+        *SHOT_DONE.lock().unwrap() = Some(name);
+        windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(target as _, super::SNIP, 3, 0);
+    });
+}
+
+pub(crate) unsafe fn screenshot_result(bar: HWND) {
+    let result = SHOT_DONE.lock().ok().and_then(|mut n| n.take()).unwrap_or(None);
+    let msg = match result {
         Some(n) => tf!("Скриншот сохранён: {n}\nи скопирован в буфер обмена", "Screenshot saved: {n}\nand copied to the clipboard", ja: "スクリーンショットを保存しました: {n}\nクリップボードにもコピーしました", pt: "Captura de tela salva: {n}\ne copiada para a área de transferência", zh: "截图已保存：{n}\n并已复制到剪贴板"),
         None => t!("Не удалось сделать скриншот", "Could not take a screenshot", ja: "スクリーンショットを撮影できませんでした", pt: "Não foi possível capturar a tela", zh: "无法截图").to_string(),
     };

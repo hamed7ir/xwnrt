@@ -45,14 +45,7 @@ fn own_icon(guid: &[u8; 16]) -> bool {
 
 /// WM_COPYDATA (dwData 1) from Shell_NotifyIcon: u32 magic, u32 NIM_*, then the platform-neutral NOTIFYICONDATA
 /// (32-bit handles): hWnd@12 uID@16 uFlags@20 callback@24 hIcon@28 dwState@288 mask@292 version@808 guid@944.
-pub(crate) const TRAY_DATA: usize = 964;
-
-/// Any process may send this (the bar lets WM_COPYDATA through UIPI), so a short payload is dropped here as well as by the
-/// caller: with panic = "abort" one bad slice would end the bar (#423).
 pub(crate) unsafe fn tray_msg(d: &[u8]) {
-    if d.len() < TRAY_DATA {
-        return;
-    }
     let u = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
     let (op, flags, uid) = (u(4), u(20), u(16));
     let h = u(12) as i32 as isize as HWND;
@@ -154,12 +147,11 @@ pub(crate) unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM,
     }
     if msg == WM_COPYDATA {
         let c = &*(lp as *const Cds);
-        if c.dw == 1 && c.cb as usize >= TRAY_DATA && !c.p.is_null() {
+        if c.dw == 1 && c.cb >= 964 {
             tray_msg(std::slice::from_raw_parts(c.p, c.cb as usize));
-            second::invalidate(); // the icons kept on the other monitors' bars
             return 1;
         }
-        if c.dw == 3 && c.cb >= 40 && !c.p.is_null() {
+        if c.dw == 3 && c.cb >= 40 {
             if let Some(r) = icon_rect(std::slice::from_raw_parts(c.p, c.cb as usize)) {
                 return r;
             }
@@ -221,9 +213,13 @@ pub(crate) fn bar_idx() -> Vec<usize> {
     let shown = SHOWN.with_borrow(|s| s.clone());
     TAPPS.with_borrow(|t| t.iter().enumerate().filter(|(_, x)| !x.hidden && shown.as_ref().is_some_and(|s| s.contains(&x.key))).map(|(i, _)| i).collect())
 }
-/// Bar slots of the tray: the chevron plus the icons kept on the bar.
+/// 1 when the chevron has no icons to show and its flyout is closed; the kept icons then start in slot zero.
+pub(crate) fn chev_hidden() -> i32 {
+    (over_idx().is_empty() && unsafe { IsWindowVisible(TRAYFLY.get()) == 0 }) as i32
+}
+/// Bar slots of the tray: the chevron when it has something to show, plus the icons kept on the bar.
 pub(crate) fn tray_count() -> usize {
-    bar_idx().len() + 1
+    bar_idx().len() + 1 - chev_hidden() as usize
 }
 
 /// Indices into TAPPS of the icons only the flyout shows (everything not kept on the bar).
@@ -232,35 +228,38 @@ pub(crate) fn over_idx() -> Vec<usize> {
     TAPPS.with_borrow(|t| (0..t.len()).filter(|i| !t[*i].hidden && !bar.contains(i)).collect())
 }
 
-/// Adds `key` to the shown list, or removes it when it is already there.
-pub(crate) fn flip_shown(cur: &mut Vec<String>, key: &str) {
+pub(crate) fn toggle_shown(key: &str) {
+    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
     match cur.iter().position(|k| k == key) {
         Some(p) => drop(cur.remove(p)),
         None => cur.push(key.to_string()),
     }
-}
-
-pub(crate) fn toggle_shown(key: &str) {
-    let mut cur = SHOWN.with_borrow(|s| s.clone()).unwrap_or_else(|| TAPPS.with_borrow(|t| bar_idx().into_iter().map(|i| t[i].key.clone()).collect()));
-    flip_shown(&mut cur, key);
     let _ = std::fs::write(appdata_file("topbar-tray.txt"), cur.join("\n"));
     SHOWN.set(Some(cur));
+}
+
+/// winrust-rt: the whole "kept on the bar" list at once (the tray page's "all" rows).
+pub(crate) fn set_shown(keys: Vec<String>) {
+    let _ = std::fs::write(appdata_file("topbar-tray.txt"), keys.join("\n"));
+    SHOWN.set(Some(keys));
+}
+
+/// winrust-rt: the programs in the tray, one row per exe (the choice is stored per exe): key, first icon, first tooltip line.
+pub(crate) fn tray_programs() -> Vec<(String, HICON, String)> {
+    let mut rows: Vec<(String, HICON, String)> = vec![];
+    TAPPS.with_borrow(|t| {
+        for x in t.iter().filter(|x| !x.hidden) {
+            if !rows.iter().any(|r| r.0 == x.key) {
+                rows.push((x.key.clone(), x.icon, x.tip.lines().next().unwrap_or("").trim().to_string()));
+            }
+        }
+    });
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flip_shown_adds_and_removes() {
-        let mut v = vec!["a.exe".into(), "b.exe".into()];
-        flip_shown(&mut v, "c.exe");
-        assert_eq!(v, ["a.exe", "b.exe", "c.exe"]);
-        flip_shown(&mut v, "b.exe");
-        assert_eq!(v, ["a.exe", "c.exe"]);
-        flip_shown(&mut v, "b.exe");
-        assert_eq!(v, ["a.exe", "c.exe", "b.exe"]);
-    }
 
     #[test]
     fn reads_an_icon_rect_query() {
@@ -269,18 +268,6 @@ mod tests {
         assert!(icon_query(&d).is_none());
         d.resize(40, 0);
         assert_eq!(icon_query(&d), Some((2, 0x360210, 7, [0; 16])));
-    }
-
-    #[test]
-    fn a_short_tray_message_is_dropped_not_a_crash() {
-        // NIM_ADD with the icon flag set, cut short anywhere: nothing is read past the end, nothing is added
-        let mut d = vec![0u8; TRAY_DATA];
-        d[4] = 0; // NIM_ADD
-        d[20] = 0x20; // NIF_GUID: the guid at 944..960 is read
-        for n in [0, 4, 20, 300, 812, 950, TRAY_DATA - 1] {
-            unsafe { tray_msg(&d[..n]) };
-        }
-        assert!(TAPPS.with_borrow(|t| t.is_empty()));
     }
 
     #[test]

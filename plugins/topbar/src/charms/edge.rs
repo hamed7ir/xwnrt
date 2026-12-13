@@ -1,0 +1,422 @@
+//! winrust-rt: how the charms are called up. Touch: the digitizer's own reports (raw input, HID usage page 0x0D usage
+//! 0x04, also while another window is in front; nothing is taken away from the apps), parsed with the HidP functions, so
+//! every touch is seen however the app under the finger handles it; a swipe in from an edge is told by `Tracker`.
+//! Mouse: a small hook thread watches the two free corners (away from the bar's edge).
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ptr::null_mut,
+    sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering::Relaxed},
+};
+use windows_sys::Win32::{
+    Devices::HumanInterfaceDevice::{HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HidP_Input, PHIDP_PREPARSED_DATA},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, NTSTATUS, POINT, WPARAM},
+    Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
+    UI::{Input::*, WindowsAndMessaging::*},
+};
+
+/// hid.dll's report parser, looked up at run time: the bar must start even on a Windows whose hid.dll lacked one of
+/// these (only the touch swipes are off then). Not in the collected 15035 export list, so not checked by the kit.
+struct Hid {
+    caps: unsafe extern "system" fn(PHIDP_PREPARSED_DATA, *mut HIDP_CAPS) -> NTSTATUS,
+    value_caps: unsafe extern "system" fn(HIDP_REPORT_TYPE, *mut HIDP_VALUE_CAPS, *mut u16, PHIDP_PREPARSED_DATA) -> NTSTATUS,
+    usages: unsafe extern "system" fn(HIDP_REPORT_TYPE, u16, u16, *mut u16, *mut u32, PHIDP_PREPARSED_DATA, *mut u8, u32) -> NTSTATUS,
+    value: unsafe extern "system" fn(HIDP_REPORT_TYPE, u16, u16, u16, *mut u32, PHIDP_PREPARSED_DATA, *const u8, u32) -> NTSTATUS,
+}
+
+fn hid() -> Option<&'static Hid> {
+    static H: std::sync::OnceLock<Option<Hid>> = std::sync::OnceLock::new();
+    H.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+        let m = LoadLibraryW(super::draw::wide("hid.dll").as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        let f = |n: &[u8]| GetProcAddress(m, n.as_ptr());
+        Some(Hid {
+            caps: std::mem::transmute(f(b"HidP_GetCaps\0")?),
+            value_caps: std::mem::transmute(f(b"HidP_GetValueCaps\0")?),
+            usages: std::mem::transmute(f(b"HidP_GetUsages\0")?),
+            value: std::mem::transmute(f(b"HidP_GetUsageValue\0")?),
+        })
+    })
+    .as_ref()
+}
+
+/// What a swipe or a corner asks for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gesture {
+    Charms,
+    SwitchList,
+    PrevApp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Side {
+    Left,
+    Right,
+}
+
+/// A swipe starts this close to an edge (a share of the screen's width; a finger coming in from the bezel touches down
+/// at the very edge).
+const START: f32 = 0.02;
+/// The charm bar opens on release after this far in from the right.
+const CHARMS_IN: f32 = 0.035;
+/// From the left: this far in = the app switcher (strip of open apps) when the finger lifts.
+const LEFT_IN: f32 = 0.05;
+/// A finger not reported for this long has gone (some digitizers drop a lifted finger instead of reporting it up).
+const LOST_MS: u64 = 300;
+/// A left-edge swipe that covers the distance faster than this is "previous app" instead of the app switcher.
+const FAST_MS: u64 = 250;
+
+/// True when a fast left-edge swipe should switch to the previous app (off by default).
+fn fast_prev() -> bool {
+    winrust_common::style::fast_edge_prev()
+}
+
+struct Contact {
+    id: u32,
+    side: Side,
+    start: f32,
+    far: f32,
+    start_ms: u64,
+    done: bool, // its gesture fired, or a second finger made it no swipe
+    seen: u64,
+}
+
+/// Tells an edge swipe from the contacts the digitizer reports (x = 0 at the left edge .. 1 at the right one).
+#[derive(Default)]
+pub struct Tracker {
+    c: Option<Contact>,
+}
+
+impl Tracker {
+    /// One finger of one report: its id, whether it touches, where it is (`x` across the screen), the time (ms).
+    pub fn feed(&mut self, id: u32, tip: bool, x: f32, now: u64) -> Option<Gesture> {
+        if self.c.as_ref().is_some_and(|c| now.saturating_sub(c.seen) > LOST_MS) {
+            self.c = None;
+        }
+        let Some(c) = self.c.as_mut() else {
+            if tip {
+                let side = if x <= START {
+                    Some(Side::Left)
+                } else if x >= 1.0 - START {
+                    Some(Side::Right)
+                } else {
+                    None
+                };
+                self.c = side.map(|side| Contact { id, side, start: x, far: 0.0, start_ms: now, done: false, seen: now });
+            }
+            return None;
+        };
+        if c.id != id {
+            if tip {
+                c.done = true; // a second finger: a pinch or a scroll, not an edge swipe
+            }
+            return None;
+        }
+        c.seen = now;
+        let inward = match c.side {
+            Side::Left => x - c.start,
+            Side::Right => c.start - x,
+        };
+        if !tip {
+            let g = if c.done {
+                None
+            } else {
+                match c.side {
+                    Side::Left if c.far >= LEFT_IN => {
+                        if fast_prev() && now.saturating_sub(c.start_ms) <= FAST_MS {
+                            Some(Gesture::PrevApp)
+                        } else {
+                            Some(Gesture::SwitchList)
+                        }
+                    }
+                    Side::Right if c.far >= CHARMS_IN => Some(Gesture::Charms),
+                    _ => None,
+                }
+            };
+            self.c = None;
+            return g;
+        }
+        c.far = c.far.max(inward);
+        None
+    }
+}
+
+// ---------------------------------------------------------------- the touch digitizer (raw input)
+
+/// One finger's place in a device's reports: its link collection and the logical ranges of X and Y.
+struct Finger {
+    link: u16,
+    x: (i32, i32),
+    y: (i32, i32),
+}
+
+struct Dev {
+    pp: Vec<u8>, // the preparsed data
+    fingers: Vec<Finger>,
+}
+
+thread_local! {
+    static DEVS: RefCell<HashMap<isize, Option<Dev>>> = RefCell::new(HashMap::new());
+    static TRACK: RefCell<Tracker> = RefCell::new(Tracker::default());
+    static ORIENT: RefCell<(u32, u64)> = const { RefCell::new((0, 0)) };
+}
+
+/// Starts listening: touch reports to `msg` (when the user wants the edges) and the mouse corners.
+pub unsafe fn start(msg: HWND) {
+    let rid = RAWINPUTDEVICE { usUsagePage: 0x0D, usUsage: 0x04, dwFlags: RIDEV_INPUTSINK, hwndTarget: msg };
+    RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
+    TARGET.store(msg as isize, Relaxed);
+    corner_side();
+    std::thread::spawn(|| unsafe { corner_thread() });
+}
+
+/// A device's preparsed data and where each finger sits in its reports (read once per device).
+unsafe fn load(h: HANDLE) -> Option<Dev> {
+    let mut n = 0u32;
+    GetRawInputDeviceInfoW(h, RIDI_PREPARSEDDATA, null_mut(), &mut n);
+    if n == 0 || n > 1 << 20 {
+        return None;
+    }
+    let mut pp = vec![0u8; n as usize];
+    if GetRawInputDeviceInfoW(h, RIDI_PREPARSEDDATA, pp.as_mut_ptr().cast(), &mut n) == u32::MAX {
+        return None;
+    }
+    let hid = hid()?;
+    let ppd = pp.as_ptr() as PHIDP_PREPARSED_DATA;
+    let mut caps: HIDP_CAPS = std::mem::zeroed();
+    if (hid.caps)(ppd, &mut caps) != HIDP_STATUS_SUCCESS {
+        return None;
+    }
+    let mut count = caps.NumberInputValueCaps;
+    let mut vc = vec![HIDP_VALUE_CAPS::default(); count as usize];
+    if count == 0 || (hid.value_caps)(HidP_Input, vc.as_mut_ptr(), &mut count, ppd) != HIDP_STATUS_SUCCESS {
+        return None;
+    }
+    // X and Y (generic desktop 0x30 / 0x31) by link collection: one per finger
+    let mut xs: HashMap<u16, (i32, i32)> = HashMap::new();
+    let mut ys: HashMap<u16, (i32, i32)> = HashMap::new();
+    for c in &vc[..count as usize] {
+        if c.UsagePage != 0x01 || c.IsRange {
+            continue;
+        }
+        let usage = c.Anonymous.NotRange.Usage;
+        let range = (c.LogicalMin, c.LogicalMax);
+        match usage {
+            0x30 => _ = xs.insert(c.LinkCollection, range),
+            0x31 => _ = ys.insert(c.LinkCollection, range),
+            _ => {}
+        }
+    }
+    let mut fingers: Vec<Finger> = xs.into_iter().filter_map(|(link, x)| ys.get(&link).map(|&y| Finger { link, x, y })).collect();
+    fingers.sort_by_key(|f| f.link);
+    (!fingers.is_empty()).then_some(Dev { pp, fingers })
+}
+
+/// The display's turn (DMDO_*), looked at no more than every two seconds.
+unsafe fn orientation() -> u32 {
+    let now = super::now_ms();
+    ORIENT.with_borrow_mut(|o| {
+        if now.saturating_sub(o.1) > 2000 {
+            let mut dm: DEVMODEW = std::mem::zeroed();
+            dm.dmSize = size_of::<DEVMODEW>() as u16;
+            o.0 = if EnumDisplaySettingsW(null_mut(), ENUM_CURRENT_SETTINGS, &mut dm) != 0 { dm.Anonymous1.Anonymous2.dmDisplayOrientation } else { 0 };
+            o.1 = now;
+        }
+        o.0
+    })
+}
+
+/// The digitizer's (u, v) (0..1, in the panel's own landscape) to the screen's x (0..1) as the display is turned now.
+fn screen_x(u: f32, v: f32, orient: u32) -> f32 {
+    match orient {
+        1 => v,       // DMDO_90
+        2 => 1.0 - u, // DMDO_180
+        3 => 1.0 - v, // DMDO_270
+        _ => u,
+    }
+}
+
+/// A WM_INPUT: every finger of every report it carries goes through the tracker. The gesture it ends, if any.
+pub unsafe fn on_input(lp: LPARAM) -> Option<super::edge::Gesture> {
+    let cfg = super::config();
+    if !cfg.on || !cfg.edges {
+        return None;
+    }
+    let mut size = 0u32;
+    GetRawInputData(lp as HRAWINPUT, RID_INPUT, null_mut(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+    if size == 0 || size > 1 << 16 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if GetRawInputData(lp as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32) == u32::MAX {
+        return None;
+    }
+    let raw = &*(buf.as_ptr() as *const RAWINPUT);
+    if raw.header.dwType != RIM_TYPEHID {
+        return None;
+    }
+    let dev = raw.header.hDevice as isize;
+    let (each, count) = (raw.data.hid.dwSizeHid as usize, raw.data.hid.dwCount as usize);
+    let data_at = std::ptr::addr_of!(raw.data.hid.bRawData) as usize - buf.as_ptr() as usize;
+    if each == 0 || data_at + each * count > buf.len() {
+        return None;
+    }
+    let Some(hid) = hid() else { return None };
+    let orient = orientation();
+    let now = super::now_ms();
+    DEVS.with_borrow_mut(|devs| {
+        let d = devs.entry(dev).or_insert_with(|| load(dev as HANDLE)).as_ref()?;
+        let ppd = d.pp.as_ptr() as PHIDP_PREPARSED_DATA;
+        let mut found = None;
+        for r in 0..count {
+            let report = buf.as_ptr().add(data_at + r * each) as *mut u8;
+            for f in &d.fingers {
+                let mut usages = [0u16; 16];
+                let mut n = usages.len() as u32;
+                let tip = (hid.usages)(HidP_Input, 0x0D, f.link, usages.as_mut_ptr(), &mut n, ppd, report, each as u32) == HIDP_STATUS_SUCCESS && usages[..n as usize].contains(&0x42);
+                let (mut x, mut y, mut id) = (0u32, 0u32, f.link as u32);
+                if (hid.value)(HidP_Input, 0x01, f.link, 0x30, &mut x, ppd, report, each as u32) != HIDP_STATUS_SUCCESS
+                    || (hid.value)(HidP_Input, 0x01, f.link, 0x31, &mut y, ppd, report, each as u32) != HIDP_STATUS_SUCCESS
+                {
+                    continue;
+                }
+                let mut cid = 0u32;
+                if (hid.value)(HidP_Input, 0x0D, f.link, 0x51, &mut cid, ppd, report, each as u32) == HIDP_STATUS_SUCCESS {
+                    id = cid;
+                }
+                let norm = |v: u32, (lo, hi): (i32, i32)| if hi > lo { ((v as i32 - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let sx = screen_x(norm(x, f.x), norm(y, f.y), orient);
+                if let Some(g) = TRACK.with_borrow_mut(|t| t.feed(id, tip, sx, now)) {
+                    found = Some(g);
+                }
+            }
+        }
+        found
+    })
+}
+
+// ---------------------------------------------------------------- the mouse corners (a hook thread)
+
+static TARGET: AtomicIsize = AtomicIsize::new(0);
+static TOP: AtomicBool = AtomicBool::new(false); // the corners are at the top (the bar is at the bottom)
+static IN: AtomicU8 = AtomicU8::new(0); // 0 none, 1 the right corner, 2 the left one
+
+/// Which corners are free: the bottom ones, unless the bar sits at the bottom. Again when the style changes.
+pub fn corner_side() {
+    TOP.store(winrust_common::style::side() == winrust_common::style::Side::Bottom, Relaxed);
+}
+
+unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && wp as u32 == WM_MOUSEMOVE {
+        let m = &*(lp as *const MSLLHOOKSTRUCT);
+        // touch and pen make mouse moves too (marked MI_WP_SIGNATURE): the edges handle those
+        if m.dwExtraInfo & 0xFFFF_FF00 != 0xFF51_5700 {
+            let c = corner_at(m.pt);
+            let was = IN.swap(c, Relaxed);
+            if c != 0 && c != was {
+                PostMessageW(TARGET.load(Relaxed) as HWND, super::WM_CORNER, (c - 1) as usize, 0);
+            }
+        }
+    }
+    CallNextHookEx(null_mut(), code, wp, lp)
+}
+
+/// 1 / 2 when `p` is in the right / left free corner of the main screen (its last two pixels).
+unsafe fn corner_at(p: POINT) -> u8 {
+    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+    let edge_y = if TOP.load(Relaxed) { p.y <= 1 } else { p.y >= h - 2 };
+    if !edge_y {
+        0
+    } else if p.x >= w - 2 {
+        1
+    } else if p.x <= 1 {
+        2
+    } else {
+        0
+    }
+}
+
+unsafe fn corner_thread() {
+    let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(ll_mouse), windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()), 0);
+    if hook.is_null() {
+        return;
+    }
+    let mut msg: MSG = std::mem::zeroed();
+    while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        DispatchMessageW(&msg);
+    }
+    UnhookWindowsHookEx(hook);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn swipe(t: &mut Tracker, id: u32, xs: &[f32], lift: bool) -> Vec<Gesture> {
+        let mut out = vec![];
+        let mut now = 1000;
+        for &x in xs {
+            now += 10;
+            out.extend(t.feed(id, true, x, now));
+        }
+        if lift {
+            out.extend(t.feed(id, false, *xs.last().unwrap(), now + 10));
+        }
+        out
+    }
+
+    #[test]
+    fn right_swipe_shows_the_charms() {
+        let mut t = Tracker::default();
+        assert_eq!(swipe(&mut t, 1, &[0.999, 0.99, 0.975, 0.95, 0.9], true), vec![Gesture::Charms]);
+    }
+
+    #[test]
+    fn left_swipe_is_the_switcher() {
+        let mut t = Tracker::default();
+        assert_eq!(swipe(&mut t, 1, &[0.001, 0.02, 0.06, 0.08], true), vec![Gesture::SwitchList]);
+    }
+
+    #[test]
+    fn fast_left_swipe_is_the_previous_app() {
+        let mut t = Tracker::default();
+        let mut now = 1000;
+        for &x in &[0.001f32, 0.03, 0.055, 0.08] {
+            now += 5; // 20 ms total, under FAST_MS
+            assert!(t.feed(1, true, x, now).is_none());
+        }
+        assert_eq!(t.feed(1, false, 0.08, now + 5), Some(Gesture::PrevApp));
+    }
+
+    #[test]
+    fn not_from_an_edge_or_too_short_or_two_fingers_is_nothing() {
+        let mut t = Tracker::default();
+        assert!(swipe(&mut t, 1, &[0.5, 0.4, 0.2], true).is_empty(), "the middle of the screen");
+        assert!(swipe(&mut t, 2, &[0.0, 0.02], true).is_empty(), "too short");
+        assert!(t.feed(3, true, 0.995, 2000).is_none());
+        assert!(t.feed(4, true, 0.5, 2005).is_none(), "a second finger");
+        assert!(t.feed(3, true, 0.9, 2010).is_none(), "no charms during a two-finger gesture");
+        assert!(t.feed(3, false, 0.9, 2020).is_none());
+    }
+
+    #[test]
+    fn a_finger_the_digitizer_forgot_does_not_block_the_next_swipe() {
+        let mut t = Tracker::default();
+        assert!(t.feed(1, true, 0.999, 1000).is_none());
+        // no "up" ever comes for finger 1; a new swipe 1 s later works
+        assert_eq!(t.feed(2, true, 0.999, 2000), None);
+        assert_eq!(t.feed(2, true, 0.95, 2010), None);
+        assert_eq!(t.feed(2, false, 0.95, 2020), Some(Gesture::Charms));
+    }
+
+    #[test]
+    fn a_turned_screen_maps_the_digitizer() {
+        assert_eq!(screen_x(0.1, 0.7, 0), 0.1);
+        assert_eq!(screen_x(0.1, 0.7, 1), 0.7);
+        assert!((screen_x(0.1, 0.7, 2) - 0.9).abs() < 1e-6);
+        assert!((screen_x(0.1, 0.7, 3) - 0.3).abs() < 1e-6);
+    }
+}

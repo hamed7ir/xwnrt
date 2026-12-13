@@ -1,0 +1,1945 @@
+//! topbar: the Start menu's four models, the shared core (Hamed 12-07: "the start menu models, one windows 11 model, one
+//! windows 10 tile model and one windows 8.1 full screen start screen, each selectable by user, also windows 7 model
+//! should be included"). fly.rs keeps the panel window (`Kind::Start`) and its input; this module holds what the models
+//! share: the chosen model and the per-open state, one snapshot of the app data per paint, icons at any size, tile sizes,
+//! the places, the power choices drawn inside the panel, and common drawing pieces. Each model (start11.rs, start10.rs,
+//! start81.rs, start7.rs) paints itself and returns its hit rects: the paint is the one source of the layout, and the
+//! rects of the last paint answer the mouse and the keys until the next one.
+//! Written for WinRust RT (MIT OR Apache-2.0).
+use super::*;
+use crate::*;
+use i18n::style::StartMenu;
+use std::rc::Rc;
+use std::sync::atomic::AtomicU8;
+use windows_sys::Win32::Graphics::GdiPlus::GdipAddPathRectangle;
+use windows_sys::Win32::UI::Shell::SHDefExtractIconW;
+
+/// What a model shows: its home page, or every app (A to Z). Typing shows the search results in every model.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum View {
+    Home,
+    AllApps,
+}
+
+/// The lists an `Act::Item(list, i)` points into (see `Data`).
+pub(super) const LIST_ALL: u8 = 0; // every app, A to Z: `Data::apps`
+pub(super) const LIST_PINNED: u8 = 1; // pinned, in pin order: `Data::pinned`
+pub(super) const LIST_USED: u8 = 2; // most launched: `Data::used`
+pub(super) const LIST_RESULTS: u8 = 3; // search results, best first: `Data::results`
+pub(super) const LIST_ADDED: u8 = 4; // installed in the last week, newest first: `Data::added`
+pub(super) const LIST_DESKTOP: u8 = 250; // the 8.1 desktop entry, always available in Apps
+/// winrust-rt: the Desktop tile is stored in the Start pin list with this sentinel path.
+pub(super) const DESKTOP_PIN_PATH: &str = "winrust://desktop";
+pub(super) const DESKTOP_PIN_IDX: usize = usize::MAX;
+
+fn desktop_app() -> &'static (String, Vec<u16>) {
+    static APP: std::sync::OnceLock<(String, Vec<u16>)> = std::sync::OnceLock::new();
+    APP.get_or_init(|| (t!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面").to_string(), wide("desktop")))
+}
+
+/// Act::Model codes the core answers itself, in every model (model_act): the user card's rows, the place a lifted tile
+/// is dropped to start a new group, a tile group's caption (a tap renames it).
+pub(super) const M_USER: u16 = 60000; // + row
+pub(super) const M_NEW_GROUP: u16 = 60100;
+pub(super) const M_GROUP: u16 = 61000; // + group index
+
+/// `--preview start:win10` and the like (main.rs): the model to show instead of the chosen one (u8::MAX = none).
+pub(crate) static PREVIEW_MODEL: AtomicU8 = AtomicU8::new(u8::MAX);
+/// `--preview ... --screen 1920x1080` (main.rs): the screen Start lays itself out for, width << 32 | height (0 = the real
+/// one).
+pub(crate) static PREVIEW_SCREEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+thread_local! {
+    static MODEL: Cell<StartMenu> = const { Cell::new(StartMenu::Win11) };
+    static VIEW: Cell<View> = const { Cell::new(View::Home) };
+    static POWER: Cell<bool> = const { Cell::new(false) }; // the power choices are open
+    static SCROLLS: Cell<[i32; AREAS_MAX as usize]> = const { Cell::new([0; AREAS_MAX as usize]) }; // px per scrolling area
+    static AREAS: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the last paint's scrolling areas
+    static AREAS_NOW: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the ones this paint declares
+    static FOCUS: Cell<usize> = const { Cell::new(0) }; // index into the model's focus list (arrow keys, Enter)
+    static RECTS: RefCell<Vec<(RECT, Act)>> = const { RefCell::new(Vec::new()) }; // the last paint's hit rects
+    static FOCUSABLE: RefCell<(Vec<Act>, usize)> = const { RefCell::new((Vec::new(), 1)) }; // the last paint's focus list, columns
+    static PRESS: Cell<Option<Press>> = const { Cell::new(None) }; // the button or finger is down
+    static LIFT: Cell<Option<Lift>> = const { Cell::new(None) }; // a tile is lifted: it follows the pointer
+    static USERM: Cell<bool> = const { Cell::new(false) }; // the user card is open
+    static GROUPS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) }; // named tile groups: title, first tile's path (lower-case)
+    static AUTO: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; // the model's own group starts of the last paint (no named groups yet)
+    static RENAME: RefCell<Option<(usize, String)>> = const { RefCell::new(None) }; // the group whose caption is typed, the text so far
+    static CLIENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the last paint's client size, px
+    static OPTS: RefCell<String> = const { RefCell::new(String::new()) }; // the Start choices (style::start_opts), read as Start opens
+    static TILES: RefCell<HashMap<String, TileSize>> = RefCell::new(HashMap::new()); // by lower-case path
+    static ICON2: RefCell<HashMap<(Vec<u16>, i32), HICON>> = RefCell::new(HashMap::new()); // by path and size
+    static BUDGET: Cell<u32> = const { Cell::new(0) }; // icons this paint may still load
+    static MORE: Cell<bool> = const { Cell::new(false) }; // an icon waited for the next paint
+    static KEYED: Cell<bool> = const { Cell::new(false) }; // the focus just moved by a key: scroll it into view
+    static SHOWN: Cell<bool> = const { Cell::new(false) }; // the keys were used since Start opened: the focus mark shows
+    static MOVED: Cell<bool> = const { Cell::new(false) }; // the arrow keys moved the focus since the query last changed
+    static MARK: Cell<bool> = const { Cell::new(false) }; // this paint shows the keyboard mark (set by paint)
+    static DATA: RefCell<Option<Rc<Data>>> = const { RefCell::new(None) }; // the last snapshot (Data::now), by its serial
+    static PAINTED: RefCell<Option<Rc<Data>>> = const { RefCell::new(None) }; // what the last paint drew (clicks, menus)
+    static TILES_VER: Cell<u32> = const { Cell::new(0) }; // moves on when a tile size changes (models' layout caches)
+    static SCREEN: Cell<Option<RECT>> = const { Cell::new(None) }; // the monitor of a second bar's Start (fly::move_to_bar)
+    static SEEN: Cell<(u32, usize, u64)> = const { Cell::new((0, 0, 0)) }; // tick(): app list generation, pins, status line
+}
+
+/// The model of the open Start (read once when it opens, so size, rects and paint agree).
+pub(super) fn model() -> StartMenu {
+    MODEL.get()
+}
+
+pub(super) fn set_view(v: View) {
+    VIEW.set(v);
+    SCROLLS.set([0; AREAS_MAX as usize]);
+    FOCUS.set(0);
+}
+
+pub(super) fn power_open() -> bool {
+    POWER.get()
+}
+
+pub(super) fn set_power_open(on: bool) {
+    USERM.set(false);
+    POWER.set(on);
+}
+
+/// The 8.1 model covers the whole screen (no rounded corners, no rise, opaque).
+pub(super) fn fullscreen() -> bool {
+    MODEL.get() == StartMenu::Win81
+}
+
+/// The panel's corner radius in logical px (0 = square).
+pub(super) fn corner() -> i32 {
+    match MODEL.get() {
+        StartMenu::Win11 => 8,
+        StartMenu::Win10 | StartMenu::Win81 => 0,
+        StartMenu::Win7 => 6,
+    }
+}
+
+/// Called by fly::toggle as Start opens: the model, a fresh state, the tile sizes from disk.
+pub(super) fn begin() {
+    let p = PREVIEW_MODEL.load(Relaxed);
+    MODEL.set(if (p as usize) < i18n::style::START_MENUS.len() { i18n::style::START_MENUS[p as usize] } else { i18n::style::start_menu() });
+    VIEW.set(View::Home);
+    POWER.set(false);
+    USERM.set(false);
+    LIFT.set(None);
+    RENAME.set(None);
+    OPTS.set(i18n::style::start_opts());
+    groups_load();
+    SCROLLS.set([0; AREAS_MAX as usize]);
+    AREAS.with_borrow_mut(|a| a.clear());
+    FOCUS.set(0);
+    SHOWN.set(false);
+    MOVED.set(false);
+    DATA.set(None);
+    PAINTED.set(None);
+    SCREEN.set(None);
+    ICON2.with_borrow_mut(|m| m.retain(|_, ic| !ic.is_null())); // icons that failed last time are tried again
+    PRESS.set(None);
+    RECTS.with_borrow_mut(|r| r.clear());
+    FOCUSABLE.set((Vec::new(), 1));
+    tiles_load();
+    // each model's own state, and the live tiles start reading
+    super::start11::begin();
+    super::start10::begin();
+    super::start81::begin();
+    super::start7::begin();
+    if tile_model() {
+        super::livetile::begin();
+    }
+}
+
+/// The models with tiles (live tiles only run for these).
+fn tile_model() -> bool {
+    matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win81)
+}
+
+/// A model's own action (Act::Model(n): a letter jump, a rail button, a group ...); true = the panel closes.
+pub(super) unsafe fn model_act(n: u16) -> bool {
+    if (M_USER..M_USER + 16).contains(&n) {
+        return user_act((n - M_USER) as u8);
+    }
+    if n >= M_GROUP {
+        rename_begin((n - M_GROUP) as usize);
+        return false;
+    }
+    if n == M_NEW_GROUP {
+        return false; // only a place to drop a lifted tile
+    }
+    match MODEL.get() {
+        StartMenu::Win11 => super::start11::act(n),
+        StartMenu::Win10 => super::start10::act(n),
+        StartMenu::Win81 => super::start81::act(n),
+        StartMenu::Win7 => super::start7::act(n),
+    }
+}
+
+/// Once a second while Start is open (fly's timer 1): true = paint it again. The app list arrived, the pins or the status
+/// line changed, a live tile turns. Hover, keys and clicks paint by themselves, icons still loading keep the frame timer
+/// going (BUSY); nothing else needs a full repaint every second (the 8.1 screen is the whole monitor).
+pub(super) fn tick() -> bool {
+    let pins = PINNED.lock().map(|p| p.len()).unwrap_or(0);
+    let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
+    let now = (APPS_GEN.load(Relaxed), pins, note);
+    let changed = SEEN.replace(now) != now;
+    (tile_model() && super::livetile::tick()) | changed
+}
+
+/// The panel size in logical px for the windowed models (the 8.1 screen uses `screen()`). A model's own size shrinks to
+/// the screen beside the bar (8 px margins): the Surface 2 at 150 % is 1280 x 720 logical px. Models lay themselves out
+/// for the size they are given (`Ctx::w`, `Ctx::h`).
+pub(super) fn size() -> (i32, i32) {
+    let (w, h) = match MODEL.get() {
+        StartMenu::Win11 => super::start11::size(),
+        StartMenu::Win10 => super::start10::size(),
+        StartMenu::Win81 => {
+            let s = unsafe { screen() };
+            return ((s.right - s.left) * 100 / sc(100).max(1), (s.bottom - s.top) * 100 / sc(100).max(1));
+        }
+        StartMenu::Win7 => super::start7::size(),
+    };
+    let s = unsafe { screen() };
+    let (mut aw, mut ah) = (s.right - s.left, s.bottom - s.top); // px
+    if vert() {
+        aw -= bar_h();
+    } else {
+        ah -= bar_h() + dock_gap();
+    }
+    let k = sc(100).max(1);
+    (w.min(aw * 100 / k - 16).max(200), h.min(ah * 100 / k - 16).max(200))
+}
+
+/// Start opened from a second monitor's bar (fly::move_to_bar): that monitor, until Start opens again.
+pub(super) fn set_screen(r: Option<RECT>) {
+    SCREEN.set(r);
+}
+
+/// The monitor the bar is on (the 8.1 screen covers it, the bar included).
+pub(super) unsafe fn screen() -> RECT {
+    let p = PREVIEW_SCREEN.load(Relaxed);
+    if p != 0 {
+        return RECT { left: 0, top: 0, right: (p >> 32) as i32, bottom: (p & 0xFFFF_FFFF) as i32 };
+    }
+    if let Some(r) = SCREEN.get() {
+        return r;
+    }
+    let bar = BAR.load(Relaxed) as HWND;
+    let mon = MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY);
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
+    if GetMonitorInfoW(mon, &mut mi) == 0 {
+        return RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
+    }
+    mi.rcMonitor
+}
+
+/// Where the panel opens (screen px) for a panel `w` x `h` px: Windows 11 centred over the bar (left with the left-aligned
+/// buttons), Windows 10 and 7 at the Start button, the 8.1 screen over the whole monitor.
+pub(super) unsafe fn place(w: i32, h: i32) -> (i32, i32) {
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    match MODEL.get() {
+        StartMenu::Win81 => {
+            let s = screen();
+            (s.left, s.top)
+        }
+        _ if vert() => (side_x(w), pop_y(h)),
+        StartMenu::Win11 => (if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 }, pop_y(h)),
+        StartMenu::Win10 => {
+            let bar = BAR.load(Relaxed) as HWND;
+            let cx = if bar.is_null() { sc(24) } else { tip_cx(&bar_layout(bar), 0) };
+            let x = if i18n::style::start_left() || i18n::style::align_left() { cx - sc(24) } else { cx - w / 2 };
+            (x.clamp(sc(4), (sw - w - sc(4)).max(sc(4))), pop_y(h))
+        }
+        StartMenu::Win7 => {
+            let bar = BAR.load(Relaxed) as HWND;
+            let cx = if bar.is_null() { sc(24) } else { tip_cx(&bar_layout(bar), 0) };
+            ((cx - sc(24)).min(sw - w - sc(4)).max(0), pop_y(h))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- one paint's data
+
+/// A snapshot of the app data: indices of the lists point into `apps`.
+pub(super) struct Data {
+    /// Every app, A to Z: (name, NUL-terminated path: a .lnk, "shell:AppsFolder\<id>", an .exe ...). While a query is
+    /// typed, what rust-search found for it follows after Z (only the results point there).
+    pub apps: Vec<(String, Vec<u16>)>,
+    /// Pinned apps, in pin order.
+    pub pinned: Vec<usize>,
+    /// Most launched apps (launched at least once), most first, at most 12.
+    pub used: Vec<usize>,
+    /// Search results for `query`, best first (empty while nothing is typed).
+    pub results: Vec<usize>,
+    /// Apps whose shortcut was made in the last week, newest first, at most 3 ("Recently added").
+    pub added: Vec<usize>,
+    /// Files opened lately, newest first (name, NUL-terminated path of the shortcut in the Recent folder).
+    pub recent: Vec<(String, Vec<u16>)>,
+    pub query: String,
+    /// Changes whenever anything above may have changed (a key for the models' layout caches).
+    pub serial: u64,
+}
+
+impl Data {
+    /// The app data now: one snapshot of the app list, taken under one lock (the result indices always fit it), kept and
+    /// shared while the list, the pins and the query stay the same (hover repaints no longer copy and rank it). A to Z:
+    /// the Start menu's apps (load_apps sorted them) and the pinned programs that are no shortcut, in their place;
+    /// rust-search's finds for the query (loose .exe files) only while a query is typed, after Z.
+    pub unsafe fn now() -> Rc<Data> {
+        let query = QUERY.with_borrow(|q| q.clone());
+        let pins = PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let g = APPS.lock().unwrap_or_else(|e| e.into_inner());
+        let base = APPS_BASE.load(Relaxed).min(g.len());
+        let serial = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            (APPS_GEN.load(Relaxed), g.len(), base, &pins, &query).hash(&mut h);
+            h.finish()
+        };
+        if let Some(d) = DATA.with_borrow(|d| d.as_ref().filter(|d| d.serial == serial).cloned()) {
+            return d;
+        }
+        let mut apps: Vec<(String, Vec<u16>)> = g[..base].to_vec();
+        let found: Vec<(String, Vec<u16>)> = if query.is_empty() { Vec::new() } else { g[base..].to_vec() };
+        drop(g);
+        let pin_w: Vec<Vec<u16>> = pins.iter().map(|p| wide(p)).collect();
+        let desktop_w = wide(DESKTOP_PIN_PATH);
+        for (p, w) in pins.iter().zip(&pin_w) {
+            if w != &desktop_w && !apps.iter().any(|a| &a.1 == w) {
+                // pinned but not a Start menu shortcut: joins the A-Z list in its place
+                let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
+                let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
+                let key = name.to_lowercase();
+                let at = apps.partition_point(|a| a.0.to_lowercase() <= key);
+                apps.insert(at, (name, w.clone()));
+            }
+        }
+        let all = apps.len();
+        let pinned: Vec<usize> = pin_w.iter().filter_map(|w| if w == &desktop_w { Some(DESKTOP_PIN_IDX) } else { apps.iter().position(|a| &a.1 == w) }).collect();
+        for f in found {
+            if !apps.iter().any(|a| a.1 == f.1) {
+                apps.push(f); // a rust-search find for the query: after Z
+            }
+        }
+        let mut used: Vec<(u32, usize)> = apps[..all].iter().enumerate().map(|(i, a)| (uses(&a.0.to_lowercase()), i)).filter(|x| x.0 > 0).collect();
+        used.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let used = used.into_iter().take(12).map(|x| x.1).collect();
+        let results = if query.is_empty() { Vec::new() } else { rank(&apps, &query) };
+        let added = ADDED.lock().map(|a| a.iter().filter_map(|w| apps[..all].iter().position(|x| &x.1 == w)).take(3).collect()).unwrap_or_default();
+        let recent = RECENT.lock().map(|r| r.clone()).unwrap_or_default();
+        let d = Rc::new(Data { apps, pinned, used, results, added, recent, query, serial });
+        DATA.set(Some(d.clone()));
+        d
+    }
+
+    /// The app at `i` in `list` (LIST_*).
+    pub fn item(&self, list: u8, i: usize) -> Option<&(String, Vec<u16>)> {
+        match list {
+            LIST_ALL => self.apps.get(i),
+            LIST_PINNED => self.pinned.get(i).and_then(|&k| if k == DESKTOP_PIN_IDX { Some(desktop_app()) } else { self.apps.get(k) }),
+            LIST_USED => self.used.get(i).and_then(|&k| self.apps.get(k)),
+            LIST_RESULTS => self.results.get(i).and_then(|&k| self.apps.get(k)),
+            LIST_ADDED => self.added.get(i).and_then(|&k| self.apps.get(k)),
+            LIST_DESKTOP if i == 0 => Some(desktop_app()),
+            _ => None,
+        }
+    }
+
+    /// The app's path as text (no NUL).
+    pub fn path_of(app: &(String, Vec<u16>)) -> String {
+        wstr(&app.1)
+    }
+}
+
+/// The search results for `query` in `apps`, best first: how well the name matches (fly::score), then the most launched,
+/// then A to Z; what matches only typed in the other keyboard layout comes after the direct matches.
+fn rank(apps: &[(String, Vec<u16>)], query: &str) -> Vec<usize> {
+    let q = query.to_lowercase();
+    let fq = flip_layout(&q);
+    let mut v: Vec<(u8, u32, usize)> = apps
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let n = a.0.to_lowercase();
+            let s = score(&n, &q).or_else(|| score(&n, &fq).map(|s| s + 4))?;
+            Some((s, u32::MAX - uses(&n), i))
+        })
+        .collect();
+    v.sort_unstable();
+    v.into_iter().map(|x| x.2).collect()
+}
+
+/// The first letter group of a name: A to Z (other scripts by their own first letter, upper-cased), "#" for digits and
+/// symbols.
+pub(super) fn letter_of(name: &str) -> char {
+    match name.chars().find(|c| !c.is_whitespace()) {
+        Some(c) if c.is_alphabetic() => c.to_uppercase().next().unwrap_or(c),
+        _ => '#',
+    }
+}
+
+// ---------------------------------------------------------------- what the models draw with
+
+/// The state a model paints and lays out with (`w`, `h`: the client size in px). Scrolling: `scroll_area`.
+pub(super) struct Ctx {
+    pub w: i32,
+    pub h: i32,
+    pub view: View,
+    pub focus: usize,
+    pub power: bool,
+    pub user: bool, // the user card is open (user_card)
+    pub over: Option<Act>,
+    pub confirm: i32, // CONFIRM: restart (2) or shut down (3) waits for its second click
+    pub note: String, // the panel's status line ("Added to Start: ...")
+}
+
+/// The fonts of this paint (made by fly::paint) and any other size a model asks for (made once per paint).
+pub(super) struct Fonts {
+    pub txt: HFONT,   // 13 px
+    pub small: HFONT, // 12 px
+    pub glyph: HFONT, // icon font 16 px
+    pub title: HFONT, // 15 px semibold
+    #[allow(dead_code)]
+    pub big: HFONT, // 34 px semibold (no model uses it yet)
+    pub semi: HFONT,  // 13 px semibold
+    pub head: HFONT,  // 18 px bold
+    #[allow(dead_code)]
+    pub label: HFONT, // 12 px semibold (no model uses it yet)
+    extra: RefCell<Vec<(i32, i32, bool, HFONT)>>,
+}
+
+impl Fonts {
+    pub fn new(txt: HFONT, small: HFONT, glyph: HFONT, title: HFONT, big: HFONT, semi: HFONT, head: HFONT, label: HFONT) -> Fonts {
+        Fonts { txt, small, glyph, title, big, semi, head, label, extra: RefCell::new(Vec::new()) }
+    }
+    /// A font of `px` logical px and `weight` (400 regular, 300 light, 600 semibold), the icon font when `glyph`.
+    pub unsafe fn get(&self, px: i32, weight: i32, glyph: bool) -> HFONT {
+        if let Some(f) = self.extra.borrow().iter().find(|e| e.0 == px && e.1 == weight && e.2 == glyph) {
+            return f.3;
+        }
+        let face = wide(if glyph { winrust_common::style::icon_face() } else { ui_face() });
+        let f = CreateFontW(-sc(px), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        self.extra.borrow_mut().push((px, weight, glyph, f));
+        f
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        for e in self.extra.borrow().iter() {
+            unsafe { DeleteObject(e.3 as _) };
+        }
+    }
+}
+
+/// The hover highlight of `a` over `rc` (fades in and out; nothing drawn while not hovered, so glass stays glass).
+pub(super) unsafe fn hover(dc: HDC, cx: &Ctx, a: Act, rc: RECT, base: u32, rad: i32) {
+    glow(dc, rc.top * 4096 + rc.left + 1_000_000, cx.over == Some(a), rc, base, pal().hover, rad);
+}
+
+/// The focus mark shows: the keys were used since Start opened (arrows, or typing a search). Until then the mouse rules
+/// and no entry is marked.
+pub(super) fn focus_shown() -> bool {
+    MARK.get()
+}
+
+/// The keyboard focus mark of the focus entry `i` over `rc` (an accent ring), once the keys are used.
+pub(super) unsafe fn focus_ring(dc: HDC, cx: &Ctx, i: usize, rc: RECT, rad: i32) {
+    if cx.focus == i && MARK.get() && FOCUSABLE.with_borrow(|f| !f.0.is_empty()) {
+        fill(dc, rc, mix(pal().bg, pal().accent, 0.18), rad);
+        fill(dc, RECT { left: rc.left, top: rc.top + sc(6), right: rc.left + sc(3), bottom: rc.bottom - sc(6) }, pal().accent, sc(2));
+    }
+}
+
+/// The app's icon at `px` px (loaded at exactly that size, cached by path and size). A few new icons per paint at most:
+/// the rest come with the next paints (the model just leaves the place empty meanwhile).
+pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
+    let key = (path.to_vec(), px);
+    if let Some(&ic) = ICON2.with_borrow(|m| m.get(&key).copied()).as_ref() {
+        return ic;
+    }
+    if BUDGET.get() == 0 {
+        MORE.set(true);
+        return null_mut();
+    }
+    BUDGET.set(BUDGET.get() - 1);
+    let p = wstr(path);
+    // a shortcut: its own icon (the shell's picture of the .lnk carries the shortcut arrow)
+    let mut ic = if p.to_lowercase().ends_with(".lnk") { lnk_own_icon(path, px) } else { null_mut() };
+    if ic.is_null() {
+        ic = item_icon(&resolve_cmd(&p), px);
+    }
+    if ic.is_null() && p.to_lowercase().ends_with(".lnk") {
+        let target = lnk_target(path);
+        if !target.is_empty() {
+            let (mut big, mut small): (HICON, HICON) = (null_mut(), null_mut());
+            ExtractIconExW(wide(&target).as_ptr(), 0, &mut big, &mut small, 1);
+            let (keep, other) = if px > 20 { (big, small) } else { (small, big) };
+            if !other.is_null() {
+                DestroyIcon(other);
+            }
+            ic = keep;
+        }
+    }
+    if ic.is_null() {
+        let mut sfi: SHFILEINFOW = zeroed();
+        SHGetFileInfoW(path.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | if px > 20 { SHGFI_LARGEICON } else { SHGFI_SMALLICON });
+        ic = sfi.hIcon;
+    }
+    ICON2.with_borrow_mut(|m| m.insert(key, ic));
+    ic
+}
+
+/// A shortcut's own icon at exactly `px`: its icon location, else its target's (a document or folder target: the icon of
+/// its kind). Null when it has neither (the caller asks the shell).
+unsafe fn lnk_own_icon(lnk: &[u16], px: i32) -> HICON {
+    let found = (|| -> Option<(String, i32)> {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
+        let mut b = [0u16; 520];
+        let mut idx = 0;
+        if sl.GetIconLocation(&mut b, &mut idx).is_ok() {
+            let s = String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0)?]);
+            if !s.trim().is_empty() {
+                return Some((resolve_cmd(s.trim()), idx));
+            }
+        }
+        sl.GetPath(&mut b, null_mut(), 0).ok()?;
+        let s = String::from_utf16_lossy(&b[..b.iter().position(|&c| c == 0)?]);
+        (!s.is_empty()).then_some((s, 0))
+    })();
+    let Some((file, idx)) = found else { return null_mut() };
+    let lower = file.to_lowercase();
+    if !(lower.ends_with(".exe") || lower.ends_with(".dll") || lower.ends_with(".ico") || lower.ends_with(".cpl") || lower.ends_with(".msc")) {
+        return item_icon(&file, px); // a document or a folder: the icon of its kind
+    }
+    let (mut big, mut small): (HICON, HICON) = (null_mut(), null_mut());
+    let size = (px as u32 & 0xFFFF) | (px as u32 & 0xFFFF) << 16;
+    if SHDefExtractIconW(wide(&file).as_ptr(), idx, 0, &mut big, &mut small, size) != 0 {
+        return null_mut(); // not S_OK: no icon there
+    }
+    if !small.is_null() {
+        DestroyIcon(small);
+    }
+    big
+}
+
+/// Draws the app's icon (`px` px) with its top-left corner at (x, y).
+pub(super) unsafe fn icon_at(dc: HDC, path: &[u16], x: i32, y: i32, px: i32) {
+    let ic = icon(path, px);
+    if !ic.is_null() {
+        DrawIconEx(dc, x, y, ic, px, px, 0, null_mut(), DI_NORMAL);
+    }
+}
+
+/// A list row: icon (`ipx` px), name, and a dim second text at the right (may be empty); hover and focus marks.
+pub(super) unsafe fn item_row(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<usize>, rc: RECT, app: &(String, Vec<u16>), right: &str, ipx: i32) {
+    hover(dc, cx, a, rc, pal().bg, sc(6));
+    if let Some(i) = focus {
+        focus_ring(dc, cx, i, rc, sc(6));
+    }
+    let iy = (rc.top + rc.bottom - ipx) / 2;
+    icon_at(dc, &app.1, rc.left + sc(10), iy, ipx);
+    let tx = rc.left + sc(10) + ipx + sc(12);
+    let rw = if right.is_empty() { 0 } else { sc(110) };
+    SelectObject(dc, f.txt);
+    text(dc, &app.0, RECT { left: tx, top: rc.top, right: rc.right - sc(8) - rw, bottom: rc.bottom }, pal().text, DT_LEFT);
+    if !right.is_empty() {
+        SelectObject(dc, f.small);
+        text(dc, right, RECT { left: rc.right - sc(8) - rw, top: rc.top, right: rc.right - sc(10), bottom: rc.bottom }, pal().dim, DT_RIGHT);
+    }
+}
+
+/// Tile sizes (Windows 10 and 8.1 models): in grid cells of `cell` px with `gap` px between them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum TileSize {
+    Small,
+    Medium,
+    Wide,
+    Large,
+}
+
+pub(super) const TILE_SIZES: [TileSize; 4] = [TileSize::Small, TileSize::Medium, TileSize::Wide, TileSize::Large];
+
+impl TileSize {
+    /// Width and height in grid cells (a small tile is one cell).
+    pub fn cells(self) -> (i32, i32) {
+        match self {
+            TileSize::Small => (1, 1),
+            TileSize::Medium => (2, 2),
+            TileSize::Wide => (4, 2),
+            TileSize::Large => (4, 4),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            TileSize::Small => "small",
+            TileSize::Medium => "medium",
+            TileSize::Wide => "wide",
+            TileSize::Large => "large",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            TileSize::Small => t!("Мелкий", "Small", ja: "小", pt: "Pequeno", zh: "小"),
+            TileSize::Medium => t!("Средний", "Medium", ja: "中", pt: "Médio", zh: "中"),
+            TileSize::Wide => t!("Широкий", "Wide", ja: "横長", pt: "Largo", zh: "宽"),
+            TileSize::Large => t!("Крупный", "Large", ja: "大", pt: "Grande", zh: "大"),
+        }
+    }
+}
+
+fn tiles_file() -> PathBuf {
+    appdata_file("topbar-start-tiles.txt")
+}
+
+/// Tile sizes from disk ("size<TAB>path" lines; the pin order stays in topbar-start.txt, shared with the search card).
+fn tiles_load() {
+    let m = std::fs::read_to_string(tiles_file())
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter_map(|(s, p)| TILE_SIZES.into_iter().find(|t| t.name() == s).map(|t| (p.to_lowercase(), t)))
+        .collect();
+    TILES.set(m);
+    TILES_VER.set(TILES_VER.get().wrapping_add(1));
+}
+
+/// Moves on whenever a tile size may have changed (a key for the models' layout caches).
+pub(super) fn tiles_ver() -> u32 {
+    TILES_VER.get()
+}
+
+/// A pinned app's tile size (medium unless the user changed it).
+pub(super) fn tile_size(path: &str) -> TileSize {
+    TILES.with_borrow(|m| m.get(&path.to_lowercase()).copied()).unwrap_or(TileSize::Medium)
+}
+
+pub(super) fn set_tile_size(path: &str, s: TileSize) {
+    TILES.with_borrow_mut(|m| {
+        m.insert(path.to_lowercase(), s);
+        let _ = std::fs::write(tiles_file(), m.iter().map(|(p, t)| format!("{}\t{p}\n", t.name())).collect::<String>());
+    });
+    TILES_VER.set(TILES_VER.get().wrapping_add(1));
+}
+
+/// The tile look (Settings > Start menu; the Windows 10 and 8.1 models): see-through tiles that let the blur behind them
+/// show (the panel's glass, the 8.1 screen's blurred wallpaper).
+pub(super) fn tile_glass() -> bool {
+    i18n::style::start_tile_glass()
+}
+
+/// The tile corner diameter for fill() / fill_a(): rounded when chosen, else square like Windows 10 and 8.1.
+pub(super) fn tile_rad() -> i32 {
+    if i18n::style::start_tile_round() { sc(12) } else { 0 }
+}
+
+/// Fills `r` in colour `c` at `alpha` (0-255) over what is drawn there already: GDI+, corners of diameter `rad` (0 =
+/// square) anti-aliased. Without GDI+ a solid mix with the theme background.
+pub(super) unsafe fn fill_a(dc: HDC, r: RECT, c: u32, alpha: u8, rad: i32) {
+    let rad = if style().square() { 0 } else { rad };
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    if w <= 0.0 || h <= 0.0 || alpha == 0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return fill(dc, r, mix(pal().bg, c, alpha as f32 / 255.0), rad);
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (x, y, d) = (r.left as f32, r.top as f32, (rad as f32).min(w).min(h));
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    if d >= 1.0 {
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    } else {
+        GdipAddPathRectangle(path, x, y, w, h);
+    }
+    let mut br: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill((alpha as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), &mut br); // COLORREF -> ARGB
+    GdipFillPath(g, br as *mut GpBrush, path);
+    GdipDeleteBrush(br as *mut GpBrush);
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// Outline of `r` (corner diameter `rad`) in colour `c` at `alpha`, `w` px wide, drawn inside the rect (anti-aliased).
+pub(super) unsafe fn stroke_a(dc: HDC, r: RECT, c: u32, alpha: u8, rad: i32, w: f32) {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipCreatePen1, GdipDeletePen, GdipDrawPath, GpPen, UnitPixel};
+    let rad = if style().square() { 0 } else { rad };
+    let (x, y) = (r.left as f32 + w / 2.0, r.top as f32 + w / 2.0);
+    let (bw, bh) = ((r.right - r.left) as f32 - w, (r.bottom - r.top) as f32 - w);
+    if bw <= 0.0 || bh <= 0.0 || alpha == 0 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let d = (rad as f32 - w).max(0.0).min(bw).min(bh);
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    if d >= 1.0 {
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + bw - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + bw - d, y + bh - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + bh - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+    } else {
+        GdipAddPathRectangle(path, x, y, bw, bh);
+    }
+    let mut pen: *mut GpPen = null_mut();
+    GdipCreatePen1((alpha as u32) << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255), w, UnitPixel, &mut pen);
+    GdipDrawPath(g, pen, path);
+    GdipDeletePen(pen);
+    GdipDeletePath(path);
+    GdipDeleteGraphics(g);
+}
+
+/// Alpha of a glass tile (0-255).
+const GLASS_TILE_ALPHA: u8 = 150;
+
+thread_local! {
+    /// The glass tiles of this paint: (rect, accent colour, alpha). For a per-pixel-alpha window (fly.rs: snapshot / matte)
+    /// the core drains this list before `matte` and keeps the tile fill see-through there (see the notes of livetile).
+    static GLASS_TILES: RefCell<Vec<(RECT, u32, u8)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Takes the glass tiles painted since the last call.
+#[allow(dead_code)] // used once the core drains it (core request)
+pub(super) fn take_glass_tiles() -> Vec<(RECT, u32, u8)> {
+    GLASS_TILES.take()
+}
+
+/// A tile: the accent colour (see-through over the blur with glass tiles, with a fine light edge), then what the tile
+/// shows: the live face of the app (livetile.rs: Windows' tile notifications, the feed folder, the calendar and clock
+/// faces) or the icon in the middle (bigger on large tiles) and the name at the bottom left (not on small tiles); the
+/// badge; the hover glow and the keyboard mark follow the tile's rounded corners.
+pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<usize>, rc: RECT, app: &(String, Vec<u16>), size: TileSize) {
+    let on = cx.over == Some(a);
+    let rad = tile_rad();
+    let look = super::livetile::lookup(app);
+    let live = look.shows(app, size);
+    let base = if tile_glass() {
+        // one glass strength for every tile (strong enough for text over a bright wallpaper)
+        let alpha = GLASS_TILE_ALPHA;
+        fill_a(dc, rc, pal().accent, alpha, rad);
+        stroke_a(dc, rc, pal().text, 46, rad, 1.0);
+        GLASS_TILES.with_borrow_mut(|g| {
+            if g.len() >= 512 {
+                g.clear(); // (nobody drains it: the core does not use per-pixel glass here)
+            }
+            g.push((rc, pal().accent, alpha));
+        });
+        mix(pal().bg, pal().accent, alpha as f32 / 255.0) // about what shows: for the text colour
+    } else {
+        let base = mix(pal().accent, pal().bg, 0.18);
+        fill(dc, rc, base, rad);
+        base
+    };
+    let ink = ink_on(base);
+    let faced = live && super::livetile::face(dc, f, rc, app, &look, size, base, ink, rad);
+    if !faced {
+        let ipx = match size {
+            TileSize::Small => sc(24),
+            TileSize::Medium | TileSize::Wide => sc(32),
+            TileSize::Large => sc(48),
+        };
+        let label = size != TileSize::Small;
+        let iy = if label { rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8) } else { (rc.top + rc.bottom - ipx) / 2 };
+        icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
+        if label {
+            let reserve = super::livetile::badge_reserve(dc, rc, &look, size); // the name stops before the badge
+            SelectObject(dc, f.small);
+            text(dc, &app.0, RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6) - reserve, bottom: rc.bottom - sc(6) }, ink, DT_LEFT);
+        }
+    }
+    super::livetile::badge(dc, f, rc, &look, size, base, ink, faced);
+    // hover: a light veil that fades in and out (the glass shows through), rounded like the tile
+    let t = hv(rc.top * 4096 + rc.left + 2_000_000, on);
+    if t > 0.01 {
+        fill_a(dc, rc, pal().text, (t * 36.0) as u8, rad);
+    }
+    if let Some(i) = focus {
+        if cx.focus == i && MARK.get() && FOCUSABLE.with_borrow(|f| !f.0.is_empty()) {
+            stroke_a(dc, rc, pal().text, 255, rad, sc(2) as f32);
+        }
+    }
+}
+
+/// Text colour that reads on background `c` (0x00BBGGRR): white on dark, near black on light.
+pub(super) fn ink_on(c: u32) -> u32 {
+    let (r, g, b) = ((c & 255) as f32, ((c >> 8) & 255) as f32, ((c >> 16) & 255) as f32);
+    if 0.299 * r + 0.587 * g + 0.114 * b > 150.0 { 0x0020_2020 } else { 0x00FF_FFFF }
+}
+
+/// A round picture with the user's initial (there is no account picture to read without the shell).
+pub(super) unsafe fn avatar(dc: HDC, f: &Fonts, rc: RECT) {
+    let d = (rc.right - rc.left).min(rc.bottom - rc.top);
+    fill(dc, rc, mix(pal().accent, pal().bg, 0.35), d);
+    let initial: String = user_name().chars().take(1).flat_map(char::to_uppercase).collect();
+    SelectObject(dc, f.get(d * 100 / sc(100).max(1) / 2, 600, false));
+    text(dc, &initial, rc, ink_on(mix(pal().accent, pal().bg, 0.35)), DT_CENTER);
+}
+
+/// The signed-in user's name (USERNAME).
+pub(super) fn user_name() -> String {
+    std::env::var("USERNAME").unwrap_or_default()
+}
+
+/// The search field: magnifier, what is typed (or the placeholder) with a caret, and the touch keyboard button at its right
+/// end. Returns the keyboard button's rect (push it as Act::Keyboard).
+pub(super) unsafe fn search_box(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, d: &Data, placeholder: &str, rad: i32) -> RECT {
+    surface(dc, rc, card(), rad);
+    let h = rc.bottom - rc.top;
+    SelectObject(dc, f.glyph);
+    text(dc, "\u{E721}", RECT { left: rc.left + sc(6), top: rc.top, right: rc.left + h, bottom: rc.bottom }, pal().dim, DT_CENTER);
+    let kb = RECT { left: rc.right - h, top: rc.top + sc(4), right: rc.right - sc(6), bottom: rc.bottom - sc(4) };
+    let tr = RECT { left: rc.left + h + sc(2), top: rc.top, right: kb.left - sc(4), bottom: rc.bottom };
+    SelectObject(dc, f.txt);
+    if d.query.is_empty() {
+        text(dc, placeholder, tr, pal().dim, DT_LEFT);
+    } else {
+        text(dc, &d.query, tr, if SELALL.get() { pal().accent } else { pal().text }, DT_LEFT);
+        let mut m = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let wq = wide(&d.query);
+        DrawTextW(dc, wq.as_ptr(), -1, &mut m, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
+        let x = (tr.left + m.right).min(tr.right) + sc(1);
+        fill(dc, RECT { left: x, top: rc.top + h / 4, right: x + sc(1).max(1), bottom: rc.bottom - h / 4 }, pal().accent, 0);
+    }
+    hover(dc, cx, Act::Keyboard, kb, card(), sc(6));
+    SelectObject(dc, f.glyph);
+    text(dc, "\u{E765}", kb, pal().dim, DT_CENTER);
+    kb
+}
+
+/// A section caption ("Pinned", "Recommended", a letter...).
+pub(super) unsafe fn caption(dc: HDC, f: &Fonts, rc: RECT, s: &str) {
+    SelectObject(dc, f.semi);
+    text(dc, s, rc, pal().text, DT_LEFT);
+}
+
+// ---------------------------------------------------------------- places
+
+/// The places a model can show (Windows 7's right column, Windows 10's left rail, ...): Act::Place(i).
+pub(super) const PLACE_USER: u8 = 0;
+pub(super) const PLACE_DOCS: u8 = 1;
+pub(super) const PLACE_PICS: u8 = 2;
+pub(super) const PLACE_MUSIC: u8 = 3;
+pub(super) const PLACE_DOWNLOADS: u8 = 4;
+pub(super) const PLACE_PC: u8 = 5;
+pub(super) const PLACE_SETTINGS: u8 = 6;
+pub(super) const PLACE_CONTROL: u8 = 7;
+pub(super) const PLACE_VIDEOS: u8 = 8;
+pub(super) const PLACE_NETWORK: u8 = 9;
+pub(super) const PLACE_EXPLORER: u8 = 10;
+pub(super) const PLACE_DEVICES: u8 = 11;
+pub(super) const PLACE_RUN: u8 = 12;
+pub(super) const PLACE_RECENT: u8 = 13;
+
+pub(super) fn place_label(p: u8) -> String {
+    match p {
+        PLACE_USER => user_name(),
+        PLACE_DOCS => t!("Документы", "Documents", ja: "ドキュメント", pt: "Documentos", zh: "文档").into(),
+        PLACE_PICS => t!("Изображения", "Pictures", ja: "ピクチャ", pt: "Imagens", zh: "图片").into(),
+        PLACE_MUSIC => t!("Музыка", "Music", ja: "ミュージック", pt: "Músicas", zh: "音乐").into(),
+        PLACE_DOWNLOADS => t!("Загрузки", "Downloads", ja: "ダウンロード", pt: "Downloads", zh: "下载").into(),
+        PLACE_PC => t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑").into(),
+        PLACE_SETTINGS => t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置").into(),
+        PLACE_CONTROL => t!("Панель управления", "Control Panel", ja: "コントロール パネル", pt: "Painel de Controle", zh: "控制面板").into(),
+        PLACE_VIDEOS => t!("Видео", "Videos", ja: "ビデオ", pt: "Vídeos", zh: "视频").into(),
+        PLACE_NETWORK => t!("Сеть", "Network", ja: "ネットワーク", pt: "Rede", zh: "网络").into(),
+        PLACE_EXPLORER => t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器").into(),
+        PLACE_DEVICES => t!("Устройства и принтеры", "Devices and Printers", ja: "デバイスとプリンター", pt: "Dispositivos e Impressoras", zh: "设备和打印机").into(),
+        PLACE_RUN => t!("Выполнить...", "Run...", ja: "ファイル名を指定して実行...", pt: "Executar...", zh: "运行...").into(),
+        PLACE_RECENT => t!("Недавние документы", "Recent Items", ja: "最近使った項目", pt: "Itens Recentes", zh: "最近使用的项目").into(),
+        _ => String::new(),
+    }
+}
+
+pub(super) fn place_glyph(p: u8) -> &'static str {
+    match p {
+        PLACE_USER => "\u{E77B}",
+        PLACE_DOCS => "\u{E8A5}",
+        PLACE_PICS => "\u{E91B}",
+        PLACE_MUSIC => "\u{EC4F}",
+        PLACE_DOWNLOADS => "\u{E896}",
+        PLACE_PC => "\u{E7F4}",
+        PLACE_SETTINGS => "\u{E713}",
+        PLACE_CONTROL => "\u{E912}",
+        PLACE_VIDEOS => "\u{E714}",
+        PLACE_NETWORK => "\u{E968}",
+        PLACE_EXPLORER => "\u{EC50}",
+        PLACE_DEVICES => "\u{E749}",
+        PLACE_RUN => "\u{E756}",
+        PLACE_RECENT => "\u{E823}",
+        _ => "",
+    }
+}
+
+/// Opens place `p`; false = nothing opened (the panel stays).
+pub(super) unsafe fn open_place(p: u8) -> bool {
+    let home = std::env::var("USERPROFILE").unwrap_or_default();
+    let target = match p {
+        PLACE_USER => home,
+        PLACE_DOCS => format!("{home}\\Documents"),
+        PLACE_PICS => format!("{home}\\Pictures"),
+        PLACE_MUSIC => format!("{home}\\Music"),
+        PLACE_DOWNLOADS => format!("{home}\\Downloads"),
+        PLACE_PC => "shell:MyComputerFolder".into(),
+        PLACE_SETTINGS => "ms-settings:".into(),
+        PLACE_CONTROL => "control.exe".into(),
+        PLACE_VIDEOS => format!(r"{home}\Videos"),
+        PLACE_NETWORK => "shell:NetworkPlacesFolder".into(),
+        PLACE_EXPLORER => "shell:MyComputerFolder".into(),
+        PLACE_DEVICES => "shell:::{A8A91A66-3A7D-4424-8D24-04E180695C7A}".into(),
+        PLACE_RECENT => format!(r"{}\Microsoft\Windows\Recent", std::env::var("APPDATA").unwrap_or_default()),
+        PLACE_RUN => {
+            crate::run::run_box();
+            return true;
+        }
+        _ => return false,
+    };
+    open(&wide(&target));
+    true
+}
+
+// ---------------------------------------------------------------- power, drawn inside the panel
+
+/// The power choices as a small card inside the panel (no new window): lock, sleep, restart, shut down. It opens above
+/// `anchor` (below it when `down`), kept inside the panel. Restart and shut down ask for a second click (CONFIRM).
+/// Returns the rects (Act::Power(0..3)); push them last so they sit on top of everything.
+pub(super) unsafe fn power_card(dc: HDC, cx: &Ctx, f: &Fonts, anchor: RECT, down: bool) -> Vec<(RECT, Act)> {
+    let lock = (0u8, "\u{E72E}", t!("Заблокировать", "Lock", ja: "ロック", pt: "Bloquear", zh: "锁定"));
+    let sleep = (1u8, "\u{E708}", t!("Спящий режим", "Sleep", ja: "スリープ", pt: "Suspender", zh: "睡眠"));
+    let restart = (2u8, "\u{E777}", t!("Перезагрузка", "Restart", ja: "再起動", pt: "Reiniciar", zh: "重启"));
+    let rows: Vec<(u8, &str, &str)> = if MODEL.get() == StartMenu::Win7 {
+        // Windows 7's arrow menu (Shut down is the button beside it)
+        vec![
+            (5, "\u{E748}", t!("Сменить пользователя", "Switch user", ja: "ユーザーの切り替え", pt: "Trocar usuário", zh: "切换用户")),
+            (4, "\u{E72B}", t!("Выйти из системы", "Log off", ja: "ログオフ", pt: "Fazer logoff", zh: "注销")),
+            lock,
+            restart,
+            sleep,
+        ]
+    } else {
+        vec![lock, sleep, restart, (3, "\u{E7E8}", t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机"))]
+    };
+    let (w, rh, pad) = (sc(220), sc(40), sc(6));
+    let h = rh * rows.len() as i32 + pad * 2;
+    let left = (anchor.right - w).max(sc(4)).min(cx.w - w - sc(4)).max(0);
+    let top = if down { anchor.bottom + sc(4) } else { anchor.top - h - sc(4) }.max(sc(4)).min(cx.h - h - sc(4));
+    let card_rc = RECT { left, top, right: left + w, bottom: top + h };
+    surface(dc, card_rc, card(), sc(8));
+    let mut v = vec![(card_rc, Act::Nop)]; // the padding takes the click: nothing under the card opens
+    for (i, (code, g, label)) in rows.iter().enumerate() {
+        let rc = RECT { left: left + pad, top: top + pad + rh * i as i32, right: left + w - pad, bottom: top + pad + rh * (i as i32 + 1) };
+        let a = Act::Power(*code);
+        let armed = cx.confirm == *code as i32;
+        if armed {
+            fill(dc, rc, BAD, sc(6));
+        } else {
+            hover(dc, cx, a, rc, card(), sc(6));
+        }
+        let col = if armed { ink_on(BAD) } else { pal().text };
+        SelectObject(dc, f.glyph);
+        text(dc, g, RECT { left: rc.left + sc(6), right: rc.left + sc(38), ..rc }, col, DT_CENTER);
+        SelectObject(dc, f.txt);
+        let s = if armed { t!("Нажмите ещё раз", "Click again", ja: "もう一度クリック", pt: "Clique de novo", zh: "再次单击") } else { label };
+        text(dc, s, RECT { left: rc.left + sc(44), right: rc.right - sc(6), ..rc }, col, DT_LEFT);
+        v.push((rc, a));
+    }
+    v
+}
+
+// ---------------------------------------------------------------- the model's paint, hit rects, scroll and keys
+
+/// Paints the open Start (fly::paint's Start arm): one data snapshot, the model's paint, its rects kept for the mouse.
+pub(super) unsafe fn paint(dc: HDC, cr: RECT, f: &Fonts) {
+    BUDGET.set(8);
+    MORE.set(false);
+    if tile_model() {
+        super::livetile::paint_begin(); // what turns / ticks is what this paint draws
+    }
+    let d = Data::now();
+    // the keyboard mark shows where Enter acts: once the keys were used; while a query is typed, on a result (the first
+    // when there are results) or where the arrows took the focus (focused() follows the same rule)
+    MARK.set(SHOWN.get() && (MOVED.get() || d.query.is_empty() || !d.results.is_empty()));
+    AREAS_NOW.with_borrow_mut(|a| a.clear());
+    CLIENT.set((cr.right, cr.bottom));
+    let cx = Ctx {
+        w: cr.right,
+        h: cr.bottom,
+        view: VIEW.get(),
+        focus: FOCUS.get(),
+        power: POWER.get(),
+        user: USERM.get(),
+        over: OVER.get(),
+        confirm: CONFIRM.get(),
+        note: NOTE.with_borrow(|n| n.clone()),
+    };
+    let (rects, focus, cols) = match MODEL.get() {
+        StartMenu::Win11 => super::start11::paint(dc, &cx, &d, f),
+        StartMenu::Win10 => super::start10::paint(dc, &cx, &d, f),
+        StartMenu::Win81 => super::start81::paint(dc, &cx, &d, f),
+        StartMenu::Win7 => super::start7::paint(dc, &cx, &d, f),
+    };
+    RECTS.set(rects);
+    PAINTED.set(Some(d));
+    AREAS.set(AREAS_NOW.take());
+    KEYED.set(false);
+    if FOCUS.get() >= focus.len() {
+        FOCUS.set(focus.len().saturating_sub(1));
+    }
+    FOCUSABLE.set((focus, cols.max(1)));
+    if MORE.get() {
+        BUSY.set(true); // more icons to load: the next frame brings them
+    }
+}
+
+/// The last paint's hit rects (fly::rects for Start).
+pub(super) fn hit_rects() -> Vec<(RECT, Act)> {
+    RECTS.with_borrow(|r| r.clone())
+}
+
+// ---------------------------------------------------------------- scrolling areas
+
+/// How many scrolling areas a model may have (ids 0 .. AREAS_MAX - 1).
+pub(super) const AREAS_MAX: u8 = 4;
+
+/// A scrolling area of a paint: where it is, how far it scrolls (px), which way.
+#[derive(Clone, Copy)]
+struct Area {
+    id: u8,
+    rc: RECT,
+    max: i32,
+    horizontal: bool,
+}
+
+fn inside(rc: RECT, x: i32, y: i32) -> bool {
+    x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
+}
+
+fn set_scroll(id: u8, v: i32) {
+    let mut s = SCROLLS.get();
+    s[id as usize] = v;
+    SCROLLS.set(s);
+}
+
+/// Declares scrolling area `id` at `rc` for this paint (sideways when `horizontal`, like the 8.1 screen) and returns how
+/// far it is scrolled now (px, down or right). The model lays its content out with it, then gives the content's length
+/// with `scroll_content`. The mouse wheel and a finger drag scroll the area under the pointer, keys the area that holds
+/// the focused entry (`keep_in_view`).
+pub(super) fn scroll_area(id: u8, rc: RECT, horizontal: bool) -> i32 {
+    let id = id.min(AREAS_MAX - 1);
+    // until scroll_content says, the area keeps the last paint's reach
+    let max = AREAS.with_borrow(|v| v.iter().find(|a| a.id == id).map_or(0, |a| a.max));
+    AREAS_NOW.with_borrow_mut(|v| {
+        v.retain(|a| a.id != id);
+        v.push(Area { id, rc, max, horizontal });
+    });
+    SCROLLS.get()[id as usize]
+}
+
+/// The length of area `id`'s content in its direction (px): it scrolls up to that length minus what shows. A scroll past
+/// the new end comes back at once (painted again).
+pub(super) fn scroll_content(id: u8, len: i32) {
+    let id = id.min(AREAS_MAX - 1);
+    AREAS_NOW.with_borrow_mut(|v| {
+        if let Some(a) = v.iter_mut().find(|a| a.id == id) {
+            let shown = if a.horizontal { a.rc.right - a.rc.left } else { a.rc.bottom - a.rc.top };
+            a.max = (len - shown).max(0);
+            if SCROLLS.get()[id as usize] > a.max {
+                set_scroll(id, a.max);
+                BUSY.set(true);
+            }
+        }
+    });
+}
+
+/// Scrolls area `id` to `px` (its next scroll_content keeps it in reach) and paints again at once.
+pub(super) fn scroll_to(id: u8, px: i32) {
+    set_scroll(id.min(AREAS_MAX - 1), px.max(0));
+    BUSY.set(true);
+}
+
+/// Start closed (fly::close): the models let their big caches go (the 8.1 screen's background bitmap), the live tiles
+/// their pictures; the icon cache is cleared once it holds more than 300 (sizes of several models, search finds).
+pub(super) fn end() {
+    super::start81::end();
+    super::livetile::end();
+    DATA.set(None);
+    PAINTED.set(None);
+    if ICON2.with_borrow(|m| m.len()) > 300 {
+        for (_, ic) in ICON2.take() {
+            if !ic.is_null() {
+                unsafe { DestroyIcon(ic) };
+            }
+        }
+    }
+}
+
+/// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
+/// under the pointer, else the first one.
+pub(super) fn wheel_at(delta: i32, x: i32, y: i32) {
+    // the area under the pointer; when there is none, the only one (with several, nothing: the Windows 10 rail)
+    let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).or(if v.len() == 1 { v.first() } else { None }).copied());
+    if let Some(a) = a {
+        set_scroll(a.id, (SCROLLS.get()[a.id as usize] - delta * sc(120) / 120).clamp(0, a.max));
+    }
+}
+
+/// The typed query changed (fly's WM_CHAR): back to the top, the first result focused.
+pub(super) fn query_changed() {
+    SCROLLS.set([0; AREAS_MAX as usize]);
+    FOCUS.set(0);
+    POWER.set(false);
+    CONFIRM.set(-1); // an armed Restart / Shut down is disarmed
+    SHOWN.set(true); // the best result is marked: Enter runs it
+    MOVED.set(false);
+}
+
+/// Esc: the power card closes first, then all apps goes back home; false = nothing left (fly clears the query, else
+/// closes the panel).
+pub(super) fn escape() -> bool {
+    if RENAME.with_borrow(|r| r.is_some()) {
+        rename_end(false);
+        return true;
+    }
+    if USERM.get() {
+        USERM.set(false);
+        return true;
+    }
+    if POWER.get() {
+        POWER.set(false);
+        CONFIRM.set(-1); // an armed Restart / Shut down is disarmed
+        return true;
+    }
+    // the model's own first (Windows 10: the letter grid, the expanded rail)
+    if MODEL.get() == StartMenu::Win10 && super::start10::escape() {
+        return true;
+    }
+    if VIEW.get() == View::AllApps && QUERY.with_borrow(|q| q.is_empty()) {
+        set_view(View::Home);
+        return true;
+    }
+    false
+}
+
+/// Arrow keys move the focus through the model's focus list (left/right one step, up/down one row of `cols`).
+pub(super) fn key(vk: u32) -> bool {
+    let (n, cols) = FOCUSABLE.with_borrow(|f| (f.0.len(), f.1));
+    if n == 0 {
+        return false;
+    }
+    let i = FOCUS.get();
+    // a model that knows where its entries are moves the focus itself (the 8.1 screen's tile columns)
+    let own = if MODEL.get() == StartMenu::Win81 { super::start81::key(vk, i) } else { None };
+    let j = match own {
+        Some(j) => j.min(n - 1),
+        None => match vk {
+            0x25 => i.saturating_sub(1),    // left
+            0x27 => (i + 1).min(n - 1),     // right
+            0x26 => i.saturating_sub(cols), // up
+            0x28 => (i + cols).min(n - 1),  // down
+            0x24 => 0,                      // home
+            0x23 => n - 1,                  // end
+            _ => return false,
+        },
+    };
+    FOCUS.set(j);
+    KEYED.set(true);
+    SHOWN.set(true);
+    MOVED.set(true);
+    true
+}
+
+/// After a key moved the focus: the model calls this for focus entry `i` with its rect `rc` (unclipped, as laid out) in
+/// scrolling area `id` (declared before with `scroll_area`); the area scrolls so the entry shows (painted again at once).
+/// Mouse wheel and drag are left alone.
+pub(super) fn keep_in_view(cx: &Ctx, i: usize, rc: RECT, id: u8) {
+    if !KEYED.get() || cx.focus != i {
+        return;
+    }
+    KEYED.set(false);
+    let Some(a) = AREAS_NOW.with_borrow(|v| v.iter().find(|a| a.id == id.min(AREAS_MAX - 1)).copied()) else { return };
+    let (lo, hi, a0, a1) = if a.horizontal { (rc.left, rc.right, a.rc.left, a.rc.right) } else { (rc.top, rc.bottom, a.rc.top, a.rc.bottom) };
+    let d = if lo < a0 { lo - a0 } else if hi > a1 { hi - a1 } else { 0 };
+    if d != 0 {
+        set_scroll(a.id, (SCROLLS.get()[a.id as usize] + d).max(0)); // scroll_content keeps it in reach
+        BUSY.set(true);
+    }
+}
+
+/// `--preview ... --focus i` (server tests): entry `i` focused and marked, scrolled into view.
+pub(super) fn preview_focus(i: usize) {
+    FOCUS.set(i);
+    SHOWN.set(true);
+    KEYED.set(true);
+}
+
+/// The focused entry (Enter runs it): none while no mark shows (Start just opened). While a query is typed, a result;
+/// another entry only where the arrow keys took the focus (a search with no results leaves the first button focused:
+/// Enter must not open a button the user never chose).
+pub(super) fn focused() -> Option<Act> {
+    if !SHOWN.get() {
+        return None;
+    }
+    let a = FOCUSABLE.with_borrow(|f| f.0.get(FOCUS.get()).copied())?;
+    if QUERY.with_borrow(|q| !q.is_empty()) && !matches!(a, Act::Item(..)) && !MOVED.get() {
+        return None;
+    }
+    Some(a)
+}
+
+/// A press in Start: where, the pressed area's scroll then, and what became of it.
+#[derive(Clone, Copy)]
+struct Press {
+    x: i32,
+    y: i32,
+    s0: i32,        // the area's scroll at the press
+    dragging: bool, // it scrolls its area
+    area: u8,       // u8::MAX: none
+    touch: bool,    // a finger (it scrolls by dragging and lifts a tile by holding), not the mouse
+    strayed: bool,  // it left the place it went down at
+    held: bool,     // a finger held still: the release opens the entry's menu (a right click)
+    edge: u8,       // the Windows 10 panel's edge it resizes: 0 none, 1 its height, 2 its width
+    size0: (i32, i32), // the panel's size at the press, logical px
+    scr: (i32, i32),   // the pointer on the screen at the press (a resize moves the window under it)
+}
+
+/// A lifted tile (Windows 10 and 8.1 models): pinned app `k` follows the pointer, the others make room.
+#[derive(Clone, Copy)]
+struct Lift {
+    k: usize,
+    gx: i32, // where in the tile it was taken
+    gy: i32,
+    x: i32, // the pointer now
+    y: i32,
+    sx: i32, // the pointer when the tiles last changed places
+    sy: i32,
+    moved: bool,
+}
+
+/// What a release means.
+pub(super) enum Released {
+    Click(RECT, Act),
+    Menu(Act), // held still with a finger: the entry's right-click menu
+}
+
+fn cursor() -> (i32, i32) {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut pt) };
+    (pt.x, pt.y)
+}
+
+fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
+    RECTS.with_borrow(|r| r.iter().rev().find(|(rc, _)| inside(*rc, x, y)).copied())
+}
+
+/// The pinned tile `a` can be moved: a tile of the tile models' home page.
+fn movable(a: Act) -> Option<usize> {
+    if !(tile_model() && VIEW.get() == View::Home && QUERY.with_borrow(|q| q.is_empty())) {
+        return None;
+    }
+    match a {
+        Act::Item(LIST_PINNED, k) => Some(k),
+        Act::Desktop => super::pin_index(DESKTOP_PIN_PATH),
+        _ => None,
+    }
+}
+
+fn lift_begin(k: usize, rc: RECT, x: i32, y: i32) {
+    LIFT.set(Some(Lift { k, gx: x - rc.left, gy: y - rc.top, x, y, sx: x, sy: y, moved: false }));
+    POWER.set(false);
+    USERM.set(false);
+}
+
+/// The lifted tile's place in the pin order (the model leaves its slot empty and calls `lift_draw` last).
+pub(super) fn lifted() -> Option<usize> {
+    LIFT.get().map(|l| l.k)
+}
+
+pub(super) fn clear_lift() {
+    LIFT.set(None);
+}
+
+pub(super) fn clear_press() {
+    PRESS.set(None);
+}
+
+/// Draws the lifted tile under the pointer, over everything (`step`, `gap`: the model's tile grid in px).
+pub(super) unsafe fn lift_draw(dc: HDC, cx: &Ctx, f: &Fonts, d: &Data, step: i32, gap: i32) {
+    let Some(l) = LIFT.get() else { return };
+    let is_desktop = d.pinned.get(l.k).copied() == Some(DESKTOP_PIN_IDX);
+    let size = if is_desktop { tile_size("desktop") } else { d.item(LIST_PINNED, l.k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a))) };
+    let (cw, ch) = size.cells();
+    let (w, h) = (cw * step - gap, ch * step - gap);
+    let (x, y) = ((l.x - l.gx).clamp(-w / 2, cx.w - w / 2), (l.y - l.gy).clamp(-h / 2, cx.h - h / 2));
+    let rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    fill_a(dc, RECT { left: x + sc(3), top: y + sc(5), right: x + w + sc(3), bottom: y + h + sc(5) }, 0, 70, tile_rad()); // its shadow
+    if is_desktop {
+        super::start81::desktop_tile_lift(dc, f, rc);
+    } else if let Some(app) = d.item(LIST_PINNED, l.k) {
+        tile(dc, cx, f, Act::Nop, None, rc, app, size);
+    }
+    stroke_a(dc, rc, pal().text, 220, tile_rad(), sc(2) as f32);
+}
+
+/// The empty slot the lifted tile left (a fine outline).
+pub(super) unsafe fn lift_slot(dc: HDC, rc: RECT) {
+    fill_a(dc, rc, pal().text, 22, tile_rad());
+    stroke_a(dc, rc, pal().text, 110, tile_rad(), 1.0);
+}
+
+/// While a tile is lifted near an end of scrolling area `id` (call after its scroll_content): the area scrolls on.
+pub(super) fn lift_scroll(id: u8) {
+    let Some(l) = LIFT.get() else { return };
+    let Some(a) = AREAS_NOW.with_borrow(|v| v.iter().find(|a| a.id == id).copied()) else { return };
+    let (p, lo, hi) = if a.horizontal { (l.x, a.rc.left, a.rc.right) } else { (l.y, a.rc.top, a.rc.bottom) };
+    let d = if p < lo + sc(36) { -sc(12) } else if p > hi - sc(36) { sc(12) } else { 0 };
+    let s = SCROLLS.get()[id as usize];
+    let n = (s + d).clamp(0, a.max);
+    if n != s {
+        set_scroll(id, n);
+        BUSY.set(true); // the next frame goes on
+    }
+}
+
+/// Mouse or touch down: a press that may become a drag of the scrolling area under it, a lifted tile, or (on the Windows
+/// 10 panel's free edges) a resize.
+pub(super) fn press(x: i32, y: i32, touch: bool) {
+    let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).map(|a| a.id));
+    let id = a.unwrap_or(u8::MAX);
+    let s0 = a.map_or(0, |id| SCROLLS.get()[id as usize]);
+    let edge = edge_at(x, y);
+    PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, edge, size0: size(), scr: cursor() }));
+}
+
+/// The Windows 10 panel's edge at (x, y) that resizes it: 1 the edge away from the bar (its height), 2 the right edge
+/// (its width), 0 none.
+pub(super) fn edge_at(x: i32, y: i32) -> u8 {
+    if MODEL.get() != StartMenu::Win10 || vert() {
+        return 0;
+    }
+    let (w, h) = CLIENT.get();
+    let grip = sc(8);
+    if if at_top() { y >= h - grip } else { y < grip } {
+        1
+    } else if x >= w - grip {
+        2
+    } else {
+        0
+    }
+}
+
+/// A finger rested 450 ms where it went down (fly's timer 7): a tile lifts; anything else opens its menu when the finger
+/// goes up. true = repaint.
+pub(super) fn hold() -> bool {
+    let Some(mut p) = PRESS.get() else { return false };
+    if p.dragging || p.strayed || p.edge != 0 || LIFT.get().is_some() {
+        return false;
+    }
+    match hit(p.x, p.y) {
+        Some((rc, a)) => {
+            match movable(a) {
+                Some(k) => lift_begin(k, rc, p.x, p.y),
+                None => {
+                    p.held = true;
+                    PRESS.set(Some(p));
+                }
+            }
+            true
+        }
+        None => false,
+    }
+}
+
+/// While pressed: a lifted tile follows the pointer and takes the place of the tile it is over; a mouse drag that starts
+/// on a tile lifts it; else past 10 px the pressed area scrolls with the finger (down, or sideways in a horizontal
+/// area). true = repaint.
+pub(super) fn drag(x: i32, y: i32) -> bool {
+    let Some(mut p) = PRESS.get() else { return false };
+    if p.edge != 0 {
+        let k = sc(100).max(1);
+        let c = cursor();
+        let grow = if at_top() { c.1 - p.scr.1 } else { p.scr.1 - c.1 };
+        return super::start10::resize(p.edge, p.size0, (c.0 - p.scr.0) * 100 / k, grow * 100 / k);
+    }
+    if let Some(mut l) = LIFT.get() {
+        (l.x, l.y) = (x, y);
+        if (x - p.x).abs() >= sc(10) || (y - p.y).abs() >= sc(10) {
+            l.moved = true;
+        }
+        let over = hit(x, y).and_then(|(_, a)| match a {
+            Act::Item(LIST_PINNED, j) => Some(j),
+            Act::Desktop => super::pin_index(DESKTOP_PIN_PATH),
+            _ => None,
+        });
+        if let Some(j) = over {
+            // (a little way from the last change, so tiles of different sizes do not flip back and forth)
+            if j != l.k && ((x - l.sx).abs() >= sc(20) || (y - l.sy).abs() >= sc(20)) {
+                move_pin(l.k, j);
+                (l.k, l.sx, l.sy, l.moved) = (j, x, y, true);
+            }
+        }
+        LIFT.set(Some(l));
+        return true;
+    }
+    if !p.strayed && ((x - p.x).abs() >= sc(10) || (y - p.y).abs() >= sc(10)) {
+        p.strayed = true;
+        p.held = false;
+        PRESS.set(Some(p));
+        if !p.touch {
+            if let Some((rc, k)) = hit(p.x, p.y).and_then(|(rc, a)| movable(a).map(|k| (rc, k))) {
+                lift_begin(k, rc, p.x, p.y);
+                return drag(x, y);
+            }
+        }
+    }
+    let Some(a) = AREAS.with_borrow(|v| v.iter().find(|a| a.id == p.area).copied()) else { return false };
+    let d = if a.horizontal { x - p.x } else { y - p.y };
+    if !p.dragging && d.abs() < sc(10) {
+        return false;
+    }
+    p.dragging = true;
+    PRESS.set(Some(p));
+    set_scroll(p.area, (p.s0 - d).clamp(0, a.max));
+    true
+}
+
+/// Released: what was under the press, unless it became a drag. A lifted tile stays where it was taken to (the pin
+/// order is saved); lifted and not moved, or held still elsewhere, the entry's menu opens.
+pub(super) fn release(x: i32, y: i32) -> Option<Released> {
+    let p = PRESS.take()?;
+    if p.edge != 0 {
+        super::start10::resize_end();
+        return None;
+    }
+    if let Some(l) = LIFT.take() {
+        if !l.moved {
+            let a = if super::pin_index(DESKTOP_PIN_PATH) == Some(l.k) { Act::Desktop } else { Act::Item(LIST_PINNED, l.k) };
+            return Some(Released::Menu(a));
+        }
+        if let Some((_, Act::Model(M_NEW_GROUP))) = hit(x, y) {
+            new_group(l.k);
+        }
+        super::pins_save();
+        groups_save();
+        return None;
+    }
+    if p.dragging {
+        return None;
+    }
+    let h = hit(x, y);
+    if RENAME.with_borrow(|r| r.as_ref().is_some_and(|r| h.map(|h| h.1) != Some(Act::Model(M_GROUP + r.0 as u16)))) {
+        rename_end(true); // a tap anywhere else keeps the typed caption
+    }
+    let (rc, a) = h?;
+    Some(if p.held { Released::Menu(a) } else { Released::Click(rc, a) })
+}
+
+pub(super) fn pressing() -> bool {
+    PRESS.get().is_some()
+}
+
+/// The press ends without a click (its button-up was lost: a menu took it, the capture went elsewhere). A lifted tile
+/// stays where it is now.
+pub(super) fn cancel_press() {
+    if let Some(p) = PRESS.take() {
+        if p.edge != 0 {
+            super::start10::resize_end();
+        }
+    }
+    if LIFT.take().is_some_and(|l| l.moved) {
+        super::pins_save();
+        groups_save();
+    }
+}
+
+// ---------------------------------------------------------------- tile groups with names
+
+fn groups_file() -> PathBuf {
+    appdata_file("topbar-start-groups.txt")
+}
+
+/// The named groups from disk ("title<TAB>path of the group's first tile" lines, in order). No file: the model groups
+/// the tiles itself.
+fn groups_load() {
+    let v = std::fs::read_to_string(groups_file()).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(t, p)| (t.to_string(), p.to_lowercase())).collect();
+    GROUPS.set(v);
+}
+
+fn groups_save() {
+    GROUPS.with_borrow(|g| {
+        if !g.is_empty() {
+            let _ = std::fs::write(groups_file(), g.iter().map(|(t, p)| format!("{t}\t{p}\n")).collect::<String>());
+        }
+    });
+}
+
+/// Where the named groups start in the pin order `paths` (lower-case) and their titles; empty = no named groups. A group
+/// whose first tile is gone joins the one before it; tiles before the first known start make a group of their own.
+fn named(paths: &[String]) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    GROUPS.with_borrow(|g| {
+        for (title, first) in g.iter() {
+            if let Some(i) = paths.iter().position(|p| p == first) {
+                if out.last().map_or(true, |l| l.0 < i) {
+                    out.push((i, title.clone()));
+                }
+            }
+        }
+    });
+    if out.first().is_some_and(|f| f.0 > 0) {
+        out.insert(0, (0, String::new()));
+    }
+    out
+}
+
+fn pin_paths() -> Vec<String> {
+    super::pins().iter().map(|p| p.to_lowercase()).collect()
+}
+
+/// Each tile's group number and the group titles now: the named groups, else the model's own of the last paint.
+fn gids() -> (Vec<usize>, Vec<String>) {
+    let paths = pin_paths();
+    let mut starts = named(&paths);
+    if starts.is_empty() {
+        starts = AUTO.with_borrow(|a| a.iter().filter(|&&s| s < paths.len()).map(|&s| (s, String::new())).collect());
+    }
+    if starts.first().map_or(true, |s| s.0 != 0) {
+        starts.insert(0, (0, String::new()));
+    }
+    let mut g = vec![0usize; paths.len()];
+    for (n, s) in starts.iter().enumerate() {
+        for x in g.iter_mut().skip(s.0) {
+            *x = n;
+        }
+    }
+    (g, starts.into_iter().map(|s| s.1).collect())
+}
+
+/// Keeps the groups as `gids` says for the pin order now (each run of one number is a group).
+fn gids_store(gids: &[usize], titles: &[String]) {
+    let paths = pin_paths();
+    let mut v = Vec::new();
+    for (i, p) in paths.iter().enumerate() {
+        let g = gids.get(i).copied().unwrap_or(usize::MAX);
+        if i == 0 || gids.get(i - 1).copied() != Some(g) {
+            v.push((titles.get(g).cloned().unwrap_or_default(), p.clone()));
+        }
+    }
+    GROUPS.set(v);
+}
+
+/// The tile groups of the pinned apps for a model's paint: (first tile, one past the last, title; empty = the model's
+/// own word). `auto`: where the model starts its groups when the user named none.
+pub(super) fn tile_groups(d: &Data, auto: &[usize], pin_idx: &[usize]) -> Vec<(usize, usize, String)> {
+    let paths: Vec<String> = pin_idx.iter().filter_map(|&k| d.item(LIST_PINNED, k).map(|a| Data::path_of(a).to_lowercase())).collect();
+    let mut starts = named(&paths);
+    if starts.is_empty() {
+        AUTO.with_borrow_mut(|a| {
+            a.clear();
+            a.extend_from_slice(auto);
+        });
+        starts = auto.iter().map(|&s| (s, String::new())).collect();
+    }
+    if starts.first().map_or(true, |s| s.0 != 0) {
+        starts.insert(0, (0, String::new()));
+    }
+    (0..starts.len()).map(|i| (starts[i].0, starts.get(i + 1).map_or(paths.len(), |n| n.0), starts[i].1.clone())).filter(|g| g.1 > g.0).collect()
+}
+
+/// The lifted tile `k` takes place `j`: it joins the group of the tile it found there.
+fn move_pin(k: usize, j: usize) {
+    let (mut g, titles) = gids();
+    super::pins_move(k, j);
+    if k < g.len() && j < g.len() {
+        let to = g[j];
+        g.remove(k);
+        g.insert(j, to);
+        if !GROUPS.with_borrow(|x| x.is_empty()) {
+            gids_store(&g, &titles);
+        }
+    }
+}
+
+/// The lifted tile `k` was dropped on the "new group" place: it goes to the end as a group of its own.
+fn new_group(k: usize) {
+    let (mut g, mut titles) = gids();
+    if k >= g.len() {
+        return;
+    }
+    super::pins_move(k, g.len() - 1);
+    g.remove(k);
+    g.push(titles.len());
+    titles.push(String::new());
+    gids_store(&g, &titles);
+}
+
+/// A pinned app is about to leave Start (unpin): the groups keep their tiles.
+fn group_forget(path: &str) {
+    if GROUPS.with_borrow(|x| x.is_empty()) {
+        return;
+    }
+    let (mut g, titles) = gids();
+    let paths = pin_paths();
+    let Some(k) = paths.iter().position(|p| *p == path.to_lowercase()) else { return };
+    g.remove(k);
+    // (the pin list still has the app: store against the list without it)
+    let rest: Vec<&String> = paths.iter().enumerate().filter(|x| x.0 != k).map(|x| x.1).collect();
+    let mut v = Vec::new();
+    for (i, p) in rest.iter().enumerate() {
+        if i == 0 || g[i - 1] != g[i] {
+            v.push((titles.get(g[i]).cloned().unwrap_or_default(), (*p).clone()));
+        }
+    }
+    GROUPS.set(v);
+    groups_save();
+}
+
+/// A tap on group `gi`'s caption: its name is typed in place (Enter or a tap elsewhere keeps it, Esc does not).
+fn rename_begin(gi: usize) {
+    if RENAME.with_borrow(|r| r.as_ref().is_some_and(|r| r.0 == gi)) {
+        return;
+    }
+    rename_end(true);
+    let (g, titles) = gids();
+    if GROUPS.with_borrow(|x| x.is_empty()) {
+        gids_store(&g, &titles); // the model's own groups become the user's
+    }
+    RENAME.set(Some((gi, titles.get(gi).cloned().unwrap_or_default())));
+    if unsafe { GetSystemMetrics(SM_CONVERTIBLESLATEMODE) } == 0 {
+        touch_keyboard(); // a tablet without its keyboard
+    }
+}
+
+fn rename_end(keep: bool) {
+    let Some((gi, text)) = RENAME.take() else { return };
+    if !keep {
+        return;
+    }
+    let (g, mut titles) = gids();
+    if let Some(t) = titles.get_mut(gi) {
+        *t = text.trim().to_string();
+        gids_store(&g, &titles);
+        groups_save();
+    }
+}
+
+/// The caption being typed for group `gi` (the model draws it as a field).
+pub(super) fn renaming(gi: usize) -> Option<String> {
+    RENAME.with_borrow(|r| r.as_ref().filter(|r| r.0 == gi).map(|r| r.1.clone()))
+}
+
+/// A typed character while a caption is renamed (fly's WM_CHAR); false = no rename is on.
+pub(super) fn rename_char(c: u32) -> bool {
+    if RENAME.with_borrow(|r| r.is_none()) {
+        return false;
+    }
+    match c {
+        27 => rename_end(false),
+        13 => rename_end(true),
+        8 => RENAME.with_borrow_mut(|r| _ = r.as_mut().map(|r| r.1.pop())),
+        _ => {
+            if let Some(ch) = char::from_u32(c).filter(|ch| c >= 32 && *ch != '\t') {
+                RENAME.with_borrow_mut(|r| {
+                    if let Some(r) = r.as_mut().filter(|r| r.1.chars().count() < 40) {
+                        r.1.push(ch);
+                    }
+                });
+            }
+        }
+    }
+    true
+}
+
+/// A group caption: its title (`default` when the user gave none), a field with a caret while it is typed. Push the
+/// rect as `Act::Model(M_GROUP + gi)`.
+pub(super) unsafe fn group_caption(dc: HDC, cx: &Ctx, f: HFONT, rc: RECT, gi: usize, title: &str, default: &str, col: u32) {
+    let a = Act::Model(M_GROUP + gi as u16);
+    SelectObject(dc, f);
+    if let Some(t) = renaming(gi) {
+        fill_a(dc, rc, col, 40, sc(4));
+        stroke_a(dc, rc, pal().accent, 255, sc(4), sc(2) as f32);
+        let tr = RECT { left: rc.left + sc(6), right: rc.right - sc(6), ..rc };
+        text(dc, &t, tr, col, DT_LEFT);
+        let x = (tr.left + text_size(dc, f, &t).0).min(tr.right) + sc(1);
+        fill(dc, RECT { left: x, top: rc.top + sc(5), right: x + sc(1).max(1), bottom: rc.bottom - sc(5) }, col, 0);
+    } else {
+        let t = hv(rc.top * 4096 + rc.left + 3_000_000, cx.over == Some(a));
+        if t > 0.01 {
+            fill_a(dc, rc, col, (t * 30.0) as u8, sc(4));
+        }
+        text(dc, if title.is_empty() { default } else { title }, RECT { left: rc.left + sc(2), ..rc }, col, DT_LEFT);
+    }
+}
+
+/// The place a lifted tile is dropped to start a new group (drawn only while a tile is lifted). Push the rect as
+/// `Act::Model(M_NEW_GROUP)`.
+pub(super) unsafe fn new_group_zone(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, col: u32) {
+    let on = LIFT.get().is_some_and(|l| inside(rc, l.x, l.y));
+    fill_a(dc, rc, if on { pal().accent } else { col }, if on { 150 } else { 26 }, tile_rad());
+    stroke_a(dc, rc, col, 120, tile_rad(), 1.0);
+    let _ = cx;
+    SelectObject(dc, f.small);
+    let mut r = RECT { left: rc.left + sc(6), top: (rc.top + rc.bottom) / 2 - sc(18), right: rc.right - sc(6), bottom: rc.bottom };
+    SetTextColor(dc, col);
+    let w = wide(t!("Новая группа", "New group", ja: "新しいグループ", pt: "Novo grupo", zh: "新建组"));
+    DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+}
+
+// ---------------------------------------------------------------- the Start choices, recent files, new apps
+
+/// A Start choice (Settings > Start; style::start_opts, read as Start opens).
+pub(super) fn start_opt(key: &str) -> bool {
+    let d = i18n::style::START_OPTS.iter().find(|o| o.0 == key).is_some_and(|o| o.1);
+    OPTS.with_borrow(|s| i18n::style::start_opt_in(s, key, d))
+}
+
+/// Files opened lately (the Recent folder's shortcuts) and the shortcuts made in the last week: read on the thread that
+/// loads the app list, never while painting.
+pub(crate) static RECENT: std::sync::Mutex<Vec<(String, Vec<u16>)>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static ADDED: std::sync::Mutex<Vec<Vec<u16>>> = std::sync::Mutex::new(Vec::new());
+
+/// Reads both lists (fly::load_apps calls it with the Start menu's shortcuts).
+pub(crate) fn load_recent(apps: &[(String, Vec<u16>)]) {
+    let now = std::time::SystemTime::now();
+    let age = |p: &std::path::Path, made: bool| {
+        let m = std::fs::metadata(p).ok()?;
+        now.duration_since(if made { m.created().ok()? } else { m.modified().ok()? }).ok()
+    };
+    // documents only: a name with an extension before ".lnk" (folders and drives have none)
+    let mut files: Vec<(std::time::Duration, String, Vec<u16>)> = Vec::new();
+    if let Some(dir) = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Recent")) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("lnk")) {
+                continue;
+            }
+            let name = p.file_stem().unwrap_or_default().to_string_lossy().to_string();
+            let ext = std::path::Path::new(&name).extension().map(|x| x.len()).unwrap_or(0);
+            if !(1..=5).contains(&ext) {
+                continue;
+            }
+            if let Some(t) = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| now.duration_since(t).ok()) {
+                files.push((t, name, wide(&p.to_string_lossy())));
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    files.truncate(8);
+    *RECENT.lock().unwrap_or_else(|e| e.into_inner()) = files.into_iter().map(|f| (f.1, f.2)).collect();
+    let week = std::time::Duration::from_secs(7 * 24 * 3600);
+    let mut new: Vec<(std::time::Duration, Vec<u16>)> = apps
+        .iter()
+        .filter(|a| wstr(&a.1).to_lowercase().ends_with(".lnk"))
+        .filter_map(|a| age(std::path::Path::new(&wstr(&a.1)), true).filter(|t| *t < week).map(|t| (t, a.1.clone())))
+        .collect();
+    new.sort_by(|a, b| a.0.cmp(&b.0));
+    // a fresh Windows makes every shortcut at once: that is no news
+    let list = if new.len() > 12 { Vec::new() } else { new.into_iter().take(3).map(|x| x.1).collect() };
+    *ADDED.lock().unwrap_or_else(|e| e.into_inner()) = list;
+}
+
+/// Opens recent file `i` as the last paint drew it; false = no such file.
+pub(super) unsafe fn open_recent(i: usize) -> bool {
+    let d = drawn();
+    let Some(f) = d.recent.get(i) else { return false };
+    open(&f.1);
+    true
+}
+
+// ---------------------------------------------------------------- the user card
+
+/// The user card's rows: (code, glyph, label). Windows 7 has "Switch user" and "Log off" in its shut-down menu instead.
+fn user_rows() -> Vec<(u8, &'static str, &'static str)> {
+    vec![
+        (0, "\u{E713}", t!("Изменить параметры учётной записи", "Change account settings", ja: "アカウント設定の変更", pt: "Alterar configurações da conta", zh: "更改帐户设置")),
+        (1, "\u{E72E}", t!("Заблокировать", "Lock", ja: "ロック", pt: "Bloquear", zh: "锁定")),
+        (3, "\u{E748}", t!("Сменить пользователя", "Switch user", ja: "ユーザーの切り替え", pt: "Trocar usuário", zh: "切换用户")),
+        (2, "\u{E72B}", t!("Выход", "Sign out", ja: "サインアウト", pt: "Sair", zh: "注销")),
+    ]
+}
+
+pub(super) fn toggle_user() {
+    USERM.set(!USERM.get());
+    POWER.set(false);
+}
+
+/// The user card inside the panel, like the power card: account settings, lock, switch user, sign out. Opens above
+/// `anchor` (below it when `down`). Push its rects last.
+pub(super) unsafe fn user_card(dc: HDC, cx: &Ctx, f: &Fonts, anchor: RECT, down: bool) -> Vec<(RECT, Act)> {
+    let rows = user_rows();
+    let (rh, pad) = (sc(40), sc(6));
+    SelectObject(dc, f.txt);
+    let w = rows.iter().map(|r| text_size(dc, f.txt, r.2).0).max().unwrap_or(0) + sc(44 + 20) + pad * 2;
+    let w = w.max(sc(220)).min(cx.w - sc(8));
+    let h = rh * rows.len() as i32 + pad * 2;
+    let left = anchor.left.min(cx.w - w - sc(4)).max(sc(4));
+    let top = if down { anchor.bottom + sc(4) } else { anchor.top - h - sc(4) }.max(sc(4)).min(cx.h - h - sc(4));
+    let card_rc = RECT { left, top, right: left + w, bottom: top + h };
+    surface(dc, card_rc, card(), sc(8));
+    let mut v = vec![(card_rc, Act::Nop)];
+    for (i, (code, g, label)) in rows.iter().enumerate() {
+        let rc = RECT { left: left + pad, top: top + pad + rh * i as i32, right: left + w - pad, bottom: top + pad + rh * (i as i32 + 1) };
+        let a = Act::Model(M_USER + *code as u16);
+        hover(dc, cx, a, rc, card(), sc(6));
+        SelectObject(dc, f.glyph);
+        text(dc, g, RECT { left: rc.left + sc(6), right: rc.left + sc(38), ..rc }, pal().text, DT_CENTER);
+        SelectObject(dc, f.txt);
+        text(dc, label, RECT { left: rc.left + sc(44), right: rc.right - sc(6), ..rc }, pal().text, DT_LEFT);
+        v.push((rc, a));
+    }
+    v
+}
+
+/// A row of the user card; true = the panel closes.
+unsafe fn user_act(code: u8) -> bool {
+    USERM.set(false);
+    match code {
+        0 => open(&wide("ms-settings:yourinfo")),
+        1 => {
+            let _ = Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
+        }
+        2 => sign_out(),
+        _ => switch_user(),
+    }
+    true
+}
+
+/// Signs the user out (Windows asks the open apps to close, as from its own Start).
+pub(super) unsafe fn sign_out() {
+    let _ = Command::new("shutdown.exe").args(["/l"]).creation_flags(NO_WINDOW).spawn();
+}
+
+/// The sign-in screen with this session kept (tsdiscon: not on every edition; then the lock screen, which offers the
+/// other users too).
+pub(super) unsafe fn switch_user() {
+    if Command::new("tsdiscon.exe").creation_flags(NO_WINDOW).spawn().is_err() {
+        let _ = Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"]).creation_flags(NO_WINDOW).spawn();
+    }
+}
+
+// ---------------------------------------------------------------- opening and the item menu
+
+/// What the last paint drew (a click opens what was on screen, even if the list changed since), else the data now.
+unsafe fn drawn() -> Rc<Data> {
+    PAINTED.with_borrow(|p| p.clone()).unwrap_or_else(|| Data::now())
+}
+
+unsafe fn open_app(app: &(String, Vec<u16>)) {
+    if Data::path_of(app).starts_with("shell:") {
+        bump_name(&app.0); // open() counts only .lnk files
+    }
+    open(&app.1);
+}
+
+/// Opens the app `i` of `list` as the last paint drew it; false = no such app.
+pub(super) unsafe fn open_item(list: u8, i: usize) -> bool {
+    let d = drawn();
+    let Some(app) = d.item(list, i).cloned() else { return false };
+    open_app(&app);
+    true
+}
+
+/// Right-click menu of a Start app: open, open as administrator, file location, pin / unpin, and for a pinned app in the
+/// tile models its tile size. true = the panel should close.
+pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> bool {
+    use winrust_common::menu::{Menu, popup, At, Pick};
+    PRESS.set(None); // the menu takes the button-up of any press
+    LIFT.set(None);
+    let d = drawn();
+    let Some(app) = d.item(list, i).cloned() else { return false };
+    let path = Data::path_of(&app);
+    let desktop = list == LIST_DESKTOP;
+    let pin_path = if desktop { DESKTOP_PIN_PATH } else { &path };
+    let file = !desktop && !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
+    let pinned = start_pinned(pin_path);
+    let tiles = matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win81) && pinned;
+    let mut m = Menu::new();
+    m.item(1, "", t!("Открыть", "Open", ja: "開く", pt: "Abrir", zh: "打开"));
+    if file {
+        m.item(2, "", t!("Запуск от имени администратора", "Run as administrator", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行"));
+        m.item(3, "", t!("Расположение файла", "Open file location", ja: "ファイルの場所を開く", pt: "Abrir local do arquivo", zh: "打开文件所在位置"));
+    }
+    let pin_label = if pinned { t!("Открепить от начального экрана", "Unpin from Start", ja: "スタートからピン留めを外す", pt: "Desafixar do Iniciar", zh: "从“开始”屏幕取消固定") } else { t!("Закрепить на начальном экране", "Pin to Start", ja: "スタートにピン留めする", pt: "Fixar no Iniciar", zh: "固定到“开始”屏幕") };
+    m.item(4, "", pin_label);
+    if tiles {
+        let mut sub = Menu::new();
+        let now = tile_size(&path);
+        for (k, s) in TILE_SIZES.iter().enumerate() {
+            sub.item(10 + k as u32, "", s.label()).radio(*s == now);
+        }
+        m.submenu("", t!("Изменить размер", "Resize", ja: "サイズ変更", pt: "Redimensionar", zh: "调整大小"), sub);
+        if !desktop {
+            if let Some(label) = super::livetile::menu_label(&app) {
+                m.item(20, "", label); // live tile off / on (only for apps that have live content)
+            }
+        }
+    }
+    let mut pt = POINT { x, y };
+    ClientToScreen(hw, &mut pt);
+    match popup(hw, m, At::Point(pt.x, pt.y)) {
+        Pick::Item(1) => {
+            if desktop {
+                super::start81::desktop_open();
+                true
+            } else {
+                open_app(&app); // the app the menu was for (the list may have changed while it was open)
+                true
+            }
+        }
+        Pick::Item(2) if file => {
+            ShellExecuteW(null_mut(), wide("runas").as_ptr(), app.1.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            true
+        }
+        Pick::Item(3) if file => {
+            winrust_common::reveal(&path);
+            true
+        }
+        Pick::Item(4) => {
+            if pinned {
+                group_forget(&path);
+            }
+            start_toggle(pin_path);
+            false // stay open: the list just changed
+        }
+        Pick::Item(id) if (10..=13).contains(&id) => {
+            set_tile_size(&path, TILE_SIZES[(id - 10) as usize]);
+            false
+        }
+        Pick::Item(20) if !desktop => {
+            super::livetile::toggle(&path);
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn letters() {
+        assert_eq!(letter_of("notepad"), 'N');
+        assert_eq!(letter_of("  7-Zip"), '#');
+        assert_eq!(letter_of("Блокнот"), 'Б');
+        assert_eq!(letter_of(""), '#');
+    }
+
+    #[test]
+    fn tile_cells() {
+        assert_eq!(TileSize::Medium.cells(), (2, 2));
+        assert_eq!(TileSize::Wide.cells(), (4, 2));
+    }
+}

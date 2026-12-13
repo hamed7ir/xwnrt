@@ -172,6 +172,193 @@ pub fn set_start_left(on: bool) {
     }
 }
 
+/// winrust-rt: how the Start menu looks, picked by the user (the topbar's gear menu and Settings > Personalization): like
+/// Windows 11 (centred: search, pinned grid, recommended), Windows 10 (app list beside resizable tiles), Windows 8.1 (a
+/// full-screen Start screen of tiles) or Windows 7 (two columns: programs, then places and Shut down). A colour theme
+/// (`Style`) is a separate choice: every model follows the theme's colours.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StartMenu {
+    Win11,
+    Win10,
+    Win81,
+    Win7,
+}
+
+pub const START_MENUS: [StartMenu; 4] = [StartMenu::Win11, StartMenu::Win10, StartMenu::Win81, StartMenu::Win7];
+
+impl StartMenu {
+    pub fn name(self) -> &'static str {
+        match self {
+            StartMenu::Win11 => "win11",
+            StartMenu::Win10 => "win10",
+            StartMenu::Win81 => "win81",
+            StartMenu::Win7 => "win7",
+        }
+    }
+    /// Unknown or empty text: Windows 11 (the default).
+    pub fn parse(s: &str) -> StartMenu {
+        START_MENUS.into_iter().find(|m| m.name() == s.trim()).unwrap_or(StartMenu::Win11)
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            StartMenu::Win11 => crate::t!("Как в Windows 11", "Like Windows 11", ja: "Windows 11 風", pt: "Como no Windows 11", zh: "如同 Windows 11"),
+            StartMenu::Win10 => crate::t!("Плитки, как в Windows 10", "Tiles, like Windows 10", ja: "タイル (Windows 10 風)", pt: "Blocos, como no Windows 10", zh: "磁贴，如同 Windows 10"),
+            StartMenu::Win81 => crate::t!("Начальный экран во весь экран, как в Windows 8.1", "Full-screen Start screen, like Windows 8.1", ja: "全画面のスタート画面 (Windows 8.1 風)", pt: "Tela Inicial em tela cheia, como no Windows 8.1", zh: "全屏“开始”屏幕，如同 Windows 8.1"),
+            StartMenu::Win7 => crate::t!("Классическое, как в Windows 7", "Classic, like Windows 7", ja: "クラシック (Windows 7 風)", pt: "Clássico, como no Windows 7", zh: "经典样式，如同 Windows 7"),
+        }
+    }
+}
+
+fn start_menu_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-menu.txt"))
+}
+
+static START_MENU: AtomicU8 = AtomicU8::new(0);
+static START_MENU_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The Start menu model; re-read at most once a second (the topbar reads it each time Start opens).
+pub fn start_menu() -> StartMenu {
+    if now_ms().saturating_sub(START_MENU_AT.load(Relaxed)) > 1000 {
+        let m = start_menu_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(StartMenu::Win11, |s| StartMenu::parse(&s));
+        START_MENU.store(START_MENUS.iter().position(|&x| x == m).unwrap_or(0) as u8, Relaxed);
+        START_MENU_AT.store(now_ms(), Relaxed);
+    }
+    START_MENUS[START_MENU.load(Relaxed) as usize % START_MENUS.len()]
+}
+
+/// Writes the choice and tells the other WinRust windows (the next Start opens in it).
+pub fn set_start_menu(m: StartMenu) {
+    START_MENU.store(START_MENUS.iter().position(|&x| x == m).unwrap_or(0) as u8, Relaxed);
+    START_MENU_AT.store(now_ms(), Relaxed);
+    if let Some(f) = start_menu_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, m.name());
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// winrust-rt: the tiles of the Windows 10 and 8.1 Start models (Hamed 12-07: "windows 10 and 8.1 tiles should have
+/// ability to be blured, and get round corers as option"): glass = see-through tiles over the blur behind them, round =
+/// rounded corners. One file of "glass=1" / "round=1" lines; re-read at most once a second.
+fn start_tiles_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-tiles.txt"))
+}
+
+static START_TILES: AtomicU8 = AtomicU8::new(0); // bit 0 glass, bit 1 round
+static START_TILES_AT: AtomicU64 = AtomicU64::new(0);
+
+fn start_tiles() -> u8 {
+    if now_ms().saturating_sub(START_TILES_AT.load(Relaxed)) > 1000 {
+        let s = start_tiles_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+        let on = |k: &str| s.lines().any(|l| l.trim().strip_prefix(k).and_then(|r| r.trim_start().strip_prefix('=')).is_some_and(|v| v.trim() == "1"));
+        START_TILES.store(on("glass") as u8 | (on("round") as u8) << 1, Relaxed);
+        START_TILES_AT.store(now_ms(), Relaxed);
+    }
+    START_TILES.load(Relaxed)
+}
+
+/// See-through (blurred) tiles in the Windows 10 and 8.1 Start models.
+pub fn start_tile_glass() -> bool {
+    start_tiles() & 1 != 0
+}
+
+/// Rounded tile corners in the Windows 10 and 8.1 Start models.
+pub fn start_tile_round() -> bool {
+    start_tiles() & 2 != 0
+}
+
+fn set_start_tiles(bits: u8) {
+    START_TILES.store(bits, Relaxed);
+    START_TILES_AT.store(now_ms(), Relaxed);
+    if let Some(f) = start_tiles_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, format!("glass={}\nround={}\n", bits & 1, bits >> 1 & 1));
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+pub fn set_start_tile_glass(on: bool) {
+    set_start_tiles(start_tiles() & !1 | on as u8);
+}
+
+pub fn set_start_tile_round(on: bool) {
+    set_start_tiles(start_tiles() & !2 | (on as u8) << 1);
+}
+
+/// winrust-rt: the Start menu's smaller choices (Settings > Start; the topbar reads them as Start opens):
+/// %ProgramData%\WinRust\start-opts.txt, "key=0|1" lines. Keys: the Windows 10 rail's folders (rail-explorer,
+/// rail-settings, rail-documents, rail-downloads, rail-music, rail-pictures, rail-videos, rail-network, rail-personal),
+/// more-tiles, recently-added, most-used, recent-files. A key that is missing has its default.
+fn start_opts_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-opts.txt"))
+}
+
+/// The file's text (empty when missing).
+pub fn start_opts() -> String {
+    start_opts_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default()
+}
+
+/// Choice `key` in the text of `start_opts`.
+pub fn start_opt_in(s: &str, key: &str, default: bool) -> bool {
+    s.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == key).map_or(default, |(_, v)| v.trim() != "0")
+}
+
+/// The Start choices and their defaults (what a fresh Windows 10 / 11 shows).
+pub const START_OPTS: [(&str, bool); 13] = [
+    ("rail-explorer", false),
+    ("rail-settings", true),
+    ("rail-documents", true),
+    ("rail-downloads", false),
+    ("rail-music", false),
+    ("rail-pictures", true),
+    ("rail-videos", false),
+    ("rail-network", false),
+    ("rail-personal", false),
+    ("more-tiles", false),
+    ("recently-added", true),
+    ("most-used", true),
+    ("recent-files", true),
+];
+
+pub fn start_opt(key: &str) -> bool {
+    let d = START_OPTS.iter().find(|o| o.0 == key).is_some_and(|o| o.1);
+    start_opt_in(&start_opts(), key, d)
+}
+
+pub fn set_start_opt(key: &str, on: bool) {
+    let Some(f) = start_opts_file() else { return };
+    let old = start_opts();
+    let mut out: String = old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(|l| format!("{l}
+")).collect();
+    out.push_str(&format!("{key}={}
+", on as u8));
+    let _ = std::fs::create_dir_all(f.parent().unwrap());
+    let _ = std::fs::write(f, out);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// winrust-rt: the charms (the topbar's charms folder reads the same file): on at all, swipes in from the screen edges,
+/// the mouse in the free corners. %ProgramData%\WinRust\charms.txt, "on=0|1", "edges=0|1", "corners=0|1"; all on when
+/// missing.
+fn charms_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("charms.txt"))
+}
+
+/// (on, edges, corners).
+pub fn charms() -> (bool, bool, bool) {
+    let s = charms_file().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+    let get = |k: &str| !s.lines().any(|l| l.trim().split_once('=').is_some_and(|(a, v)| a.trim() == k && v.trim() == "0"));
+    (get("on"), get("edges"), get("corners"))
+}
+
+pub fn set_charms(on: bool, edges: bool, corners: bool) {
+    if let Some(f) = charms_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, format!("on={}\nedges={}\ncorners={}\n", on as u8, edges as u8, corners as u8));
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
 /// Which screen edge the topbar sits on.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Side {
@@ -692,18 +879,18 @@ fn icon_size_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("icon-size.txt"))
 }
 
-static ICON_SIZE: AtomicU8 = AtomicU8::new(60);
+static ICON_SIZE: AtomicU8 = AtomicU8::new(100);
 static ICON_SIZE_AT: AtomicU64 = AtomicU64::new(0);
 
 fn valid_icon_size(v: u8) -> Option<u8> {
     (50..=100).contains(&v).then_some(v).filter(|v| v % 10 == 0)
 }
 
-/// Icon size as a percentage of the original, 60 by default. Re-read once a second.
+/// Icon size as a percentage of the original, 100 by default. Re-read once a second.
 pub fn icon_size() -> u8 {
     if now_ms().saturating_sub(ICON_SIZE_AT.load(Relaxed)) > 1000 {
         let v = icon_size_file().and_then(|f| std::fs::read_to_string(f).ok())
-            .and_then(|s| s.trim().parse::<u8>().ok()).and_then(valid_icon_size).unwrap_or(60);
+            .and_then(|s| s.trim().parse::<u8>().ok()).and_then(valid_icon_size).unwrap_or(100);
         ICON_SIZE.store(v, Relaxed);
         ICON_SIZE_AT.store(now_ms(), Relaxed);
     }
@@ -711,7 +898,7 @@ pub fn icon_size() -> u8 {
 }
 
 pub fn set_icon_size(v: u8) {
-    let v = valid_icon_size(v).unwrap_or(60);
+    let v = valid_icon_size(v).unwrap_or(100);
     ICON_SIZE.store(v, Relaxed);
     ICON_SIZE_AT.store(now_ms(), Relaxed);
     if let Some(f) = icon_size_file() {
@@ -740,6 +927,56 @@ pub fn set_alttab_per_monitor(on: bool) {
     MON.store(on as u8, Relaxed);
     MON_AT.store(now_ms(), Relaxed);
     if let Some(f) = mon_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn fast_edge_prev_file() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("WinRust").join("edge-fast-prev.txt"))
+}
+
+static FAST_EDGE_PREV: AtomicU8 = AtomicU8::new(0);
+static FAST_EDGE_PREV_AT: AtomicU64 = AtomicU64::new(0);
+
+/// A fast left-edge swipe switches to the previous app instead of opening the app switcher (off by default).
+pub fn fast_edge_prev() -> bool {
+    if now_ms().saturating_sub(FAST_EDGE_PREV_AT.load(Relaxed)) > 1000 {
+        FAST_EDGE_PREV.store(fast_edge_prev_file().and_then(|f| std::fs::read_to_string(f).ok()).is_some_and(|s| s.trim() == "1") as u8, Relaxed);
+        FAST_EDGE_PREV_AT.store(now_ms(), Relaxed);
+    }
+    FAST_EDGE_PREV.load(Relaxed) == 1
+}
+
+pub fn set_fast_edge_prev(on: bool) {
+    FAST_EDGE_PREV.store(on as u8, Relaxed);
+    FAST_EDGE_PREV_AT.store(now_ms(), Relaxed);
+    if let Some(f) = fast_edge_prev_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+}
+
+fn start81_see_through_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start81-see-through.txt"))
+}
+
+static START81_SEE_THROUGH: AtomicU8 = AtomicU8::new(0);
+static START81_SEE_THROUGH_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The Windows 8.1 Start screen captures the real desktop behind it instead of only the wallpaper (off by default).
+pub fn start81_see_through() -> bool {
+    if now_ms().saturating_sub(START81_SEE_THROUGH_AT.load(Relaxed)) > 1000 {
+        START81_SEE_THROUGH.store(start81_see_through_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(false, |s| s.trim() != "0") as u8, Relaxed);
+        START81_SEE_THROUGH_AT.store(now_ms(), Relaxed);
+    }
+    START81_SEE_THROUGH.load(Relaxed) == 1
+}
+
+pub fn set_start81_see_through(on: bool) {
+    START81_SEE_THROUGH.store(on as u8, Relaxed);
+    START81_SEE_THROUGH_AT.store(now_ms(), Relaxed);
+    if let Some(f) = start81_see_through_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
     }
