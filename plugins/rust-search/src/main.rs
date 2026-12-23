@@ -530,6 +530,14 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     if pipe == INVALID_HANDLE_VALUE {
         return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
     }
+    serve_journal(&format!("serving {drive} pid={}", std::process::id()));
+    {
+        let idx = idx.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(300));
+            serve_journal(&format!("alive entries={}", idx.lock().map(|i| i.idx.len()).unwrap_or(0)));
+        });
+    }
     loop {
         let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
@@ -656,6 +664,21 @@ fn serve_log(drive: char) {
     eprintln!("[{t}] serve {drive}: start"); // unix seconds, like the launcher's install.log
 }
 
+/// winrust-rt: the serve journal in %ProgramData%\WinRust (collect.cmd sweeps it back with the results).
+fn serve_journal(line: &str) {
+    use std::io::Write;
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let dir = env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust")).unwrap_or_else(|| r"C:\ProgramData\WinRust".into());
+    let _ = std::fs::create_dir_all(&dir);
+    let p = dir.join("diag-rs-serve.log");
+    if std::fs::metadata(&p).is_ok_and(|m| m.len() > 1 << 20) {
+        let _ = std::fs::remove_file(&p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+        let _ = writeln!(f, "[{t}] {line}");
+    }
+}
+
 fn main() {
     winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -671,8 +694,25 @@ fn main() {
     }
     if matches!(cmd, Some("--serve" | "--install" | "--uninstall" | "--bench")) {
         let allow = args.iter().position(|a| a == "--allow").and_then(|i| args.get(i + 1)).cloned();
+        if cmd == Some("--serve") {
+            // winrust-rt: the device journal (collect.cmd sweeps ProgramData\WinRust): the boot-time service
+            // kept vanishing with no trace; this records its life so the next results archive tells us why
+            serve_journal(&format!("start pid={} exe={:?} args={:?}", std::process::id(), std::env::current_exe(), std::env::args().collect::<Vec<_>>()));
+            let default = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                serve_journal(&format!("PANIC {info}"));
+                default(info);
+            }));
+        }
         let r = match cmd {
-            Some("--serve") => serve(drive, allow),
+            Some("--serve") => {
+                let r = std::panic::catch_unwind(|| serve(drive, allow));
+                match r {
+                    Ok(Ok(())) => { serve_journal("serve returned (the loop ended?)"); Ok(()) }
+                    Ok(Err(e)) => { serve_journal(&format!("serve error: {e}")); Err(e) }
+                    Err(_) => { serve_journal("serve panicked (see the PANIC line)"); Err("panic".into()) }
+                }
+            }
             Some("--install") => install(),
             Some("--bench") => bench(drive, &args[1..]),
             _ => uninstall(),
