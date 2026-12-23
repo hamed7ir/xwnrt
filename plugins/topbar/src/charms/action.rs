@@ -1,7 +1,7 @@
 //! winrust-rt: the action center: a pane on the right with the notifications Windows keeps, by app (newest first, each
 //! one dismissed with its x, or all at once), and the quick actions at the bottom (Wi-Fi, Bluetooth, airplane mode,
-//! energy saver, night light, mobile hotspot, Project, all settings). The Settings charm opens it. While it is open a
-//! one-second tick shows what changed; closed, nothing runs.
+//! energy saver, night light, mobile hotspot, Project, all settings). The clock-adjacent notification button opens it;
+//! the Settings charm opens Settings or Start personalization. While it is open a one-second tick refreshes the list.
 use super::{
     Note, Tile,
     draw::{self, rc, sc},
@@ -26,6 +26,7 @@ const T_TICK: usize = 2;
 enum Hit {
     None,
     ClearAll,
+    Open(u32),
     Dismiss(u32),
     Tile(usize),
 }
@@ -177,11 +178,13 @@ unsafe fn paint(h: HWND, wdc: HDC) {
                             break 'groups;
                         }
                         let hit = Hit::Dismiss(n.id);
-                        draw::round(dc, card, if hot == hit { p.active } else { p.hover }, sc(8));
-                        draw::text(dc, &n.text, rc(card.left + sc(12), card.top + sc(6), card.right - sc(36), card.bottom - sc(6)), p.dim, fn_, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
                         let x = rc(card.right - sc(32), card.top, card.right - sc(6), card.top + sc(26));
+                        let body = rc(card.left, card.top, x.left, card.bottom);
+                        draw::round(dc, card, if matches!(hot, Hit::Open(id) if id == n.id) || hot == hit { p.active } else { p.hover }, sc(8));
+                        draw::text(dc, &n.text, rc(card.left + sc(12), card.top + sc(6), card.right - sc(36), card.bottom - sc(6)), p.dim, fn_, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
                         draw::text(dc, "\u{E711}", x, if hot == hit { p.text } else { p.dim }, fx, DT_CENTER);
-                        hits.push((card, hit));
+                        hits.push((body, Hit::Open(n.id)));
+                        hits.push((x, hit));
                         y = card.bottom + sc(6);
                         left -= 1;
                     }
@@ -224,6 +227,11 @@ unsafe fn click(h: HWND, hit: Hit) {
     let host = super::host();
     match hit {
         Hit::ClearAll => (host.notes_clear)(),
+        Hit::Open(id) => {
+            if (host.notes_open)(id) {
+                super::close_all(None);
+            }
+        }
         Hit::Dismiss(id) => (host.notes_dismiss)(id),
         Hit::Tile(i) => match tiles()[i].2 {
             Some(t) => {
@@ -237,8 +245,7 @@ unsafe fn click(h: HWND, hit: Hit) {
             }
             None => {
                 super::close_all(None);
-                let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-                (host.open)(&format!(r"{pf}\rust-settings\rust-settings.exe"));
+                (host.settings)();
             }
         },
         Hit::None => {}

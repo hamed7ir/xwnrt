@@ -21,6 +21,7 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
             },
             notes: || notif::LIST.lock().ok().and_then(|l| l.clone()).map(|v| v.into_iter().map(|n| charms::Note { id: n.id, app: n.app, text: n.text }).collect()),
             notes_refresh: notif::refresh,
+            notes_open: notif::open,
             notes_dismiss: notif::dismiss,
             notes_clear: notif::clear,
             quick: |t| match t {

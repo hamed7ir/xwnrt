@@ -1096,7 +1096,10 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
             let mut v = vec![(r(w - 84, 10, w - 52, 42), Act::CalPrev), (r(w - 48, 10, w - 16, 42), Act::CalNext), (r(16, 10, w - 100, 42), Act::CalToday)];
             if let Some(list) = crate::notif::LIST.lock().unwrap().as_ref().filter(|l| !l.is_empty()) {
                 v.push((r(w - 110, CAL_H + 6, w - 16, CAL_H + 34), Act::NoteClear));
-                v.extend(list.iter().take(crate::notif::ROWS).enumerate().map(|(i, n)| (note_x(w, i as i32), Act::Note(n.id))));
+                v.extend(list.iter().take(crate::notif::ROWS).enumerate().flat_map(|(i, n)| {
+                    let top = CAL_H + 40 + 56 * i as i32;
+                    [(r(14, top, w - 46, top + 50), Act::NoteOpen(n.id)), (note_x(w, i as i32), Act::Note(n.id))]
+                }));
             }
             v
         }
@@ -1648,6 +1651,11 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             CAL.set((y, m));
         }
         Act::Note(id) => crate::notif::dismiss(id),
+        Act::NoteOpen(id) => {
+            if crate::notif::open(id) {
+                close();
+            }
+        }
         Act::NoteClear => crate::notif::clear(),
         Act::CalToday => {
             let mut t: SYSTEMTIME = zeroed();

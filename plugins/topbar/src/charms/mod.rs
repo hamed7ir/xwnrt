@@ -78,6 +78,7 @@ pub struct Host {
     /// The notifications, newest first (None: not read yet, or Windows does not let us).
     pub notes: fn() -> Option<Vec<Note>>,
     pub notes_refresh: fn(),
+    pub notes_open: fn(u32) -> bool,
     pub notes_dismiss: fn(u32),
     pub notes_clear: fn(),
     /// A quick action's state (None: not on this device).

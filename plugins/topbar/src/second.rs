@@ -154,22 +154,34 @@ fn clock_w() -> i32 {
     sc(96)
 }
 
+/// Clock plus the notification button and the gap between them.
+fn side_w() -> i32 {
+    clock_w() + sc(36)
+}
+
 unsafe fn geometry(width: i32) -> (i32, i32, i32) {
-    let n = BTNS.with_borrow(|b| b.len()) as i32;
-    let (x0, bw) = row(width, n, sc(4), sc(44), clock_w(), i18n::style::align_left());
+    let n = BTNS.with_borrow(|b| b.len()) as i32 + i32::from(i18n::touch::back_button());
+    let (x0, bw) = row(width, n, sc(4), sc(44), side_w(), i18n::style::align_left());
     (x0, bw, n)
 }
 
-/// CLOCK, a button index (0 = Start) or NONE.
+/// CLOCK, NOTES, BACK, a button index (0 = Start) or NONE.
 unsafe fn hit(w: HWND, x: i32) -> i32 {
     let mut r: RECT = zeroed();
     GetClientRect(w, &mut r);
     if x >= r.right - clock_w() {
         return CLOCK;
     }
+    if x >= r.right - side_w() {
+        return NOTES;
+    }
     let (x0, bw, n) = geometry(r.right);
     let (d, step) = (x - x0, bw + sc(4));
-    if d < 0 || d % step >= bw || d / step >= n { NONE } else { d / step }
+    if d < 0 || d % step >= bw || d / step >= n {
+        NONE
+    } else {
+        slot_key(d / step, &[], true, false, i18n::touch::back_button())
+    }
 }
 
 unsafe fn paint(hwnd: HWND) {
@@ -182,7 +194,7 @@ unsafe fn paint(hwnd: HWND) {
     let (dc, bmp) = match &canvas { Some(c) => (c.dc, null_mut()), None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, cr.right, cr.bottom)) };
     let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp) };
     SetBkMode(dc, TRANSPARENT as i32);
-    let [f_txt, f_small, _, f_bold] = bar_fonts();
+    let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
     // winrust-rt: our own blur (glass.rs): the wallpaper under this bar, else its colour
     let mut wr: RECT = zeroed();
@@ -201,9 +213,11 @@ unsafe fn paint(hwnd: HWND) {
     let hot = if HOT.get().0 == hwnd { HOT.get().1 } else { NONE };
     let fg = GetForegroundWindow();
     let (x0, bw, _) = geometry(cr.right);
+    let back = i32::from(i18n::touch::back_button());
     BTNS.with_borrow(|btns| {
         for (i, b) in btns.iter().enumerate() {
-            let x = x0 + i as i32 * (bw + sc(4));
+            let slot = i as i32 + if i > 0 { back } else { 0 };
+            let x = x0 + slot * (bw + sc(4));
             let r = RECT { left: x, top, right: x + bw, bottom: bot };
             let act = b.wins.contains(&fg);
             let att = !act && FLASH.with_borrow(|f| b.wins.iter().any(|w| f.contains(w)));
@@ -237,8 +251,18 @@ unsafe fn paint(hwnd: HWND) {
             }
         }
     });
+    if back != 0 {
+        let x = x0 + bw + sc(4); // Start is slot 0; Back is always slot 1
+        let r = RECT { left: x, top, right: x + bw, bottom: bot };
+        glow(dc, BACK, hot == BACK, r, pal().bg, pal().hover, sc(8));
+        SelectObject(dc, f_glyph);
+        text(dc, "\u{E72B}", r, if hot == BACK { pal().text } else { mix(pal().dim, pal().text, 0.5) }, DT_CENTER);
+        SelectObject(dc, f_txt);
+    }
 
     let cb = RECT { left: cr.right - clock_w(), top, right: cr.right - sc(6), bottom: bot };
+    let nb = RECT { left: cb.left - sc(36), top, right: cb.left - sc(4), bottom: bot };
+    paint_notes(dc, nb, hot, f_glyph, f_small);
     if hot == CLOCK {
         fill(dc, cb, pal().hover, sc(8));
     }
@@ -278,7 +302,9 @@ unsafe fn panel(hwnd: HWND, kind: fly::Kind) {
 unsafe fn press_button(hwnd: HWND, i: i32, msg: u32) {
     match i {
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),
+        NOTES if msg == WM_LBUTTONDOWN => charms::open(charms::Pane::Action),
         0 if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Start),
+        BACK if msg == WM_LBUTTONDOWN => keys(&[VK_BROWSER_BACK]),
         1.. => {
             let wins = BTNS.with_borrow(|b| b.get(i as usize).map(|b| b.wins.clone())).unwrap_or_default();
             let at = wins.iter().position(|&w| w == GetForegroundWindow());

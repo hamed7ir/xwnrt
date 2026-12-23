@@ -651,6 +651,14 @@ unsafe fn tip_text(h: i32) -> String {
             let n = GetDateFormatW(0x0400, 2, &t, null(), b.as_mut_ptr(), 80).max(1) as usize - 1; // DATE_LONGDATE
             String::from_utf16_lossy(&b[..n])
         }
+        NOTES => {
+            let count = notif::count();
+            if count == 0 {
+                t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知").into()
+            } else {
+                tf!("Уведомления: {count}", "Notifications: {count}", ja: "通知: {count}", pt: "Notificações: {count}", zh: "通知: {count}")
+            }
+        }
         LANG => tf!("Язык ввода: {}", "Input language: {}", ja: "入力言語: {}", pt: "Idioma de entrada: {}", zh: "输入语言：{}", layout_names(layouts().1).0),
         WIFI_I => match net() {
             Link::Wifi(q) => tf!("Wi‑Fi · сигнал {q}%", "Wi‑Fi · signal {q}%", ja: "Wi‑Fi · 信号 {q}%", pt: "Wi‑Fi · sinal {q}%", zh: "Wi‑Fi · 信号 {q}%"),
@@ -1888,6 +1896,20 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     }
 }
 
+/// The Windows notification button and its live unread count, immediately beside the clock.
+unsafe fn paint_notes(dc: HDC, rc: RECT, hot: i32, f_glyph: HFONT, f_small: HFONT) {
+    glow(dc, NOTES, hot == NOTES || charms::open_pane() == Some(charms::Pane::Action), rc, pal().bg, pal().hover, sc(8));
+    SelectObject(dc, f_glyph);
+    text(dc, "\u{E7EA}", rc, pal().text, DT_CENTER);
+    let count = notif::count();
+    if count > 0 {
+        let badge = RECT { left: rc.right - sc(19), top: rc.bottom - sc(15), right: rc.right - sc(2), bottom: rc.bottom - sc(2) };
+        fill(dc, badge, pal().accent, sc(5));
+        SelectObject(dc, f_small);
+        text(dc, &count.min(99).to_string(), badge, winrust_common::style::on_accent(), DT_CENTER | DT_NOPREFIX);
+    }
+}
+
 /// The buttons that share the row with Start and the apps, without the hidden ones (#277).
 fn lead_keys() -> &'static [i32] {
     if opt(Opt::SearchPill) != 0 && opt(Opt::NoSearch) == 0 && !vert() {
@@ -2111,6 +2133,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     if x >= l.clock.0 {
         return CLOCK;
+    }
+    if x >= l.notes.0 {
+        return NOTES;
     }
     if x >= l.power.0 {
         return power_keys().get(((x - l.power.0) / sc(32)) as usize).copied().unwrap_or(NONE);
@@ -2726,6 +2751,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     });
 
     paint_power(dc, &l, hot, f_glyph, cell);
+    paint_notes(dc, cell(l.notes.0, l.notes.1 - l.notes.0), hot, f_glyph, f_small);
     glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
     let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
@@ -2974,6 +3000,7 @@ unsafe fn paint(hwnd: HWND) {
     widgets::paint(dc, l.wid.0, top, bot);
     // system group: language on its own, then one pill for wifi + volume + battery (like Windows 11: they open one panel)
     paint_power(dc, &l, hot, f_glyph, |s, len| RECT { left: s, top, right: s + len, bottom: bot });
+    paint_notes(dc, RECT { left: l.notes.0, top, right: l.notes.1, bottom: bot }, hot, f_glyph, f_small);
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
@@ -3796,6 +3823,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
+        NOTES if left => charms::open(charms::Pane::Action),
         CLOCK => {
             // right click: like Windows 11, a menu with the date and time and notification settings (#126)
             let items = vec![
@@ -4045,9 +4073,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         ALT_UP if wp == 2 => charms::alt_close(),
         ALT_UP => charms::alt_done(wp == 1),
         TOAST => {
+            InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
             let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
             if !text.is_empty() && !fly::any_open() {
-                show_tip(text, tip_cx(&bar_layout(hwnd), CLOCK));
+                show_tip(text, tip_cx(&bar_layout(hwnd), NOTES));
                 SetTimer(hwnd, 6, 6000, None);
             }
         }
