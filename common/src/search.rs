@@ -41,9 +41,9 @@ pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
             Ok(p) => break p,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 // no rs.exe running: a fresh kit install without a reboot leaves the boot task's service down.
-                // ask the scheduled task to start it once per process, then give it a moment and try the pipe again.
-                if attempt == 0 {
-                    wake(d);
+                // Ask the scheduled task to start it once per process, and wait only after that first actual attempt.
+                // In particular, every later query must not add another 1.5 s when the service is still unavailable.
+                if attempt == 0 && wake(d) {
                     attempt += 1;
                     thread::sleep(Duration::from_millis(1500));
                     continue;
@@ -75,18 +75,20 @@ pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
 
 /// One `schtasks /Run` per drive per process: brings the boot-time indexing service back when it is
 /// down (a kit install without a reboot leaves no rs.exe running, and then Start search finds nothing).
-fn wake(d: char) {
+/// Returns false when this process already tried, so the caller does not wait for the same wake again.
+fn wake(d: char) -> bool {
     use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
     static WOKEN: AtomicU32 = AtomicU32::new(0);
     let bit = 1 << (d.to_ascii_uppercase() as u32 - 'A' as u32);
     if WOKEN.fetch_or(bit, Relaxed) & bit != 0 {
-        return; // this drive was already woken in this process
+        return false; // this drive was already woken in this process
     }
     let _ = std::process::Command::new("schtasks")
         .args(["/Run", "/TN", &format!("rs-search-{d}")])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
+    true
 }
 
 fn has_word_start(haystack: &str, needle: &str) -> bool {

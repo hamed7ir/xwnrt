@@ -299,11 +299,22 @@ unsafe fn show(h: HWND, run: bool) {
     winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     SetTimer(h, T_CARET, 530, None);
     start_anim(h);
+    winrust_common::touch::field_focus(); // the custom input is active as soon as the card opens
 }
 
 unsafe fn hide(h: HWND) {
     st(|s| s.ta = 0.0);
     start_anim(h);
+}
+
+/// The hand-drawn input's actual text area, matching draw(); result rows and blank padding do not invoke a keyboard.
+unsafe fn input_hit(h: HWND, x: i32, y: i32) -> bool {
+    let scale = st(|s| s.scale);
+    let p = |v: i32| (v as f32 * scale).round() as i32;
+    let mut r: RECT = zeroed();
+    GetClientRect(h, &mut r);
+    let mid = p(INPUT_H) / 2;
+    x >= p(58) && x < r.right - p(24) && y >= mid - p(18) && y < mid + p(18)
 }
 
 fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool) {
@@ -349,30 +360,82 @@ unsafe fn step(h: HWND) {
     }
 }
 
-// The pipe query runs on a worker thread: a service that is slow or stuck must never freeze the card
-// (Windows killed the launcher once for exactly that). Only the newest query's answer is applied.
+// The pipe query runs on one worker thread: a service that is slow or stuck must never freeze the card
+// (Windows killed the launcher once for exactly that). New text replaces the pending job instead of
+// queueing another obsolete request behind the single-threaded service; only the newest answer is applied.
 const WM_RESULTS: u32 = WM_APP + 8;
 static QUERY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static ANSWER: std::sync::Mutex<Option<(u64, Vec<String>)>> = std::sync::Mutex::new(None);
+
+struct Query {
+    seq: u64,
+    text: String,
+    hwnd: isize,
+    mods: Vec<winrust_common::mods::Mod>,
+    scripts: Vec<Option<std::sync::Arc<script::Script>>>,
+}
+
+static PENDING: std::sync::Mutex<Option<Query>> = std::sync::Mutex::new(None);
+static QUERY_READY: std::sync::Condvar = std::sync::Condvar::new();
+static QUERY_WORKER: std::sync::Once = std::sync::Once::new();
+
+fn offer_query(slot: &std::sync::Mutex<Option<Query>>, ready: &std::sync::Condvar, query: Query) {
+    *slot.lock().unwrap() = Some(query);
+    ready.notify_one();
+}
+
+fn next_query(slot: &std::sync::Mutex<Option<Query>>, ready: &std::sync::Condvar) -> Query {
+    let mut pending = slot.lock().unwrap();
+    loop {
+        if let Some(query) = pending.take() {
+            return query;
+        }
+        pending = ready.wait(pending).unwrap();
+    }
+}
+
+fn cancel_pending_query() {
+    *PENDING.lock().unwrap() = None;
+}
+
+fn query_worker() {
+    use std::sync::atomic::Ordering::SeqCst;
+    loop {
+        let Query { seq, text: q, hwnd, mods, scripts } = next_query(&PENDING, &QUERY_READY);
+        if QUERY_SEQ.load(SeqCst) != seq {
+            continue;
+        }
+        let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
+        res.extend(mods_rt::search_rows(&q, &scripts));
+        if QUERY_SEQ.load(SeqCst) != seq {
+            continue; // do not send a file request for text already replaced while instant rows were built
+        }
+        res.extend(ask(&q));
+        if QUERY_SEQ.load(SeqCst) == seq {
+            *ANSWER.lock().unwrap() = Some((seq, res));
+            unsafe { PostMessageW(hwnd as HWND, WM_RESULTS, 0, 0) };
+        }
+    }
+}
 
 unsafe fn refresh(h: HWND) {
     use std::sync::atomic::Ordering::SeqCst;
     let q = st(|s| String::from_utf16_lossy(&s.text));
     let seq = QUERY_SEQ.fetch_add(1, SeqCst) + 1;
     if q.trim().is_empty() {
+        cancel_pending_query();
         return apply_results(h, vec![]);
     }
-    let hw = h as isize;
-    let mods = st(|s| s.mods.clone());
-    let scripts: Vec<_> = st(|s| s.scripts.iter().map(|x| x.2.clone()).collect());
-    std::thread::spawn(move || {
-        let mut res = quick::answers(&q, &mods, winrust_common::proc::list);
-        res.extend(mods_rt::search_rows(&q, &scripts));
-        res.extend(ask(&q));
-        if QUERY_SEQ.load(SeqCst) == seq {
-            *ANSWER.lock().unwrap() = Some((seq, res));
-            unsafe { PostMessageW(hw as HWND, WM_RESULTS, 0, 0) };
-        }
+    let job = Query {
+        seq,
+        text: q,
+        hwnd: h as isize,
+        mods: st(|s| s.mods.clone()),
+        scripts: st(|s| s.scripts.iter().map(|x| x.2.clone()).collect()),
+    };
+    offer_query(&PENDING, &QUERY_READY, job);
+    QUERY_WORKER.call_once(|| {
+        std::thread::spawn(query_worker);
     });
 }
 
@@ -783,6 +846,7 @@ unsafe fn backspace(h: HWND, word: bool) {
 unsafe fn text_changed(h: HWND) {
     st(|s| s.all = false);
     QUERY_SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst); // any answer still in flight is for older text
+    cancel_pending_query(); // do not let the debounce delay leave an obsolete job available to the worker
     if st(|s| s.rename.is_some()) {
         // editing a file name: the results must stay put
     } else if st(|s| s.run) {
@@ -1034,6 +1098,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 Some(None) => return { close_menu(h); 0 },
                 None => {}
             }
+            if input_hit(h, (lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) {
+                winrust_common::touch::field_focus();
+                return 0;
+            }
             if let Some(i) = row_at(((lp >> 16) & 0xffff) as i16 as i32) {
                 st(|s| s.sel = i);
                 open(h, false);
@@ -1271,6 +1339,7 @@ unsafe fn begin_rename(h: HWND, p: &str) {
         s.all = false;
         s.caret = true;
     });
+    winrust_common::touch::field_focus();
     InvalidateRect(h, null(), 0);
 }
 
@@ -2193,5 +2262,17 @@ mod tests {
         assert_eq!(size_text(512), "512 B");
         assert_eq!(size_text(1536), "1.5 KB");
         assert_eq!(size_text(5 * 1_048_576), "5.0 MB");
+    }
+
+    #[test]
+    fn newest_pending_query_replaces_older_text() {
+        let slot = std::sync::Mutex::new(None);
+        let ready = std::sync::Condvar::new();
+        let query = |seq, text: &str| Query { seq, text: text.into(), hwnd: 0, mods: vec![], scripts: vec![] };
+        offer_query(&slot, &ready, query(1, "n"));
+        offer_query(&slot, &ready, query(2, "notepad"));
+        let next = next_query(&slot, &ready);
+        assert_eq!((next.seq, next.text.as_str()), (2, "notepad"));
+        assert!(slot.lock().unwrap().is_none(), "the superseded query was not left queued");
     }
 }
