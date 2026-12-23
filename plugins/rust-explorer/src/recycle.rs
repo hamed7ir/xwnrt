@@ -489,6 +489,7 @@ unsafe fn style_edit(edit: HWND) {
 
 /// Esc clears the search, Down / Enter go to the list.
 unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_SETFOCUS { winrust_common::touch::field_focus(); }
     if m == WM_KEYDOWN {
         match wp as u32 {
             0x1B => { SetWindowTextW(h, w("").as_ptr()); return 0; }

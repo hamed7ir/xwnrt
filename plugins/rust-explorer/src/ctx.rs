@@ -35,6 +35,16 @@ const DISPLAY: u32 = 0x9021;
 const PERSONALIZE: u32 = 0x9022;
 const NEW_FOLDER: u32 = 0x9023;
 const ITEM_BOXES: u32 = 0x9024;
+const VIEW_LARGE: u32 = 0x9030;
+const VIEW_MEDIUM: u32 = 0x9031;
+const VIEW_SMALL: u32 = 0x9032;
+const AUTO_ARRANGE: u32 = 0x9033;
+const ALIGN_GRID: u32 = 0x9034;
+const SHOW_ICONS: u32 = 0x9035;
+const SORT_NAME: u32 = 0x9036;
+const SORT_TYPE: u32 = 0x9037;
+const SORT_SIZE: u32 = 0x9038;
+const SORT_MODIFIED: u32 = 0x9039;
 const NEW_KIND: u32 = 0xA000; // + the type's place in newmenu::kinds()
 
 fn shift() -> bool {
@@ -289,9 +299,27 @@ pub unsafe fn bg_menu(h: HWND) {
     let mut m = Menu::new();
     if desk() { m.scroll_only(); }
 
-    // Explorer supplies the other native desktop commands below; Refresh always stays available as our own row.
     if native_menu::mode() {
-        m.item(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).hint("F5");
+        use native_menu::{DesktopIconSize as Size, DesktopSort};
+        let state = native_menu::view_state().unwrap_or_default();
+        let mut view = Menu::new();
+        view.item(VIEW_LARGE, "\u{E8B9}", t!("Крупные значки", "Large icons", ja: "大アイコン", pt: "Ícones grandes", zh: "大图标")).radio(state.icon_size == Size::Large);
+        view.item(VIEW_MEDIUM, "\u{E8A9}", t!("Средние значки", "Medium icons", ja: "中アイコン", pt: "Ícones médios", zh: "中等图标")).radio(state.icon_size == Size::Medium);
+        view.item(VIEW_SMALL, "\u{E8FD}", t!("Мелкие значки", "Small icons", ja: "小アイコン", pt: "Ícones pequenos", zh: "小图标")).radio(state.icon_size == Size::Small);
+        view.sep();
+        view.item(AUTO_ARRANGE, "\u{E8B7}", t!("Упорядочить значки автоматически", "Auto arrange icons", ja: "アイコンを自動的に整列", pt: "Organizar ícones automaticamente", zh: "自动排列图标")).checked(state.auto_arrange);
+        view.item(ALIGN_GRID, "\u{E80A}", t!("Выровнять значки по сетке", "Align icons to grid", ja: "アイコンを等間隔に整列", pt: "Alinhar ícones à grade", zh: "将图标与网格对齐")).checked(state.align_to_grid);
+        view.sep();
+        view.item(SHOW_ICONS, "\u{E7B3}", t!("Отображать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンの表示", pt: "Mostrar ícones da área de trabalho", zh: "显示桌面图标")).checked(state.show_icons);
+        m.quick_submenu("\u{E8A9}", t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"), view);
+
+        let mut sort = Menu::new();
+        sort.item(SORT_NAME, "\u{E8D2}", t!("Имя", "Name", ja: "名前", pt: "Nome", zh: "名称")).radio(state.sort == Some(DesktopSort::Name));
+        sort.item(SORT_TYPE, "\u{E7C3}", t!("Тип", "Type", ja: "種類", pt: "Tipo", zh: "类型")).radio(state.sort == Some(DesktopSort::Type));
+        sort.item(SORT_SIZE, "\u{E9D9}", t!("Размер", "Size", ja: "サイズ", pt: "Tamanho", zh: "大小")).radio(state.sort == Some(DesktopSort::Size));
+        sort.item(SORT_MODIFIED, "\u{E787}", t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期")).radio(state.sort == Some(DesktopSort::Modified));
+        m.quick_submenu("\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"), sort);
+        m.quick(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新"));
         m.sep();
     } else {
     let mut view = Menu::new();
@@ -358,20 +386,22 @@ pub unsafe fn bg_menu(h: HWND) {
     if console_dir(&dir) { m.item(MENU_PS, "\u{E756}", t!("Открыть PowerShell здесь", "Open PowerShell here", ja: "ここで PowerShell を開く", pt: "Abrir PowerShell aqui", zh: "在此处打开 PowerShell")); }
     if console_dir(&dir) && wt().is_some() { m.item(18, "\u{E756}", term_label()); }
     if console_dir(&dir) && code().is_some() { m.item(19, "\u{E943}", code_label()); }
-    // the shell's own rows for this folder: the apps' "... here" entries. Its New, Paste, View... are ours above
+    // The shell's own rows for this folder: the apps' "... here" entries. Its New, Paste, View... are ours above.
+    // Explorer's desktop must be asked through its active view: the physical Desktop folder has a different menu.
     if real {
-        if let Some(s) = Shell::background(h, &dir) {
+        let shell = if native_menu::mode() { native_menu::shell_background(h, &dir) } else { Shell::background(h, &dir) };
+        if let Some(s) = shell {
             m.shell(s);
-            // On Explorer's desktop, its View / Sort commands run inside our themed menu instead.
-            let hide = if native_menu::mode() {
-                vec!["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "customize"]
-            } else {
-                vec!["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "view", "arrange", "groupby", "customize"]
-            };
+            let mut hide = vec!["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "view", "arrange", "sortby", "customize"];
+            if !native_menu::mode() { hide.push("groupby"); }
             m.hide_verbs(&hide);
-            // The shell's New submenu has no verb on some Windows builds; its localized label is the remaining stable key.
+            // Built-in submenus have no verb on some Windows builds; their localized labels are the remaining stable keys.
             for label in ["Создать", "New", "新規作成", "Novo", "新建"] {
                 m.hide_label(label);
+            }
+            if native_menu::mode() {
+                m.hide_label(t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"));
+                m.hide_label(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"));
             }
         }
     }
@@ -416,6 +446,28 @@ pub unsafe fn bg_menu(h: HWND) {
     };
     match id {
         4 if native_menu::mode() => return native_menu::refresh(),
+        VIEW_LARGE | VIEW_MEDIUM | VIEW_SMALL => {
+            use native_menu::DesktopIconSize as Size;
+            let size = match id { VIEW_LARGE => Size::Large, VIEW_MEDIUM => Size::Medium, _ => Size::Small };
+            return native_menu::set_icon_size(size);
+        }
+        AUTO_ARRANGE => {
+            let on = native_menu::view_state().unwrap_or_default().auto_arrange;
+            return native_menu::set_auto_arrange(!on);
+        }
+        ALIGN_GRID => {
+            let on = native_menu::view_state().unwrap_or_default().align_to_grid;
+            return native_menu::set_align_to_grid(!on);
+        }
+        SHOW_ICONS => {
+            let show = native_menu::view_state().unwrap_or_default().show_icons;
+            return native_menu::set_show_icons(!show);
+        }
+        SORT_NAME | SORT_TYPE | SORT_SIZE | SORT_MODIFIED => {
+            use native_menu::DesktopSort as Sort;
+            let sort = match id { SORT_NAME => Sort::Name, SORT_TYPE => Sort::Type, SORT_SIZE => Sort::Size, _ => Sort::Modified };
+            return native_menu::sort_desktop(sort);
+        }
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
         DETAILS | THUMBNAILS => { if (id == THUMBNAILS) != THUMBS.load(Relaxed) { toggle_view(h); } return; }
         ITEM_BOXES => {

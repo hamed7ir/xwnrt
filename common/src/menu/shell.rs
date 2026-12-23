@@ -70,6 +70,24 @@ struct Cm3Vt {
     handle_menu_msg2: unsafe extern "system" fn(Raw, u32, WPARAM, LPARAM, *mut LRESULT) -> HRESULT,
 }
 
+#[repr(C)]
+struct ViewVt {
+    unk: UnkVt,
+    get_window: usize,
+    context_sensitive_help: usize,
+    translate_accelerator: usize,
+    enable_modeless: usize,
+    ui_activate: usize,
+    refresh: usize,
+    create_view_window: usize,
+    destroy_view_window: usize,
+    get_current_info: usize,
+    add_property_sheet_pages: usize,
+    save_view_state: usize,
+    select_item: usize,
+    get_item_object: unsafe extern "system" fn(Raw, i32, *const GUID, *mut Raw) -> HRESULT,
+}
+
 /// One owned COM reference.
 struct Com(Raw);
 
@@ -180,6 +198,21 @@ impl Shell {
             }
             Self::query(Com(cm), wide(&dir.to_string_lossy()))
         }
+    }
+
+    /// The background menu of an already active shell view. Unlike `background`, this asks the view itself,
+    /// which matters on Explorer's desktop: its menu is not the menu of the user's physical Desktop directory.
+    ///
+    /// # Safety
+    /// `view` must be a valid `IShellView` pointer on this COM apartment's thread.
+    pub unsafe fn background_view(_owner: HWND, view: Raw, dir: &Path) -> Option<Shell> {
+        if view.is_null() {
+            return None;
+        }
+        CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
+        let mut cm = null_mut();
+        let hr = ((**(view as *const *const ViewVt)).get_item_object)(view, SVGIO_BACKGROUND, &IID_ICONTEXTMENU, &mut cm);
+        (hr >= 0 && !cm.is_null()).then(|| Self::query(Com(cm), wide(&dir.to_string_lossy()))).flatten()
     }
 
     unsafe fn query(cm: Com, dir: Vec<u16>) -> Option<Shell> {

@@ -145,6 +145,11 @@ impl Menu {
         self.item(id, glyph, label).quick = true;
     }
 
+    /// A tiled action that opens `sub`, with the same mouse, touch and keyboard behavior as a regular submenu.
+    pub fn quick_submenu(&mut self, glyph: &'static str, label: &str, sub: Menu) {
+        self.submenu(glyph, label, sub).quick = true;
+    }
+
     pub fn scroll_only(&mut self) {
         self.scroll_only = true;
     }
@@ -512,6 +517,7 @@ struct Level {
     rows: Vec<Row>,
     ys: Vec<(i32, i32)>, // each row's top / bottom in content pixels
     content_h: i32,
+    scrolling: bool,
     w: i32,
     h: i32,
     x: i32,
@@ -530,7 +536,7 @@ struct Level {
 
 impl Level {
     fn scrolls(&self) -> bool {
-        self.content_h > self.h
+        self.scrolling
     }
 }
 
@@ -881,6 +887,22 @@ pub fn track(owner: HWND, m: HMENU, x: i32, y: i32) -> u32 {
 
 // ---------------------------------------------------------------- levels
 
+/// Fits content into a popup. A scrolling level replaces the ordinary outer padding with its arrow bands: otherwise the
+/// first row starts one extra PAD below the top arrow and the popup grows by two invisible padding strips.
+/// Returns the adjusted row positions, actual content height, window height and whether the level scrolls.
+fn fit_level(mut ys: Vec<(i32, i32)>, content_h: i32, max_h: i32, pad: i32, arrow: i32) -> (Vec<(i32, i32)>, i32, i32, bool) {
+    if content_h <= max_h {
+        return (ys, content_h, content_h, false);
+    }
+    for (top, bottom) in &mut ys {
+        *top -= pad;
+        *bottom -= pad;
+    }
+    let content_h = (content_h - 2 * pad).max(0);
+    let h = (content_h + 2 * arrow).min(max_h);
+    (ys, content_h, h, true)
+}
+
 /// Opens a popup with `rows` at `pt` (the root) or next to row `from` of the last level (a submenu).
 unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, light_first: bool) {
     // winrust-rt: the menus' own glass switch, in whatever program the menu opens (not around the whole menu loop: the
@@ -907,7 +929,7 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
         } else {
             (rows, ys, content_h, width)
         };
-        let h = content_h.min(max_h);
+        let (ys, content_h, h, scrolling) = fit_level(ys, content_h, max_h, s.sc(PAD), s.sc(ARROW));
         let (x, y) = match from {
             None => {
                 let x = if pt.x + width > mon.right { (pt.x - width).max(mon.left) } else { pt.x };
@@ -955,7 +977,7 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
         } else {
             crate::glass::popup(hwnd, pal().bg)
         };
-        s.levels.push(Level { hwnd, rows, ys, content_h, w: width, h, x, y, scroll: 0, hot, from: from.map_or(0, |f| f.0), shell_menu, reread_until: now() + REREAD_MS, sig, dwm_round, own, repaint_until });
+        s.levels.push(Level { hwnd, rows, ys, content_h, scrolling, w: width, h, x, y, scroll: 0, hot, from: from.map_or(0, |f| f.0), shell_menu, reread_until: now() + REREAD_MS, sig, dwm_round, own, repaint_until });
         hwnd
     });
     if !hwnd.is_null() {
@@ -1622,13 +1644,14 @@ unsafe fn reread(li: usize) {
         let (ys, content_h, width) = layout(s, &rows);
         let mon = s.mon;
         let max_h = s.max_h();
-        let h = content_h.min(max_h);
+        let (ys, content_h, h, scrolling) = fit_level(ys, content_h, max_h, s.sc(PAD), s.sc(ARROW));
         let corner = s.corner();
         let lv = &mut s.levels[li];
         lv.sig = menu_sig(hm);
         lv.rows = rows;
         lv.ys = ys;
         lv.content_h = content_h;
+        lv.scrolling = scrolling;
         lv.hot = None;
         lv.scroll = 0;
         let x = if lv.x + width > mon.right { (mon.right - width).max(mon.left) } else { lv.x };
@@ -2032,5 +2055,41 @@ unsafe fn row(s: &Session, lv: &Level, i: usize, r: &Row, dc: HDC, rc: RECT) {
                 dot(dc, (mark.left + mark.right) / 2, cy, sc(7), if r.disabled { off } else { p.accent });
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolling_replaces_outer_padding_with_the_arrow_bands() {
+        let rows = vec![(6, 40), (40, 74), (74, 108)];
+        let (ys, content, h, scrolls) = fit_level(rows.clone(), 114, 90, 6, 22);
+        assert!(scrolls);
+        assert_eq!(content, 102);
+        assert_eq!(h, 90);
+        assert_eq!(ys, vec![(0, 34), (34, 68), (68, 102)]);
+        assert_eq!(content - (h - 2 * 22), 56); // the last row aligns with the bottom arrow at full scroll
+
+        let (ys, content, h, scrolls) = fit_level(rows, 80, 90, 6, 22);
+        assert!(!scrolls);
+        assert_eq!((content, h), (80, 80));
+        assert_eq!(ys[0], (6, 40)); // a fitting menu keeps its ordinary padding
+    }
+
+    #[test]
+    fn tiled_submenus_keep_their_rows_and_action() {
+        let mut sub = Menu::new();
+        sub.item(42, "", "Command");
+        let mut menu = Menu::new();
+        menu.quick_submenu("", "More", sub);
+        let rows = our_rows(&menu, None, &Filters { verbs: vec![], labels: vec![] });
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].kind == Kind::Quick);
+        assert!(rows[0].act == Act::None);
+        let Sub::Ours(sub) = &rows[0].sub else { panic!("tile lost its submenu") };
+        assert_eq!(sub.len(), 1);
+        assert!(sub[0].act == Act::Ours(42));
     }
 }

@@ -3,7 +3,17 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use std::{cell::Cell, io::Write, ptr::null_mut, sync::atomic::{AtomicBool, AtomicUsize}};
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId};
+use windows::{
+    core::Interface,
+    Win32::{
+        Foundation::PROPERTYKEY,
+        System::{Com::{CLSCTX_ALL, CoCreateInstance, IServiceProvider}, Variant::{VARIANT, VT_I4}},
+        UI::{
+            Accessibility::{CUIAutomation, IUIAutomation, IUIAutomationLegacyIAccessiblePattern, IUIAutomationSelectionItemPattern, UIA_LegacyIAccessiblePatternId, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId},
+            Shell::{CSIDL_DESKTOP, FVM_ICON, FVM_SMALLICON, FWF_AUTOARRANGE, FWF_NOICONS, FWF_SNAPTOGRID, IFolderView2, IShellBrowser, IShellView, IShellWindows, SORTCOLUMN, SORT_ASCENDING, SWC_DESKTOP, SWFO_NEEDDISPATCH, SID_STopLevelBrowser, ShellWindows},
+        },
+    },
+};
 use windows_sys::Win32::{System::Threading::CreateMutexW, UI::Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT}};
 
 const OPEN: u32 = WM_APP + 70;
@@ -255,6 +265,144 @@ fn def_view() -> HWND {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopIconSize { Small, Medium, Large }
+
+impl DesktopIconSize {
+    fn parameters(self) -> (i32, i32) {
+        let pixels = match self {
+            Self::Small => 32,
+            Self::Medium => 48,
+            Self::Large => 96,
+        };
+        (FVM_ICON.0, pixels)
+    }
+
+    fn from_parameters(mode: i32, pixels: i32) -> Self {
+        if mode == FVM_SMALLICON.0 || pixels <= 32 {
+            Self::Small
+        } else if pixels >= 72 {
+            Self::Large
+        } else {
+            Self::Medium
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopSort { Name, Type, Size, Modified }
+
+impl DesktopSort {
+    fn key(self) -> PROPERTYKEY {
+        let pid = match self {
+            Self::Name => 10,       // PKEY_ItemNameDisplay
+            Self::Type => 4,        // PKEY_ItemTypeText
+            Self::Size => 12,       // PKEY_Size
+            Self::Modified => 14,   // PKEY_DateModified
+        };
+        PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid }
+    }
+
+    fn from_key(key: &PROPERTYKEY) -> Option<Self> {
+        [Self::Name, Self::Type, Self::Size, Self::Modified].into_iter().find(|sort| sort.key() == *key)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DesktopViewState {
+    pub icon_size: DesktopIconSize,
+    pub auto_arrange: bool,
+    pub align_to_grid: bool,
+    pub show_icons: bool,
+    pub sort: Option<DesktopSort>,
+}
+
+impl Default for DesktopViewState {
+    fn default() -> Self {
+        Self { icon_size: DesktopIconSize::Medium, auto_arrange: false, align_to_grid: false, show_icons: true, sort: None }
+    }
+}
+
+/// Explorer's live desktop view and its folder-view interface (the standard FindWindowSW desktop recipe).
+fn desktop_parts() -> Option<(IShellView, IFolderView2)> {
+    unsafe {
+        let windows: IShellWindows = CoCreateInstance(&ShellWindows, None, CLSCTX_ALL).ok()?;
+        let mut location = VARIANT::default();
+        (*location.Anonymous.Anonymous).vt = VT_I4;
+        (*location.Anonymous.Anonymous).Anonymous.lVal = CSIDL_DESKTOP as i32;
+        let root = VARIANT::default();
+        let mut hwnd = 0;
+        let dispatch = windows.FindWindowSW(&location, &root, SWC_DESKTOP, &mut hwnd, SWFO_NEEDDISPATCH).ok()?;
+        let provider = dispatch.cast::<IServiceProvider>().ok()?;
+        let browser: IShellBrowser = provider.QueryService(&SID_STopLevelBrowser).ok()?;
+        let view = browser.QueryActiveShellView().ok()?;
+        let folder = view.cast::<IFolderView2>().ok()?;
+        Some((view, folder))
+    }
+}
+
+/// The real desktop's background menu, including installed shell extensions.
+pub fn shell_background(owner: HWND, dir: &Path) -> Option<winrust_common::menu::Shell> {
+    let (view, _) = desktop_parts()?;
+    unsafe { winrust_common::menu::Shell::background_view(owner, view.as_raw() as _, dir) }
+}
+
+pub fn view_state() -> Option<DesktopViewState> {
+    unsafe {
+        let (_, folder) = desktop_parts()?;
+        let (mut mode, mut pixels) = (FVM_ICON, 32);
+        folder.GetViewModeAndIconSize(&mut mode, &mut pixels).ok()?;
+        let flags = folder.GetCurrentFolderFlags().ok()?;
+        let icon_size = DesktopIconSize::from_parameters(mode.0, pixels);
+        let sort = folder.GetSortColumnCount().ok().filter(|count| *count > 0).and_then(|count| {
+            let mut columns = vec![SORTCOLUMN::default(); count.clamp(1, 16) as usize];
+            folder.GetSortColumns(&mut columns).ok()?;
+            columns.first().and_then(|column| DesktopSort::from_key(&column.propkey))
+        });
+        Some(DesktopViewState {
+            icon_size,
+            auto_arrange: flags & FWF_AUTOARRANGE.0 as u32 != 0,
+            align_to_grid: flags & FWF_SNAPTOGRID.0 as u32 != 0,
+            show_icons: flags & FWF_NOICONS.0 as u32 == 0,
+            sort,
+        })
+    }
+}
+
+pub fn set_icon_size(size: DesktopIconSize) {
+    let (mode, pixels) = size.parameters();
+    let result = desktop_parts().and_then(|(_, folder)| unsafe { folder.SetViewModeAndIconSize(windows::Win32::UI::Shell::FOLDERVIEWMODE(mode), pixels).ok() });
+    log(&format!("desktop menu: set icon size {size:?} succeeded={}", result.is_some()));
+}
+
+fn set_flag(mask: u32, on: bool) -> bool {
+    unsafe {
+        let Some((_, folder)) = desktop_parts() else { return false };
+        folder.SetCurrentFolderFlags(mask, if on { mask } else { 0 }).is_ok()
+    }
+}
+
+pub fn set_auto_arrange(on: bool) {
+    let ok = set_flag(FWF_AUTOARRANGE.0 as u32, on);
+    log(&format!("desktop menu: auto arrange={on} succeeded={ok}"));
+}
+
+pub fn set_align_to_grid(on: bool) {
+    let ok = set_flag(FWF_SNAPTOGRID.0 as u32, on);
+    log(&format!("desktop menu: align to grid={on} succeeded={ok}"));
+}
+
+pub fn set_show_icons(show: bool) {
+    let ok = set_flag(FWF_NOICONS.0 as u32, !show);
+    log(&format!("desktop menu: show icons={show} succeeded={ok}"));
+}
+
+pub fn sort_desktop(sort: DesktopSort) {
+    let column = SORTCOLUMN { propkey: sort.key(), direction: SORT_ASCENDING };
+    let result = desktop_parts().and_then(|(_, folder)| unsafe { folder.SetSortColumns(&[column]).ok() });
+    log(&format!("desktop menu: sort {sort:?} succeeded={}", result.is_some()));
+}
+
 pub fn refresh() {
     let view = def_view();
     if view.is_null() {
@@ -291,5 +439,29 @@ pub fn run() {
             DispatchMessageW(&msg);
         }
         CloseHandle(mutex);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_icon_sizes_match_the_shell_view_commands() {
+        for (size, pixels) in [(DesktopIconSize::Small, 32), (DesktopIconSize::Medium, 48), (DesktopIconSize::Large, 96)] {
+            assert_eq!(size.parameters(), (FVM_ICON.0, pixels));
+            assert_eq!(DesktopIconSize::from_parameters(FVM_ICON.0, pixels), size);
+        }
+        assert_eq!(DesktopIconSize::from_parameters(FVM_SMALLICON.0, 16), DesktopIconSize::Small);
+        assert_eq!(DesktopIconSize::from_parameters(FVM_ICON.0, 128), DesktopIconSize::Large);
+    }
+
+    #[test]
+    fn desktop_sort_properties_round_trip() {
+        for sort in [DesktopSort::Name, DesktopSort::Type, DesktopSort::Size, DesktopSort::Modified] {
+            assert_eq!(DesktopSort::from_key(&sort.key()), Some(sort));
+        }
+        let unknown = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 999 };
+        assert_eq!(DesktopSort::from_key(&unknown), None);
     }
 }
