@@ -1366,12 +1366,15 @@ unsafe fn anim_step(hw: HWND) {
     }
 }
 
-/// winrust-rt: `--preview start:... --view all --query pa --power --focus 3 --act 2` (server tests): puts the Start that
+/// winrust-rt: `--preview start:... --view all --query pa --power --personalize --focus 3 --act 2` (server tests): puts the Start that
 /// just opened in that state, so each view can be pictured.
 pub fn preview_state(args: &[String]) {
     let val = |k: &str| args.iter().skip_while(|a| a.as_str() != k).nth(1).cloned();
     if val("--view").as_deref() == Some("all") {
         start::set_view(start::View::AllApps);
+    }
+    if args.iter().any(|a| a == "--personalize") {
+        unsafe { start::personalize() };
     }
     if let Some(n) = val("--act").and_then(|s| s.parse::<u16>().ok()) {
         unsafe { start::model_act(n) };

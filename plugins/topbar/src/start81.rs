@@ -277,9 +277,39 @@ pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
     false
 }
 
+/// An offscreen-only desktop sample. It draws recognizable horizontal bands and a window without reading the server's
+/// screen, so release pictures exercise the real cover-crop path while keeping the host desktop out of the image.
+unsafe fn preview_desktop() -> (isize, i32, i32) {
+    let (w, h) = (960, 540);
+    let scr = GetDC(null_mut());
+    let mem = CreateCompatibleDC(scr);
+    let bmp = CreateCompatibleBitmap(scr, w, h);
+    ReleaseDC(null_mut(), scr);
+    if mem.is_null() || bmp.is_null() {
+        if !mem.is_null() { DeleteDC(mem); }
+        if !bmp.is_null() { DeleteObject(bmp as _); }
+        return (0, 0, 0);
+    }
+    let old = SelectObject(mem, bmp);
+    for i in 0..12 {
+        let color = if i % 2 == 0 { 0x0080_5020 } else { 0x00A0_6030 };
+        fill(mem, RECT { left: 0, top: i * h / 12, right: w, bottom: (i + 1) * h / 12 }, color, 0);
+    }
+    fill(mem, RECT { left: 190, top: 70, right: 790, bottom: 480 }, 0x0020_2018, 0);
+    fill(mem, RECT { left: 200, top: 60, right: 780, bottom: 105 }, 0x00D7_7800, 0);
+    fill(mem, RECT { left: 200, top: 105, right: 780, bottom: 465 }, 0x00F0_F0F0, 0);
+    fill(mem, RECT { left: 225, top: 135, right: 350, bottom: 430 }, 0x00D0_D0D0, 0);
+    for i in 0..5 {
+        fill(mem, RECT { left: 385, top: 150 + i * 48, right: 730, bottom: 166 + i * 48 }, 0x0080_8080, 0);
+    }
+    SelectObject(mem, old);
+    DeleteDC(mem);
+    (bmp as isize, w, h)
+}
+
 unsafe fn capture_desktop() -> (isize, i32, i32) {
     if PREVIEW_SCREEN.load(Relaxed) != 0 {
-        return (0, 0, 0); // server renders must never capture the live desktop
+        return preview_desktop();
     }
     let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     if w <= 0 || h <= 0 {
