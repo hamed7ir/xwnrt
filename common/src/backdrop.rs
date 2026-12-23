@@ -83,7 +83,9 @@ pub unsafe fn paint_at(id: isize, screen: RECT, dc: HDC, part: RECT, x: i32, y: 
     // WinRust's live blur: a new capture (live_capture, live_pin) moves its generation on, which is in the key; while the
     // window is dragged or sized the copy it has stays (it is captured again when the move ends, `live_capture`)
     let keep_old = key.kind == crate::glass::Glass::Live && in_move_size();
-    let have = COPIES.with_borrow(|m| m.get(&id).filter(|(k, _)| keep_old || *k == key).map(|(_, b)| *b));
+    let have = COPIES.with_borrow(|m| m.get(&id).filter(|(k, _)| {
+        *k == key || (keep_old && k.screen.2 - k.screen.0 == w && k.screen.3 - k.screen.1 == h)
+    }).map(|(_, b)| *b));
     let bmp = match have {
         Some(b) => b,
         None => {

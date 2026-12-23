@@ -148,7 +148,7 @@ impl Part {
             Part::Taskbar => crate::t!("Панель задач", "Taskbar", ja: "タスク バー", pt: "Barra de tarefas", zh: "任务栏"),
             Part::Panels => crate::t!("Пуск и панели", "Start and panels", ja: "スタートとパネル", pt: "Iniciar e painéis", zh: "开始菜单和面板"),
             Part::Menus => crate::t!("Меню", "Menus", ja: "メニュー", pt: "Menus", zh: "菜单"),
-            Part::Explorer => crate::t!("Проводник", "File Explorer", ja: "エクスプローラー", pt: "Explorador de Arquivos", zh: "文件资源管理器"),
+            Part::Explorer => crate::t!("Проводник и выбор файлов", "File Explorer and file picker", ja: "エクスプローラーとファイル選択", pt: "Explorador e seletor de arquivos", zh: "文件资源管理器和文件选择器"),
             Part::Settings => crate::t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置"),
             Part::TaskManager => crate::t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"),
             Part::Photos => crate::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "照片查看器"),
@@ -623,13 +623,18 @@ unsafe fn accent(hwnd: HWND, state: i32, flags: i32, color: u32) {
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     let m = GetModuleHandleW(wide("user32.dll").as_ptr());
     if m.is_null() {
+        crate::trace::log("settings", "accent user32 module missing");
         return;
     }
-    let Some(f) = GetProcAddress(m, b"SetWindowCompositionAttribute\0".as_ptr()) else { return };
+    let Some(f) = GetProcAddress(m, b"SetWindowCompositionAttribute\0".as_ptr()) else {
+        crate::trace::log("settings", "accent SetWindowCompositionAttribute missing");
+        return;
+    };
     let f: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
     let mut p = Policy { state, flags, color, anim: 0 };
     let mut d = Data { attr: 19, data: (&mut p as *mut Policy).cast(), size: size_of::<Policy>() };
-    f(hwnd, &mut d);
+    let result = f(hwnd, &mut d);
+    crate::trace::log("settings", &format!("accent hwnd=0x{:x} state={state} flags={flags} color=0x{color:08x} result={result} error={}", hwnd as isize, windows_sys::Win32::Foundation::GetLastError()));
 }
 
 // ---------------------------------------------------------------- per-pixel glass: solid text over see-through glass
@@ -720,6 +725,11 @@ impl Canvas {
                 *p = 0xFF00_0000 | rgb;
             }
         }
+        if crate::trace::enabled("settings") {
+            let y = 10.min(self.h.saturating_sub(1)).max(0);
+            let samples = [8.min(self.w.saturating_sub(1)).max(0), self.w / 2, (self.w - 9).max(0)].map(|x| unsafe { *self.bits.add((y * self.w + x) as usize) });
+            crate::trace::log("settings", &format!("canvas matte size={}x{} alpha={a} samples={samples:08x?}", self.w, self.h));
+        }
         self.snap = snap; // its buffer is kept for the next paint
     }
 }
@@ -779,7 +789,8 @@ pub unsafe fn present(wdc: windows_sys::Win32::Graphics::Gdi::HDC, c: &mut Canva
             *p = ((v >> 24) * f / 255) << 24 | ((v >> 16 & 255) * f / 255) << 16 | ((v >> 8 & 255) * f / 255) << 8 | (v & 255) * f / 255;
         }
     }
-    BitBlt(wdc, 0, 0, c.w, c.h, c.dc, 0, 0, SRCCOPY); // a 32-bpp copy keeps the alpha: DWM composes it per pixel
+    let result = BitBlt(wdc, 0, 0, c.w, c.h, c.dc, 0, 0, SRCCOPY); // a 32-bpp copy keeps the alpha: DWM composes it per pixel
+    crate::trace::log("settings", &format!("present BitBlt size={}x{} result={result} error={}", c.w, c.h, windows_sys::Win32::Foundation::GetLastError()));
 }
 
 /// Per-pixel mode: the window is a normal (not layered) window whose whole client area is DWM's extended frame, so DWM
@@ -821,11 +832,15 @@ unsafe fn extend_frame4(hwnd: HWND, m: [i32; 4]) {
     use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
     let dll = LoadLibraryW(wide("dwmapi.dll").as_ptr());
     if dll.is_null() {
+        crate::trace::log("settings", "extend-frame dwmapi missing");
         return;
     }
     if let Some(f) = GetProcAddress(dll, b"DwmExtendFrameIntoClientArea\0".as_ptr()) {
         let f: unsafe extern "system" fn(HWND, *const Margins) -> i32 = std::mem::transmute(f);
-        f(hwnd, &Margins { l: m[0], r: m[2], t: m[1], b: m[3] });
+        let result = f(hwnd, &Margins { l: m[0], r: m[2], t: m[1], b: m[3] });
+        crate::trace::log("settings", &format!("extend-frame hwnd=0x{:x} margins={m:?} hr=0x{:08x} error={}", hwnd as isize, result as u32, windows_sys::Win32::Foundation::GetLastError()));
+    } else {
+        crate::trace::log("settings", "extend-frame export missing");
     }
 }
 

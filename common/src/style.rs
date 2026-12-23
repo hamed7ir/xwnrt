@@ -16,9 +16,10 @@ pub enum Style {
     Ruby,     // deep ruby, a smooth glossy gradient
     Win98,    // BETA: classic grey, navy accent, square corners, Tahoma
     Win7,     // BETA: Aero-like glass blue
+    Violet,   // Aero-like glass purple; a separate theme, not a recolour of Windows 7
 }
 
-pub const ALL: [Style; 8] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7];
+pub const ALL: [Style; 9] = [Style::Normal, Style::Terminal, Style::Dock, Style::Tiling, Style::Road, Style::Ruby, Style::Win98, Style::Win7, Style::Violet];
 
 impl Style {
     pub fn name(self) -> &'static str {
@@ -31,11 +32,12 @@ impl Style {
             Style::Ruby => "ruby",
             Style::Win98 => "win98",
             Style::Win7 => "win7",
+            Style::Violet => "violet",
         }
     }
-    /// Unknown or empty text (no file yet, a hand edit) is the normal style.
+    /// Unknown or empty text (no file yet, a hand edit) is Violet, the fresh default.
     pub fn parse(s: &str) -> Style {
-        ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Style::Normal)
+        ALL.into_iter().find(|v| v.name().eq_ignore_ascii_case(s.trim())).unwrap_or(Style::Violet)
     }
     /// Square corners everywhere.
     // only the terminal keeps the monospace, square look; tiling uses the same sans and rounded shapes as the rest
@@ -458,7 +460,7 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
 }
 
 /// In the order of `ALL`. Neutral, low-contrast surfaces and one restrained accent (the look of macOS / modern fintech apps).
-pub const PALS: [Pal; 8] = [
+pub const PALS: [Pal; 9] = [
     // normal: graphite with the Apple system blue
     Pal { bg: rgb(22, 22, 24), line: rgb(46, 46, 50), hover: rgb(36, 36, 40), active: rgb(44, 44, 49), accent: rgb(10, 132, 255), text: rgb(245, 245, 247), dim: rgb(142, 142, 147) },
     // terminal: green on black
@@ -475,6 +477,8 @@ pub const PALS: [Pal; 8] = [
     Pal { bg: rgb(192, 192, 192), line: rgb(128, 128, 128), hover: rgb(212, 208, 200), active: rgb(160, 160, 160), accent: rgb(0, 0, 128), text: rgb(0, 0, 0), dim: rgb(64, 64, 64) },
     // win7: Aero glass blue
     Pal { bg: rgb(31, 58, 96), line: rgb(72, 108, 154), hover: rgb(58, 92, 138), active: rgb(74, 112, 160), accent: rgb(120, 190, 255), text: rgb(255, 255, 255), dim: rgb(176, 198, 226) },
+    // violet: the same Aero-like dark / light roles in purple, independent of win7
+    Pal { bg: rgb(45, 30, 72), line: rgb(88, 62, 128), hover: rgb(66, 44, 102), active: rgb(84, 55, 128), accent: rgb(190, 140, 255), text: rgb(252, 247, 255), dim: rgb(199, 178, 220) },
 ];
 
 /// Status colours shared by every style (Apple's dark-mode system green, yellow, red).
@@ -665,7 +669,7 @@ pub fn reset_all() {
     set_align_left(false);
     set_start_left(false);
     set_alttab_per_monitor(false);
-    Theme { name: String::new(), style: Style::Normal, colors: [u32::MAX; 7], opacity: 100 }.apply();
+    Theme { name: String::new(), style: Style::Violet, colors: [u32::MAX; 7], opacity: 100 }.apply();
 }
 
 /// A raised surface (a card, a tile): pure white on the light style, a step up from the background on the dark ones.
@@ -800,8 +804,8 @@ mod tests {
             assert_eq!(Style::parse(s.name()), s);
         }
         assert_eq!(Style::parse(" Tiling\r\n"), Style::Tiling);
-        assert_eq!(Style::parse(""), Style::Normal);
-        assert_eq!(Style::parse("neon"), Style::Normal);
+        assert_eq!(Style::parse(""), Style::Violet);
+        assert_eq!(Style::parse("neon"), Style::Violet);
         assert_eq!(PALS.len(), ALL.len());
     }
 
@@ -980,4 +984,74 @@ pub fn set_start81_see_through(on: bool) {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
         let _ = std::fs::write(f, if on { "1" } else { "0" });
     }
+}
+
+
+fn polish_file(name: &str) -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join(name))
+}
+
+fn polish_read(name: &str, cache: &AtomicU8, read_at: &AtomicU64, default: bool) -> bool {
+    if cache.load(Relaxed) == 0 || now_ms().saturating_sub(read_at.load(Relaxed)) > 1000 {
+        let on = polish_file(name).and_then(|f| std::fs::read_to_string(f).ok()).map_or(default, |s| s.trim() != "0");
+        cache.store(if on { 1 } else { 2 }, Relaxed);
+        read_at.store(now_ms(), Relaxed);
+    }
+    cache.load(Relaxed) == 1
+}
+
+fn polish_write(name: &str, cache: &AtomicU8, read_at: &AtomicU64, on: bool) {
+    cache.store(if on { 1 } else { 2 }, Relaxed);
+    read_at.store(now_ms(), Relaxed);
+    if let Some(f) = polish_file(name) {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let _ = std::fs::write(f, if on { "1" } else { "0" });
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+static REDUCE_MOTION: AtomicU8 = AtomicU8::new(0);
+static REDUCE_MOTION_AT: AtomicU64 = AtomicU64::new(0);
+pub fn reduce_motion() -> bool {
+    polish_read("reduce-motion.txt", &REDUCE_MOTION, &REDUCE_MOTION_AT, false)
+}
+pub fn set_reduce_motion(on: bool) {
+    polish_write("reduce-motion.txt", &REDUCE_MOTION, &REDUCE_MOTION_AT, on);
+}
+
+static QUICK_REORDER: AtomicU8 = AtomicU8::new(0);
+static QUICK_REORDER_AT: AtomicU64 = AtomicU64::new(0);
+pub fn quick_reorder() -> bool {
+    polish_read("quick-reorder.txt", &QUICK_REORDER, &QUICK_REORDER_AT, true)
+}
+pub fn set_quick_reorder(on: bool) {
+    polish_write("quick-reorder.txt", &QUICK_REORDER, &QUICK_REORDER_AT, on);
+}
+
+static CONFIRM_BLUETOOTH_PIN: AtomicU8 = AtomicU8::new(0);
+static CONFIRM_BLUETOOTH_PIN_AT: AtomicU64 = AtomicU64::new(0);
+pub fn confirm_bluetooth_pin() -> bool {
+    polish_read("bluetooth-confirm-pin.txt", &CONFIRM_BLUETOOTH_PIN, &CONFIRM_BLUETOOTH_PIN_AT, true)
+}
+pub fn set_confirm_bluetooth_pin(on: bool) {
+    polish_write("bluetooth-confirm-pin.txt", &CONFIRM_BLUETOOTH_PIN, &CONFIRM_BLUETOOTH_PIN_AT, on);
+}
+
+static TRAY_RESTORE: AtomicU8 = AtomicU8::new(0);
+static TRAY_RESTORE_AT: AtomicU64 = AtomicU64::new(0);
+pub fn tray_restore() -> bool {
+    polish_read("tray-restore.txt", &TRAY_RESTORE, &TRAY_RESTORE_AT, true)
+}
+pub fn set_tray_restore(on: bool) {
+    polish_write("tray-restore.txt", &TRAY_RESTORE, &TRAY_RESTORE_AT, on);
+}
+
+/// Explorer owns the desktop and stays available for Store apps. The custom WinRust desktop remains available here.
+pub fn native_desktop() -> bool {
+    crate::reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") != Some(0)
+}
+
+pub fn set_native_desktop(on: bool) {
+    let _ = crate::reg::set_dword(r"HKCU\Software\rs-shell", "NativeDesktop", on as u32);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }

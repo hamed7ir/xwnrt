@@ -61,6 +61,7 @@ pub enum Icon {
 
 /// One of our rows. Built with `Menu::item` / `Menu::submenu`, then adjusted with the setters.
 pub struct Item {
+    quick: bool,
     id: u32,
     label: String,
     hint: String,
@@ -117,6 +118,7 @@ enum Entry {
 /// A menu to show with `popup`.
 #[derive(Default)]
 pub struct Menu {
+    scroll_only: bool,
     entries: Vec<Entry>,
     shell: Option<Shell>,
     hide_verbs: Vec<String>,
@@ -132,11 +134,19 @@ impl Menu {
     /// A row that returns `id` when picked (`glyph` may be "").
     pub fn item(&mut self, id: u32, glyph: &'static str, label: &str) -> &mut Item {
         let icon = if glyph.is_empty() { Icon::None } else { Icon::Glyph(glyph) };
-        self.entries.push(Entry::Item(Item { id, label: label.to_string(), hint: String::new(), icon, check: 0, disabled: false, bold: false, danger: false, sub: None }));
+        self.entries.push(Entry::Item(Item { quick: false, id, label: label.to_string(), hint: String::new(), icon, check: 0, disabled: false, bold: false, danger: false, sub: None }));
         match self.entries.last_mut() {
             Some(Entry::Item(i)) => i,
             _ => unreachable!(),
         }
+    }
+
+    pub fn quick(&mut self, id: u32, glyph: &'static str, label: &str) {
+        self.item(id, glyph, label).quick = true;
+    }
+
+    pub fn scroll_only(&mut self) {
+        self.scroll_only = true;
     }
 
     /// A row that opens `sub`.
@@ -215,6 +225,7 @@ pub enum Pick {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Item,
+    Quick,
     Sep,
     Head,
 }
@@ -267,11 +278,11 @@ impl Row {
     }
     /// Can it be lit (keyboard / pointer)?
     fn lit(&self) -> bool {
-        self.kind == Kind::Item
+        matches!(self.kind, Kind::Item | Kind::Quick)
     }
     /// Does it do something when picked?
     fn live(&self) -> bool {
-        self.kind == Kind::Item && !self.disabled && (self.act != Act::None || !matches!(self.sub, Sub::None))
+        self.lit() && !self.disabled && (self.act != Act::None || !matches!(self.sub, Sub::None))
     }
     fn label(&self) -> String {
         plain(&String::from_utf16_lossy(&self.text[..self.text.len().saturating_sub(1)]))
@@ -329,7 +340,7 @@ fn our_rows(m: &Menu, sh: Option<&Shell>, f: &Filters) -> Vec<Row> {
             Entry::Item(i) => {
                 let text = i.label.replace('&', "&&");
                 v.push(Row {
-                    kind: Kind::Item,
+                    kind: if i.quick { Kind::Quick } else { Kind::Item },
                     access: 0,
                     text: w(&text),
                     sub_text: vec![0],
@@ -548,6 +559,7 @@ impl Drop for Fonts {
 }
 
 struct Session {
+    scroll_only: bool,
     owner: HWND,
     levels: Vec<Level>,
     shell: Option<Shell>,
@@ -713,6 +725,11 @@ pub fn from_keyboard() -> bool {
     unsafe { opened_by().1 }
 }
 
+/// Closes the active popup without choosing a row. A host can call this from its window procedure inside the popup loop.
+pub fn cancel() {
+    finish(Done::Cancel);
+}
+
 /// Shows `menu` and waits until a row is picked or the menu is closed. One menu at a time per thread (a second call while
 /// one is open returns Pick::None).
 pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
@@ -763,6 +780,7 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
             fg = GetForegroundWindow();
         }
         S.set(Some(Session {
+            scroll_only: menu.scroll_only,
             owner,
             levels: Vec::new(),
             shell,
@@ -882,7 +900,7 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
         let mon = s.mon;
         let max_h = s.max_h();
         // winrust-rt: a root menu taller than the work area folds the end of the shell's rows into "Show more options"
-        let (rows, ys, content_h, width) = if from.is_none() && content_h > max_h {
+        let (rows, ys, content_h, width) = if from.is_none() && content_h > max_h && !s.scroll_only {
             let rows = fold(s, rows, &ys, content_h - max_h);
             let (ys, content_h, width) = layout(s, &rows);
             (rows, ys, content_h, width)
@@ -981,8 +999,15 @@ unsafe fn layout(s: &Session, rows: &[Row]) -> (Vec<(i32, i32)>, i32, i32) {
     let mut width = 0;
     let mut y = s.sc(PAD);
     let mut ys = Vec::with_capacity(rows.len());
-    for r in rows {
+    let mut in_quick = false;
+    for (index, r) in rows.iter().enumerate() {
         let h = match r.kind {
+            Kind::Quick => {
+                let count = rows[index..].iter().take_while(|row| row.kind == Kind::Quick).count();
+                if !in_quick { width = width.max(s.sc(58) * count as i32); }
+                in_quick = count > 1;
+                s.sc(if s.touch { 48 } else { 42 })
+            }
             Kind::Sep => s.sep_h(),
             Kind::Head => {
                 let tw = text_w(dc, s.fonts.title, &r.text, 0).max(text_w(dc, s.fonts.small, &r.sub_text, DT_NOPREFIX));
@@ -1002,7 +1027,7 @@ unsafe fn layout(s: &Session, rows: &[Row]) -> (Vec<(i32, i32)>, i32, i32) {
             }
         };
         ys.push((y, y + h));
-        y += h;
+        if !in_quick { y += h; }
     }
     SelectObject(dc, old);
     ReleaseDC(null_mut(), dc);
@@ -1135,12 +1160,27 @@ fn hit(s: &Session, pt: POINT) -> Hit {
             }
         }
         let cy = y - s.view_top(lv) + lv.scroll;
-        return match lv.ys.iter().position(|&(a, b)| cy >= a && cy < b) {
+        let x = pt.x - lv.x;
+        return match lv.ys.iter().enumerate().position(|(index, &(a, b))| {
+            let (left, right) = row_span(s, lv, index);
+            cy >= a && cy < b && x >= left && x < right
+        }) {
             Some(r) if lv.rows[r].lit() => Hit::Row(li, r),
             _ => Hit::Blank(li),
         };
     }
     Hit::Outside
+}
+
+fn row_span(s: &Session, level: &Level, index: usize) -> (i32, i32) {
+    if level.rows[index].kind != Kind::Quick { return (0, level.w); }
+    let range = level.ys[index];
+    let start = index - level.ys[..index].iter().rev().take_while(|&&rect| rect == range).count();
+    let count = level.ys[start..].iter().take_while(|&&rect| rect == range).count() as i32;
+    let part = (index - start) as i32;
+    let pad = s.sc(5);
+    let width = level.w - 2 * pad;
+    (pad + width * part / count, pad + width * (part + 1) / count)
 }
 
 unsafe fn set_hot(li: usize, hot: Option<usize>) {
@@ -1188,6 +1228,14 @@ unsafe fn reveal(li: usize, row: usize) {
 /// One message of the menu's loop; true = handled here (not dispatched).
 unsafe fn handle(msg: &MSG) -> bool {
     let m = msg.message;
+    // Clicking another window can take mouse capture before that click reaches us. Do not leave a no-activate popup stuck open.
+    if m == WM_CANCELMODE || m == WM_CAPTURECHANGED {
+        let root = S.with_borrow(|s| s.as_ref().and_then(|s| s.levels.first().map(|l| l.hwnd)));
+        if Some(msg.hwnd) == root && (m != WM_CAPTURECHANGED || msg.lParam as HWND != msg.hwnd) {
+            finish(Done::Cancel);
+            return true;
+        }
+    }
     if (WM_MOUSEFIRST..=WM_MOUSELAST).contains(&m) || (WM_NCMOUSEMOVE..=WM_NCMBUTTONDBLCLK).contains(&m) {
         mouse(msg);
         return true;
@@ -1849,7 +1897,8 @@ unsafe fn paint(s: &Session, li: usize, wdc: HDC) {
         if bottom <= vt || top >= vb {
             continue;
         }
-        row(s, lv, i, r, dc, RECT { left: 0, top, right: wd, bottom });
+        let (left, right) = row_span(s, lv, i);
+        row(s, lv, i, r, dc, RECT { left, top, right, bottom });
     }
     SelectClipRgn(dc, null_mut());
     DeleteObject(clip);
@@ -1882,6 +1931,16 @@ unsafe fn row(s: &Session, lv: &Level, i: usize, r: &Row, dc: HDC, rc: RECT) {
     let p = pal();
     let sc = |v: i32| s.sc(v);
     match r.kind {
+        Kind::Quick => {
+            if lv.hot == Some(i) {
+                round(dc, RECT { left: rc.left + sc(2), top: rc.top + sc(1), right: rc.right - sc(2), bottom: rc.bottom - sc(1) }, p.hover, if style::style().square() { 0 } else { sc(5) }, false);
+            }
+            let split = rc.bottom - sc(16);
+            if let RIcon::Glyph(glyph) = r.icon {
+                text(dc, s.fonts.glyph, &w(glyph), RECT { bottom: split, ..rc }, p.text, DT_CENTER | DT_NOPREFIX);
+            }
+            text(dc, s.fonts.small, &r.text, RECT { left: rc.left + sc(2), right: rc.right - sc(2), top: split - sc(2), ..rc }, p.text, DT_CENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        }
         Kind::Sep => {
             let y = (rc.top + rc.bottom) / 2;
             fill(dc, RECT { left: rc.left + sc(12), top: y, right: rc.right - sc(12), bottom: y + 1 }, p.line);

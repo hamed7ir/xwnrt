@@ -353,6 +353,11 @@ fn probe_class(clsid: &Guid, ctx: u32) -> i32 {
     hr
 }
 
+/// Explorer owns the desktop and remains running for Store apps in native-desktop mode.
+fn native_desktop() -> bool {
+    crate::style::native_desktop()
+}
+
 /// Starts a Store app by its app id through Windows' activation manager: Ok(process id), or the HRESULT (of creating the
 /// manager, or of the activation). Without the immersive shell this fails or starts a process whose window never shows:
 /// user code calls [`store_app`], which brings the shell first.
@@ -627,19 +632,25 @@ fn package_pid(family: &str) -> u32 {
 fn start_app(aumid: &str) -> Started {
     let family = aumid.split_once('!').map_or("", |p| p.0);
     let mut retried = false;
-    let mut via = false;
     loop {
         if !retried {
-            via = Command::new(r"C:\Windows\explorer.exe").arg(format!(r"shell:AppsFolder\{aumid}")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok();
-            let pid = package_pid(family);
-            log(&format!("explorer.exe shell:AppsFolder -> {}, process {pid}", if via { "started" } else { "not tried / failed" }));
-            if via && (pid == 0 || track(pid, 10)) {
-                return Started { ok: true, pid, hr: 0 };
-            }
+            let via = Command::new(r"C:\Windows\explorer.exe").arg(format!(r"shell:AppsFolder\{aumid}")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok();
             if family.is_empty() {
-                return Started { ok: via, pid, hr: 0 };
+                return Started { ok: via, pid: 0, hr: 0 };
             }
-            end_unshown(family);
+            let mut pid = 0;
+            if via {
+                wait(30, || {
+                    pid = package_pid(family);
+                    pid != 0
+                });
+                log(&format!("Explorer accepted the launch request for {aumid}; package process {pid}"));
+                if pid != 0 && track(pid, 10) {
+                    return Started { ok: true, pid, hr: 0 };
+                }
+            } else {
+                log(&format!("could not pass launch request for {aumid} to Explorer"));
+            }
         }
         match activate(aumid) {
             Ok(pid) => {
@@ -648,14 +659,17 @@ fn start_app(aumid: &str) -> Started {
                     return Started { ok: true, pid, hr: 0 };
                 }
                 let f = frame_of(pid);
-                log(&format!("not on screen after 15 s: {}; frame on this virtual desktop: {}; {}", app_state(pid), f.map_or("-".into(), on_current_desktop), shell_roles()));
-                if family.is_empty() {
+                let core_desktops: Vec<_> = top_level(CORE).into_iter().filter(|&window| pid_of(window) == pid)
+                    .map(on_current_desktop).collect();
+                log(&format!("not on screen after 15 s: {}; frame on current desktop: {}; core on current desktop: {core_desktops:?}; frame host pids {:?}; {}", app_state(pid), f.map_or("-".into(), on_current_desktop), proc::pids("ApplicationFrameHost.exe"), shell_roles()));
+                if family.is_empty() || (native_desktop() && explorer_shell()) {
                     return Started { ok: true, pid, hr: 0 };
                 }
             }
             Err(hr) => {
                 log(&format!("activation of {aumid} failed: {}", hr_text(hr)));
-                return Started { ok: via, pid: 0, hr };
+                let pid = package_pid(family);
+                return Started { ok: pid != 0 && showing(pid), pid, hr };
             }
         }
         retried = true;
@@ -690,6 +704,60 @@ fn wait_shown(pid: u32, before: &[HWND], secs: u32) -> bool {
     shown
 }
 
+// ---------- Action Center alongside Explorer's desktop ----------
+
+fn action_center(h: HWND) -> bool {
+    if class_of(h) != CORE || !proc::exe_name(pid_of(h)).is_some_and(|n| n.eq_ignore_ascii_case("ShellExperienceHost.exe")) {
+        return false;
+    }
+    matches!(title_of(h).to_lowercase().as_str(), "action center" | "notification center" | "центр уведомлений" | "アクション センター" | "central de ações" | "操作中心")
+}
+
+fn suppress_one(h: HWND) {
+    if action_center(h) && unsafe { IsWindowVisible(h) != 0 } {
+        log(&format!("hiding Windows Action Center window {:X}", h as usize));
+        unsafe { ShowWindow(h, SW_HIDE) };
+    }
+}
+
+fn suppress_chrome() {
+    for h in top_level(CORE) {
+        suppress_one(h);
+    }
+}
+
+unsafe extern "system" fn service_show(_hook: *mut c_void, _event: u32, h: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
+    if object == OBJID_WINDOW && child == CHILDID_SELF as i32 {
+        suppress_one(h);
+    }
+}
+
+/// winrust-rt: with Explorer owning the real desktop, only Windows' Action Center is suppressed so WinRust's charms
+/// and Action Center never overlap it. The bar already hides Explorer's taskbar.
+pub fn action_center_watch() {
+    #[link(name = "user32", kind = "raw-dylib")]
+    unsafe extern "system" {
+        fn SetWinEventHook(event_min: u32, event_max: u32, module: *mut c_void, callback: Option<unsafe extern "system" fn(*mut c_void, u32, HWND, i32, i32, u32, u32)>, process: u32, thread: u32, flags: u32) -> *mut c_void;
+    }
+    log("Action Center suppression starting");
+    unsafe {
+        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(service_show), 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetTimer(null_mut(), 1, 2000, None);
+    }
+    suppress_chrome();
+    let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = unsafe { std::mem::zeroed() };
+    while unsafe { GetMessageW(&mut msg, null_mut(), 0, 0) } > 0 {
+        if msg.message == WM_TIMER {
+            suppress_chrome();
+        }
+        unsafe {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Native desktop mode keeps Explorer running, so Store apps never need a shell hand-back.
 /// Runs `start` with the immersive shell present, and keeps it present while a Store app shows a window. Blocks until
 /// then when this call is the one that brought Explorer (call it on a thread of a long-lived program: the bar, reshell).
 /// `start` returns what it started; `what` is a name for the log; `always` = also where Windows has its own host for
@@ -700,12 +768,20 @@ pub fn hosted(what: &str, always: bool, start: &mut dyn FnMut() -> Started) -> S
     if !always && !explorer_shell() && !proc::pids("ShellAppRuntime.exe").is_empty() {
         return start();
     }
+    if explorer_shell() && native_desktop() {
+        log(&format!("{what}: using Explorer's persistent desktop shell"));
+        let before: Vec<HWND> = top_level(FRAME).into_iter().filter(|&f| seen(f)).collect();
+        let s = start();
+        let shown = s.ok && wait_shown(s.pid, &before, 30);
+        log(&format!("{what}: started={} process={} shown={shown}", s.ok, s.pid));
+        return s;
+    }
     let (starting, _) = marker(STARTING);
     let before: Vec<HWND> = top_level(FRAME).into_iter().filter(|&f| seen(f)).collect();
     if explorer_shell() {
         // an Explorer nobody watches although it should be gone (the program that lent it died): this call takes it over.
         // Our desktop is missing then; with it up, this is the sign-in Explorer, which rs-shell ends once no app is open.
-        let (own, held) = if replace_on() && !own_desktop() { marker(LENT) } else { (None, true) };
+        let (own, held) = if replace_on() && !own_desktop() && !native_desktop() { marker(LENT) } else { (None, true) };
         let adopt = own.is_some() && !held;
         log(&format!("{what}: Explorer is the shell ({})", if adopt { "left over: this start watches it" } else if marker_exists(LENT) { "lent by another program" } else { "its own" }));
         let s = start();
@@ -795,6 +871,7 @@ fn watch(own: Option<Marker>, pid: u32, mut shown: bool, started: bool) {
 /// when Explorer has to come up first) runs on its own thread; a start that fails tells the user why.
 pub fn store_app(aumid: &str) {
     let id = aumid.to_string();
+    log(&format!("{id}: launch requested"));
     std::thread::spawn(move || {
         // winrust-rt: taps on an app whose start is still under way (any WinRust program) are ignored: on 12-12 three
         // overlapping starts each timed out

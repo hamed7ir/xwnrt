@@ -185,9 +185,22 @@ pub fn elevated() -> bool {
 pub fn start_shell_explorer() -> std::io::Result<()> {
     use std::{os::windows::process::CommandExt, process::Command};
     if elevated() && uac_enabled() {
-        Command::new("runas.exe").args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"]).creation_flags(0x0800_0000).status().map(|_| ())
+        Command::new("runas.exe")
+            .args(["/trustlevel:0x20000", r"C:\Windows\explorer.exe"])
+            .creation_flags(0x0800_0000)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|_| ())
     } else {
-        Command::new(r"C:\Windows\explorer.exe").spawn().map(|_| ())
+        // winrust-rt: rs-shell has freed its console; Explorer must not inherit its invalid standard handles (error 50).
+        Command::new(r"C:\Windows\explorer.exe")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(|_| ())
     }
 }
 
