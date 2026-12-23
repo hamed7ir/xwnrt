@@ -163,20 +163,31 @@ pub fn set_enabled(it: &Item, on: bool) -> Result<(), u32> {
     match it.source {
         TASK => return cmd_ok("schtasks.exe", &["/change", "/tn", &it.name, if on { "/enable" } else { "/disable" }]),
         SERVICE => {
-            cmd_ok("sc.exe", &["config", &it.name, "start=", if on { "auto" } else { "demand" }])?;
-            // отключённая здесь служба остаётся в списке: иначе её не включить обратно
-            if let Some(k) = create(HKEY_LOCAL_MACHINE, SVC_OFF) {
-                unsafe {
-                    if on {
-                        RegDeleteValueW(k, w(&it.name).as_ptr());
+            // winrust-rt: write the mark before disabling, or a registry failure would make the service impossible to re-enable here.
+            let mark = |on: bool| -> Result<(), u32> {
+                let k = create(HKEY_LOCAL_MACHINE, SVC_OFF).ok_or(5u32)?;
+                let rc = unsafe {
+                    let rc = if on {
+                        RegDeleteValueW(k, w(&it.name).as_ptr())
                     } else {
                         let one = 1u32;
-                        RegSetValueExW(k, w(&it.name).as_ptr(), 0, REG_DWORD, &one as *const u32 as *const u8, 4);
-                    }
+                        RegSetValueExW(k, w(&it.name).as_ptr(), 0, REG_DWORD, &one as *const u32 as *const u8, 4) as u32 as _
+                    };
                     RegCloseKey(k);
-                }
+                    rc
+                };
+                if rc == 0 || (on && rc == 2) { Ok(()) } else { Err(rc as u32) }
+            };
+            if !on {
+                mark(false)?;
             }
-            return Ok(());
+            let r = cmd_ok("sc.exe", &["config", &it.name, "start=", if on { "auto" } else { "demand" }]);
+            match (on, r) {
+                (true, Ok(())) => _ = mark(true),
+                (false, Err(_)) => _ = mark(true),
+                _ => {}
+            }
+            return r;
         }
         _ => {}
     }

@@ -30,6 +30,8 @@ use std::{
 use ui::*;
 use winapi::um::winuser::*;
 
+const MSG_SHOW_PAGE: u32 = WM_APP + 42; // winrust-rt: a second start asks the running copy for Startup or Performance.
+
 /// Самопроверка ETW: сессия + трафик через localhost + чтение счётчиков своего процесса. Результат — в файл.
 fn net_selftest(out: &str) {
     use std::io::{Read, Write};
@@ -69,7 +71,7 @@ fn xy(l: isize) -> (i32, i32) {
 
 /// Если диспетчер уже запущен (именованный мьютекс жив), показывает его окно (даже спрятанное в трей) и возвращает true.
 /// Мьютекс держится до конца процесса: его хэндл намеренно не закрываем.
-fn bring_running_forward(hidden: bool) -> bool {
+fn bring_running_forward(hidden: bool, asked: usize) -> bool {
     use winapi::um::{errhandlingapi::GetLastError, synchapi::CreateMutexW};
     let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
     unsafe {
@@ -77,7 +79,7 @@ fn bring_running_forward(hidden: bool) -> bool {
         if GetLastError() != winapi::shared::winerror::ERROR_ALREADY_EXISTS {
             return false;
         }
-        if hidden {
+        if hidden && asked == 0 {
             return true; // автозагрузка, а диспетчер уже открыт: второй значок в трее не нужен
         }
         let title = w(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"));
@@ -87,6 +89,9 @@ fn bring_running_forward(hidden: bool) -> bool {
         }
         ShowWindow(h, if IsIconic(h) != 0 { SW_RESTORE } else { SW_SHOW });
         winrust_common::fg::force(h as _); // a plain SetForegroundWindow is refused over another app's window (#272)
+        if asked != 0 {
+            PostMessageW(h, MSG_SHOW_PAGE, asked, 0);
+        }
         true
     }
 }
@@ -112,20 +117,34 @@ fn main() {
         sys::start_real_taskmgr(&args[1..].join(" "), false);
         return;
     }
+    let ifeo = sys::taskmgr_args(&args); // Some = нас запустили вместо taskmgr.exe
+    let mut asked = ifeo.as_deref().map_or(0, sys::requested_page);
     // Без прав администратора диспетчер не закроет защищённые процессы (Malwarebytes и т.п.): перезапускаемся через
-    // задачу планировщика — с правами и без UAC. "--tray" передаём файлом: у задачи нет аргументов.
-    let tray_flag = store::dir().join("tray.flag");
+    // задачу планировщика — с правами и без UAC. "--tray" и запрошенную страницу передаём файлами: у задачи нет аргументов.
+    let (tray_flag, page_flag) = (store::dir().join("tray.flag"), store::dir().join("page.flag"));
     if !sys::is_admin() {
         if args.iter().any(|a| a == "--tray") {
             let _ = std::fs::create_dir_all(store::dir());
             let _ = std::fs::write(&tray_flag, "");
         }
+        if asked != 0 {
+            let _ = std::fs::create_dir_all(store::dir());
+            let _ = std::fs::write(&page_flag, asked.to_string());
+        }
         if sys::run_elevated_task() {
             return;
         }
         let _ = std::fs::remove_file(&tray_flag);
+        let _ = std::fs::remove_file(&page_flag);
+    } else if asked == 0 {
+        // winrust-rt: the scheduled copy receives the first process's page; a stale file is not a new request.
+        let fresh = std::fs::metadata(&page_flag).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() < 30));
+        let text = std::fs::read_to_string(&page_flag).unwrap_or_default();
+        let _ = std::fs::remove_file(&page_flag);
+        if fresh {
+            asked = text.trim().parse().unwrap_or(0);
+        }
     }
-    let ifeo = sys::taskmgr_args(&args); // Some = нас запустили вместо taskmgr.exe
     // Мы подменяем системный диспетчер: если упадём, Ctrl+Shift+Esc не должен остаться без ответа.
     // (panic = "abort" всё равно сначала вызывает этот хук.)
     let fallback_args = ifeo.clone().unwrap_or_default();
@@ -136,7 +155,7 @@ fn main() {
         sys::start_real_taskmgr(&fallback_args, true);
     }));
     let hidden = args.iter().any(|a| a == "--tray") || (sys::is_admin() && std::fs::remove_file(&tray_flag).is_ok()); // запуск из автозагрузки: сразу в трей
-    if bring_running_forward(hidden) {
+    if bring_running_forward(hidden, asked) {
         return; // одно окно, как у системного диспетчера: каждый Ctrl+Shift+Esc не плодит копии (#172)
     }
     nwg::enable_visual_styles();
@@ -148,9 +167,12 @@ fn main() {
 
     store::trim_history(10_080);
     let cfg = store::load();
-    // `taskmgr /0 /startup` (так «Параметры» открывают автозагрузку) — сразу на эту страницу
-    let startup_asked = ifeo.as_deref().is_some_and(|a| a.to_lowercase().contains("/startup"));
-    let page = if startup_asked { Page::Startup } else { NAV.get(cfg.view).map_or(Page::Processes, |n| n.0) };
+    // winrust-rt: `/startup` and `/performance` open the requested page, including after scheduled elevation.
+    let page = match asked {
+        sys::SHOW_STARTUP => Page::Startup,
+        sys::SHOW_PERFORMANCE => Page::Performance,
+        _ => NAV.get(cfg.view).map_or(Page::Processes, |n| n.0),
+    };
 
     // иконки из ресурса exe (id 1); если ресурса нет — системная
     let embed = nwg::EmbedResource::load(None).ok();
@@ -332,6 +354,15 @@ fn main() {
                 winapi::um::wingdi::SetBkColor(w as _, th.panel.c());
                 Some(a.edit_brush.get())
             },
+            MSG_SHOW_PAGE => {
+                match w {
+                    sys::SHOW_STARTUP => a.go_page(Page::Startup),
+                    sys::SHOW_PERFORMANCE => a.go_page(Page::Performance),
+                    _ => {}
+                }
+                a.show_window();
+                Some(0)
+            }
             WM_HOTKEY if w == 1 => {
                 a.show_window();
                 Some(0)

@@ -181,6 +181,21 @@ pub fn suspend(pid: u32, on: bool) -> bool {
     .unwrap_or(false)
 }
 
+// winrust-rt: pages requested through taskmgr.exe's command line, including across the elevation handoff.
+pub const SHOW_STARTUP: usize = 1;
+pub const SHOW_PERFORMANCE: usize = 2;
+
+pub fn requested_page(args: &str) -> usize {
+    let a = args.to_lowercase();
+    if a.contains("/startup") {
+        SHOW_STARTUP
+    } else if a.contains("/performance") {
+        SHOW_PERFORMANCE
+    } else {
+        0
+    }
+}
+
 // ---------- администратор ----------
 pub fn is_admin() -> bool {
     unsafe { IsUserAnAdmin() != 0 }
@@ -329,6 +344,14 @@ mod tests {
         assert_eq!(a(&["\"C:\\Windows\\System32\\Taskmgr.exe\""]).as_deref(), Some(""));
         assert_eq!(a(&["--tray"]), None);
         assert_eq!(a(&[]), None);
+    }
+
+    #[test]
+    fn requested_pages_from_taskmgr_args() {
+        assert_eq!(requested_page("/0 /Startup"), SHOW_STARTUP);
+        assert_eq!(requested_page("/performance"), SHOW_PERFORMANCE);
+        assert_eq!(requested_page("/0"), 0);
+        assert_eq!(requested_page(""), 0);
     }
 
     #[test]

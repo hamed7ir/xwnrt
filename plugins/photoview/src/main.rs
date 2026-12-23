@@ -20,7 +20,7 @@ use windows_sys::Win32::{
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         Input::KeyboardAndMouse::*,
-        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFileOperationW, SHFILEOPSTRUCTW},
+        Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, FOF_ALLOWUNDO, FO_DELETE, HDROP, SHFileOperationW, SHFILEOPSTRUCTW, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
@@ -246,6 +246,65 @@ fn delete_current(hwnd: HWND) {
     }
 }
 
+fn current_path() -> Option<PathBuf> {
+    APP.with_borrow(|a| a.files.get(a.idx).cloned())
+}
+
+fn set_wallpaper(hwnd: HWND) {
+    let Some(path) = current_path() else { return };
+    let path_w = wide(&path.to_string_lossy());
+    let ok = unsafe { SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, path_w.as_ptr() as *mut _, SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) } != 0;
+    let text = if ok {
+        winrust_common::t!("Обои рабочего стола изменены", "Desktop wallpaper updated", ja: "デスクトップの壁紙を更新しました", pt: "Papel de parede atualizado", zh: "桌面壁纸已更新")
+    } else {
+        winrust_common::t!("Не удалось изменить обои", "Could not set the wallpaper", ja: "壁紙を設定できませんでした", pt: "Não foi possível definir o papel de parede", zh: "无法设置壁纸")
+    };
+    unsafe { MessageBoxW(hwnd, wide(text).as_ptr(), wide("WinRust").as_ptr(), MB_ICONINFORMATION) };
+}
+
+fn show_in_folder(hwnd: HWND) {
+    let Some(path) = current_path() else { return };
+    let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("explorer.exe"));
+    let args = wide(&format!("/select,\"{}\"", path.to_string_lossy()));
+    unsafe { ShellExecuteW(hwnd, wide("open").as_ptr(), wide(&exe.to_string_lossy()).as_ptr(), args.as_ptr(), null(), SW_SHOWNORMAL) };
+}
+
+fn rotate(hwnd: HWND, cw: bool) {
+    APP.with_borrow_mut(|a| {
+        if let Some(i) = a.img.as_ref() {
+            a.img = Some(decode::turned(i, cw));
+            (a.zoom, a.off, a.small) = (None, (0.0, 0.0), None);
+        }
+    });
+    unsafe { InvalidateRect(hwnd, null(), 0) };
+    title(hwnd);
+}
+
+unsafe fn context_menu(hwnd: HWND, x: i32, y: i32) {
+    unsafe {
+    let m = CreatePopupMenu();
+    for (id, label) in [
+        (1, winrust_common::t!("Сделать обоями", "Set as wallpaper", ja: "壁紙に設定", pt: "Definir como papel de parede", zh: "设为壁纸")),
+        (2, winrust_common::t!("Показать в папке", "Show in folder", ja: "フォルダーで表示", pt: "Mostrar na pasta", zh: "在文件夹中显示")),
+        (3, winrust_common::t!("Повернуть вправо", "Rotate right", ja: "右に回転", pt: "Girar à direita", zh: "向右旋转")),
+        (4, winrust_common::t!("Повернуть влево", "Rotate left", ja: "左に回転", pt: "Girar à esquerda", zh: "向左旋转")),
+        (5, winrust_common::t!("Удалить в корзину", "Move to Recycle Bin", ja: "ごみ箱へ移動", pt: "Mover para a Lixeira", zh: "移到回收站")),
+    ] {
+        AppendMenuW(m, MF_STRING, id, wide(label).as_ptr());
+    }
+    let picked = winrust_common::menu::track(hwnd, m, x, y);
+    DestroyMenu(m);
+    match picked {
+        1 => set_wallpaper(hwnd),
+        2 => show_in_folder(hwnd),
+        3 => rotate(hwnd, true),
+        4 => rotate(hwnd, false),
+        5 => delete_current(hwnd),
+        _ => {}
+    }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let client = || {
@@ -367,6 +426,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 title(hwnd);
                 0
             }
+            WM_RBUTTONUP => {
+                let mut pt = POINT { x: 0, y: 0 };
+                GetCursorPos(&mut pt);
+                context_menu(hwnd, pt.x, pt.y);
+                0
+            }
             WM_KEYDOWN => {
                 match wp as u16 {
                     VK_ESCAPE => {
@@ -377,18 +442,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     VK_HOME => go(hwnd, |_, _| 0),
                     VK_END => go(hwnd, |_, n| n.saturating_sub(1)),
                     VK_DELETE => delete_current(hwnd),
-                    0x52 => {
-                        // R: a quarter turn right (Shift: left); the view fits again
-                        let cw = GetKeyState(VK_SHIFT as i32) >= 0;
-                        APP.with_borrow_mut(|a| {
-                            if let Some(i) = a.img.as_ref() {
-                                a.img = Some(decode::turned(i, cw));
-                                (a.zoom, a.off, a.small) = (None, (0.0, 0.0), None);
-                            }
-                        });
-                        InvalidateRect(hwnd, null(), 0);
-                        title(hwnd);
-                    }
+                    0x52 => rotate(hwnd, GetKeyState(VK_SHIFT as i32) >= 0),
+                    0x57 => set_wallpaper(hwnd),
                     k if k == b'1' as u16 || k == b'F' as u16 || k == b'0' as u16 => {
                         APP.with_borrow_mut(|a| (a.zoom, a.off) = (if k == b'1' as u16 { Some(1.0) } else { None }, (0.0, 0.0)));
                         InvalidateRect(hwnd, null(), 0);

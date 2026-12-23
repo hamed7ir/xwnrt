@@ -263,6 +263,11 @@ fn replace_on() -> bool {
     winrust_common::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1)
 }
 
+/// winrust-rt: actual shell mode and the overlay's scheduled task must not supervise the same session.
+fn registered_shell() -> bool {
+    reg(&["query", WINLOGON, "/v", "Shell"]).is_some_and(|s| s.to_lowercase().contains("rs-shell.exe"))
+}
+
 /// Wallpaper/desktop organisers need Explorer's actual shell, not a second Progman
 /// painted over it. NativeDesktop overrides replacement AND suppresses our desktop.
 /// Keeping Explorer alive alone would still leave two competing desktop surfaces.
@@ -370,14 +375,25 @@ fn start_native_explorer() {
     log(&format!("native explorer start requested: {started}"));
 }
 
+fn native_menu_up() -> bool {
+    unsafe { !FindWindowW(wide("WinRustNativeDesktopMenu").as_ptr(), ptr::null()).is_null() }
+}
+
+fn start_native_menu(exe: &PathBuf) {
+    if exe.exists() && !native_menu_up() {
+        log(&format!("native desktop menu spawn -> {:?}", quiet(exe).arg("--desktop-menu").spawn().map(|_| ())));
+    }
+}
+
 fn overlay() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
-    let policy = DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
+    if registered_shell() {
+        log("overlay standing down: rs-shell is this user's registered shell");
+        return;
+    }
+    let policy = DesktopPolicy::new(replace_on(), winrust_common::style::native_desktop());
     let replace = policy.replace;
     log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
-    if !policy.custom_desktop && winrust_common::proc::shell_explorers().is_empty() {
-        start_native_explorer();
-    }
     // Explorer kept as the shell: it must be up before the bar and our desktop (each waits for it too), or it never becomes the
     // shell; and the watch below must not count the waiting bar as one that keeps dying
     if !replace {
@@ -396,6 +412,10 @@ fn overlay() {
     let desktop = dir().join("rust-explorer.exe");
     let up = || unsafe { !FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()).is_null() };
     if policy.custom_desktop && desktop.exists() && !up() { log(&format!("desktop spawn -> {:?}", quiet(&desktop).arg("--desktop").spawn().map(|_| ()))); }
+    if !policy.custom_desktop {
+        start_native_menu(&desktop);
+        thread::spawn(winrust_common::uwp::action_center_watch);
+    }
     if replace {
         // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
         thread::spawn(move || overlay_watch(policy, desktop, up));
@@ -410,6 +430,7 @@ fn overlay() {
 fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool) {
     let replace = policy.replace;
     let mut native_retry = Instant::now();
+    let mut native_missing_since = Instant::now();
     let (mut starts, mut misses, mut dmiss, mut stable, mut killed, mut runtime) = (0, 0, 0, 0, false, false);
     let began = Instant::now();
     // newer builds write no markers: watch for the autostart programs themselves instead of always waiting the full grace
@@ -420,9 +441,21 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
     let (mut kids, mut last) = (vec![], began);
     loop {
         thread::sleep(Duration::from_secs(3));
-        if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
-            native_retry = Instant::now();
-            if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
+        if !policy.custom_desktop {
+            if !unsafe { GetShellWindow() }.is_null() {
+                native_missing_since = Instant::now();
+            }
+            if native_retry.elapsed() >= Duration::from_secs(15) {
+                native_retry = Instant::now();
+                if native_missing_since.elapsed() >= Duration::from_secs(30)
+                    && winrust_common::proc::shell_explorers().is_empty()
+                    && unsafe { GetShellWindow() }.is_null()
+                    && unsafe { FindWindowW(wide("Shell_TrayWnd").as_ptr(), ptr::null()) }.is_null()
+                {
+                    start_native_explorer();
+                }
+                start_native_menu(&desktop);
+            }
         }
         if replace && !killed {
             // both our surfaces must be on screen before the system's one goes away
