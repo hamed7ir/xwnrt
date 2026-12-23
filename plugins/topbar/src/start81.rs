@@ -10,8 +10,9 @@ use super::start::*;
 use super::*;
 use std::ffi::c_void;
 use windows_sys::Win32::Graphics::GdiPlus::{
-    CompositingQualityHighQuality, GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipDrawImagePoints,
-    GdipSetCompositingQuality, GdipSetInterpolationMode, GpBitmap, InterpolationModeHighQualityBicubic, PointF,
+    CompositingQualityHighQuality, GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipDrawImagePoints, GdipDrawImageRectI,
+    GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipSetCompositingQuality, GdipSetInterpolationMode,
+    GpBitmap, InterpolationModeHighQualityBicubic, PointF,
 };
 
 const LM: i32 = 120; // left margin (8.1 has about this much)
@@ -36,6 +37,7 @@ const M_BACKGROUND: u16 = 40; // + palette index
 const M_ACCENT: u16 = 60; // + palette index
 const M_DESKTOP_BG: u16 = 80;
 const M_PERSON_BACK: u16 = 81;
+const M_CUSTOM_PATTERN: u16 = 82;
 
 const LAUNCH_MS: u64 = 460;
 
@@ -136,6 +138,8 @@ thread_local! {
     static SEE_COMPOSED: Cell<(i32, i32, u32, isize)> = const { Cell::new((0, 0, 0, 0)) };
     static SEE_RETRY: Cell<u64> = const { Cell::new(0) };
     static LAUNCH: RefCell<Option<ItemLaunch>> = const { RefCell::new(None) };
+    // Custom pattern: bitmap, width, height, path/colour signature, last check (milliseconds).
+    static CUSTOM: Cell<(isize, i32, i32, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     static PERSON: Cell<i18n::style::Start81Personalization> = const { Cell::new(i18n::style::Start81Personalization::DEFAULT) };
     static PERSONALIZING: Cell<bool> = const { Cell::new(false) };
 }
@@ -149,6 +153,7 @@ pub(super) fn personalize() {
     set_power_open(false);
     PERSONALIZING.set(true);
     PERSON.set(i18n::style::start81_personalization());
+    clear_custom();
     BG_KEY.set(None);
 }
 
@@ -164,14 +169,45 @@ pub(super) fn personalization_background() -> u32 {
     PERSON.get().background
 }
 
+/// The selected custom image's path is separate from the compact numeric/color personalization state.
+fn custom_pattern_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("start81-custom-pattern.txt"))
+}
+
+fn custom_pattern_path() -> Option<std::path::PathBuf> {
+    custom_pattern_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(Into::into)
+}
+
+fn clear_custom() {
+    let old = CUSTOM.replace((0, 0, 0, 0, 0));
+    if old.0 != 0 {
+        unsafe { DeleteObject(old.0 as _) };
+    }
+}
+
 fn update_personalization(update: impl FnOnce(&mut i18n::style::Start81Personalization)) {
     let mut p = PERSON.get();
     update(&mut p);
     PERSON.set(p);
     i18n::style::set_start81_personalization(p);
+    clear_custom();
     BG_KEY.set(None);
     drop_see_composed();
     BUSY.set(true);
+}
+
+fn choose_custom_pattern() {
+    use winrust_common::pick::Picked;
+    let title = t!("Выбрать свой орнамент", "Choose a custom pattern", ja: "カスタム パターンを選択", pt: "Escolher padrão personalizado", zh: "选择自定义图案");
+    let images = t!("Изображения", "Images", ja: "画像", pt: "Imagens", zh: "图像");
+    if let Picked::File(path) = winrust_common::pick::open_file(super::FH.get(), title, &[(images, "*.png;*.jpg;*.jpeg;*.bmp")]) {
+        if let Some(f) = custom_pattern_file() {
+            if let Some(parent) = f.parent() { let _ = std::fs::create_dir_all(parent); }
+            if std::fs::write(f, path.to_string_lossy().as_bytes()).is_ok() {
+                update_personalization(|p| p.pattern = 8);
+            }
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -490,15 +526,144 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
     });
 }
 
+/// Path and modification signature for the custom pattern cache. Recoloring is part of the key as well.
+fn custom_key(path: &std::path::Path, background: u32, accent: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut h);
+    if let Ok(meta) = std::fs::metadata(path) {
+        (meta.len(), meta.modified().ok()).hash(&mut h);
+    }
+    (background, accent).hash(&mut h);
+    h.finish()
+}
+
+/// Decode and recolor a custom pattern once. White becomes the accent, black the background, gray a proportional blend;
+/// alpha is composited over the background. Large sources shrink to at most 512 px on their long axis.
+unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) -> Option<(isize, i32, i32)> {
+    let mut img = null_mut();
+    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
+        return None;
+    }
+    let (mut iw, mut ih) = (0u32, 0u32);
+    GdipGetImageWidth(img, &mut iw);
+    GdipGetImageHeight(img, &mut ih);
+    if iw == 0 || ih == 0 {
+        GdipDisposeImage(img);
+        return None;
+    }
+    let long = iw.max(ih);
+    let (w, h) = if long > 512 {
+        (((iw as u64 * 512) / long as u64).max(1) as i32, ((ih as u64 * 512) / long as u64).max(1) as i32)
+    } else {
+        (iw as i32, ih as i32)
+    };
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..std::mem::zeroed() };
+    let mut bits: *mut c_void = null_mut();
+    let dib = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if dib.is_null() || bits.is_null() {
+        if !dib.is_null() { DeleteObject(dib as _); }
+        GdipDisposeImage(img);
+        return None;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        DeleteObject(dib as _);
+        GdipDisposeImage(img);
+        return None;
+    }
+    let old = SelectObject(dc, dib as _);
+    std::ptr::write_bytes(bits, 0, (w * h) as usize * 4);
+    let mut graphics = null_mut();
+    let mut ok = GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null();
+    if ok {
+        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+        ok = GdipDrawImageRectI(graphics, img, 0, 0, w, h) == 0;
+        GdipDeleteGraphics(graphics);
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    GdipDisposeImage(img);
+    if !ok {
+        DeleteObject(dib as _);
+        return None;
+    }
+    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
+    for p in px {
+        let alpha = (*p >> 24) as f32 / 255.0;
+        let luminance = (((*p >> 16) & 255) as u32 * 77 + ((*p >> 8) & 255) as u32 * 150 + (*p & 255) as u32 * 29) as f32 / (255.0 * 256.0);
+        let color = mix(background, mix(background, accent, luminance), alpha);
+        // DIB pixels are little-endian AARRGGBB; theme colors are COLORREF (0x00BBGGRR).
+        *p = 0xFF00_0000 | (color & 255) << 16 | (color & 0xFF00) | (color >> 16 & 255);
+    }
+    Some((dib as isize, w, h))
+}
+
+/// The cached custom bitmap for the current file and two theme colors. A changed file is noticed within one second.
+unsafe fn custom_bitmap(background: u32, accent: u32) -> (isize, i32, i32) {
+    let now = now_ms();
+    let old = CUSTOM.get();
+    if old.4 != 0 && now.saturating_sub(old.4) < 1000 {
+        return (old.0, old.1, old.2);
+    }
+    let path = custom_pattern_path();
+    let key = path.as_ref().map_or(0, |p| custom_key(p, background, accent));
+    if key != old.3 || (old.0 == 0 && key != 0) {
+        clear_custom();
+        let decoded = path.as_ref().and_then(|p| unsafe { decode_custom(p, background, accent) });
+        if let Some((bmp, w, h)) = decoded {
+            CUSTOM.set((bmp, w, h, key, now));
+        } else {
+            CUSTOM.set((0, 0, 0, key, now));
+        }
+    } else {
+        CUSTOM.set((old.0, old.1, old.2, old.3, now));
+    }
+    let now = CUSTOM.get();
+    (now.0, now.1, now.2)
+}
+
+unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
+    let (bmp, w, h) = custom_bitmap(background, accent);
+    if bmp == 0 || w <= 0 || h <= 0 {
+        return; // a missing / invalid custom file leaves the plain background, never a black bitmap
+    }
+    let src = CreateCompatibleDC(dc);
+    if src.is_null() {
+        return;
+    }
+    let old = SelectObject(src, bmp as _);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    let mut y = area.top;
+    while y < area.bottom {
+        let mut x = area.left;
+        while x < area.right {
+            BitBlt(dc, x, y, w.min(area.right - x), h.min(area.bottom - y), src, 0, 0, SRCCOPY);
+            x += w;
+        }
+        y += h;
+    }
+    RestoreDC(dc, saved);
+    SelectObject(src, old);
+    DeleteDC(src);
+}
+
 /// The selectable Start ornaments are procedural, so their background and accent can be recolored independently and no
 /// bitmap assets are tied to one palette. The same routine paints the full screen and the customization thumbnails.
+/// Pattern 8 is the user's own image, recolored and tiled by `paint_custom`.
 unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u8, background: u32, accent: u32) {
     if pattern == 0 || area.right <= area.left || area.bottom <= area.top {
         return;
     }
+    if pattern == 8 {
+        paint_custom(dc, area, background, accent);
+        return;
+    }
     let saved = SaveDC(dc);
     IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-    let color = mix(background, accent, 0.34);
+    let color = mix(background, accent, 0.72);
     let pen = CreatePen(PS_SOLID, sc(2).max(1), color);
     let old_pen = SelectObject(dc, pen as _);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
@@ -985,23 +1150,24 @@ unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT
     let gap = sc(8);
     let thumb_w = ((inner.right - inner.left) - gap * 3) / 4;
     let thumb_h = sc(66);
-    for i in 0..8u16 {
+    for i in 0..9u16 {
         let (col, row) = (i as i32 % 4, i as i32 / 4);
         let mut rect = RECT { left: inner.left + col * (thumb_w + gap), top: y + row * (thumb_h + gap), right: 0, bottom: 0 };
         rect.right = rect.left + thumb_w;
         rect.bottom = rect.top + thumb_h;
+        let action = if i == 8 { M_CUSTOM_PATTERN } else { M_PATTERN + i };
         fill(dc, rect, p.background, 0);
         paint_ornament(dc, rect, i as u8, p.background, p.accent);
         if p.pattern == i as u8 {
             stroke_a(dc, rect, WHITE, 255, 0, (sc(3) as f32).max(2.0));
         } else {
-            lit(dc, cx, Act::Model(M_PATTERN + i), HK + 510 + i as i32, rect, 0);
+            lit(dc, cx, Act::Model(action), HK + 510 + i as i32, rect, 0);
         }
         SelectObject(dc, f.get(11, 400, false));
-        text(dc, if i == 0 { t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无") } else { match i { 1 => "Lines", 2 => "Rings", 3 => "Diamonds", 4 => "Dots", 5 => "Waves", 6 => "Weave", _ => "Corners" } }, RECT { left: rect.left + sc(5), top: rect.bottom - sc(20), right: rect.right - sc(4), bottom: rect.bottom - sc(3) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
-        add(rect, Act::Model(M_PATTERN + i));
+        text(dc, if i == 0 { t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无") } else if i == 8 { t!("Своё изображение…", "Custom image…", ja: "カスタム画像…", pt: "Imagem personalizada…", zh: "自定义图像…") } else { match i { 1 => "Lines", 2 => "Rings", 3 => "Diamonds", 4 => "Dots", 5 => "Waves", 6 => "Weave", _ => "Corners" } }, RECT { left: rect.left + sc(5), top: rect.bottom - sc(20), right: rect.right - sc(4), bottom: rect.bottom - sc(3) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+        add(rect, Act::Model(action));
     }
-    y += 2 * (thumb_h + gap) + sc(16);
+    y += 3 * (thumb_h + gap) + sc(16);
 
     for (label, base, selected) in [
         (t!("Цвет фона", "Background color", ja: "背景色", pt: "Cor do plano de fundo", zh: "背景颜色"), M_BACKGROUND, p.background),
@@ -1363,6 +1529,7 @@ pub(super) fn begin() {
     clear_item_launch();
     PERSONALIZING.set(false);
     PERSON.set(i18n::style::start81_personalization());
+    clear_custom();
     BG_KEY.set(None);
     drop_see_composed();
     let e = BG.replace((0, 0, 0, 0, 0));
@@ -1391,6 +1558,7 @@ pub(super) fn begin() {
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
 pub(super) fn end() {
     clear_item_launch();
+    clear_custom();
     PERSONALIZING.set(false);
     BG_KEY.set(None);
     drop_see_composed();
@@ -1468,6 +1636,10 @@ pub(super) fn key(vk: u32, i: usize) -> Option<usize> {
 pub(super) unsafe fn act(n: u16) -> bool {
     if n == M_PERSON_BACK {
         PERSONALIZING.set(false);
+        return false;
+    }
+    if n == M_CUSTOM_PATTERN {
+        choose_custom_pattern();
         return false;
     }
     if let Some(next) = personalization_choice(PERSON.get(), n) {

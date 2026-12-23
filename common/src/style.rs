@@ -364,7 +364,7 @@ fn start81_personalization_in(s: &str) -> Start81Personalization {
     for (key, value) in s.lines().filter_map(|l| l.split_once('=')) {
         let value = value.trim();
         match key.trim() {
-            "pattern" => p.pattern = value.parse::<u8>().ok().filter(|n| *n < 8).unwrap_or(p.pattern),
+            "pattern" => p.pattern = value.parse::<u8>().ok().filter(|n| *n <= 8).unwrap_or(p.pattern),
             "background" => p.background = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.background),
             "accent" => p.accent = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.accent),
             "desktop" => p.desktop = value != "0",
@@ -381,7 +381,7 @@ pub fn start81_personalization() -> Start81Personalization {
 pub fn set_start81_personalization(p: Start81Personalization) {
     if let Some(f) = start81_personalization_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(7), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
+        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(8), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
         let _ = std::fs::write(f, text);
     }
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
@@ -886,8 +886,9 @@ mod tests {
         let p = start81_personalization_in(" pattern = 6\r\nbackground=#123456\r\naccent=ABCDEF\ndesktop=1\nunknown=x\n");
         assert_eq!(p, Start81Personalization { pattern: 6, background: 0x123456, accent: 0xABCDEF, desktop: true });
         // One malformed field never resets the other, independently persisted choices.
-        let q = start81_personalization_in("pattern=8\nbackground=1000000\naccent=0088FF\ndesktop=0\n");
+        let q = start81_personalization_in("pattern=9\nbackground=1000000\naccent=0088FF\ndesktop=0\n");
         assert_eq!(q.pattern, Start81Personalization::DEFAULT.pattern);
+        assert_eq!(start81_personalization_in("pattern=8\n").pattern, 8); // custom user image
         assert_eq!(q.background, Start81Personalization::DEFAULT.background);
         assert_eq!(q.accent, 0x0088FF);
         assert!(!q.desktop);
