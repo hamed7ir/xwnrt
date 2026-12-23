@@ -42,8 +42,8 @@ pub fn glass() -> bool {
 pub unsafe fn reglass(main: HWND) {
     unsafe {
         MAIN.set(main as isize);
-        // real controls (the file list, the edit boxes): solid under Windows' blur kinds, bands under Clear
-        let look = winrust_common::glass::window_look(main, pal().bg, true);
+        // Windows' own blur stays on the chrome/sidebar; list_mode isolates the native list as an opaque child.
+        let look = winrust_common::glass::window_look(main, pal().bg, false);
         OWN.set(look == winrust_common::glass::Look::Own);
         GLASS.set(look == winrust_common::glass::Look::Glass);
         forget();
@@ -161,10 +161,20 @@ pub unsafe fn rect_of(child: HWND) -> RECT {
     }
 }
 
-/// A list shows the blur through (its parent paints its background) with our own glass; else its colour stays (set by
-/// ui::style_list just before).
+/// A list shows WinRust's own blur through its parent. Under Windows' per-pixel blur the native control is instead an
+/// opaque layered child: its normal solid GDI background stays readable while the chrome/sidebar retain Windows blur.
 pub unsafe fn list_mode(list: HWND) {
     unsafe {
+        let prop: Vec<u16> = "WinRustSolidList".encode_utf16().chain([0]).collect();
+        let ex_style = GetWindowLongW(list, GWL_EXSTYLE) as u32;
+        if GLASS.get() {
+            SetWindowLongW(list, GWL_EXSTYLE, (ex_style | WS_EX_LAYERED) as i32);
+            SetPropW(list, prop.as_ptr(), 1usize as _);
+            SetLayeredWindowAttributes(list, 0, 255, LWA_ALPHA);
+        } else if !GetPropW(list, prop.as_ptr()).is_null() {
+            SetWindowLongW(list, GWL_EXSTYLE, (ex_style & !WS_EX_LAYERED) as i32);
+            RemovePropW(list, prop.as_ptr());
+        }
         let ex = LVS_EX_TRANSPARENTBKGND as usize;
         if OWN.get() {
             SendMessageW(list, LVM_SETEXTENDEDLISTVIEWSTYLE, ex, ex as isize);

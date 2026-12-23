@@ -161,9 +161,18 @@ pub fn pair(id: String, done: impl FnOnce() + Send + 'static) {
             let custom = info.Pairing()?.Custom()?;
             custom.PairingRequested(&TypedEventHandler::new(|_, args: windows::core::Ref<windows::Devices::Enumeration::DevicePairingRequestedEventArgs>| {
                 if let Some(a) = args.as_ref() {
-                    if a.PairingKind().is_ok_and(|k| k == DevicePairingKinds::ConfirmPinMatch || k == DevicePairingKinds::DisplayPin) {
+                    let kind = a.PairingKind()?;
+                    if matches!(kind, DevicePairingKinds::ConfirmPinMatch | DevicePairingKinds::DisplayPin) {
                         let pin = a.Pin().map(|p| p.to_string()).unwrap_or_default();
                         with(|s| s.note = tf!("PIN: {}  (сравните с устройством)", "PIN: {}  (compare with the device)", ja: "PIN: {}  (デバイスと照合してください)", pt: "PIN: {}  (compare com o dispositivo)", zh: "PIN：{}（与设备比对）", pin));
+                        if kind == DevicePairingKinds::ConfirmPinMatch && winrust_common::style::confirm_bluetooth_pin() {
+                            use windows_sys::Win32::UI::WindowsAndMessaging::{IDYES, MB_ICONQUESTION, MB_TOPMOST, MB_YESNO, MessageBoxW};
+                            let text = format!("{}\n\n{}", t!("Совпадает ли этот код с кодом на устройстве?", "Does this code match the code on the device?", ja: "このコードはデバイスのコードと一致しますか？", pt: "Este código corresponde ao código no dispositivo?", zh: "此代码与设备上的代码一致吗？"), pin);
+                            let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+                            let yes = unsafe { MessageBoxW(std::ptr::null_mut(), wide(&text).as_ptr(), wide("Bluetooth").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST) } == IDYES;
+                            if yes { a.Accept()?; }
+                            return Ok(());
+                        }
                     }
                     a.Accept()?;
                 }

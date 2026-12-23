@@ -150,6 +150,7 @@ thread_local! {
     /// Test mode: the file the picked paths are written to (--out).
     pub static OUT: RefCell<Option<String>> = const { RefCell::new(None) };
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
+    static DRAG_ORIGIN: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     static PENDING_STATE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static REQUEST: RefCell<Option<String>> = const { RefCell::new(None) };
 }
@@ -568,7 +569,12 @@ unsafe fn paint(a: &App, wdc: HDC) {
     let s = |v: i32| a.sc(v);
     // winrust-rt: WinRust's own blur under the whole window (the panes show it through), else the flat colour
     // (a kept copy, common backdrop.rs: hovering repaints the whole window)
-    let blurred = a.own_glass && winrust_common::backdrop::paint(a.hwnd, dc, RECT { left: 0, top: 0, right: wd, bottom: ht }, 0, 0, p.bg, style::style().light());
+    let blurred = a.own_glass && if let Some((left, top)) = DRAG_ORIGIN.get() {
+        let screen = RECT { left, top, right: left + wd, bottom: top + ht };
+        winrust_common::backdrop::paint_at(a.hwnd as isize, screen, dc, cr, 0, 0, p.bg, style::style().light())
+    } else {
+        winrust_common::backdrop::paint(a.hwnd, dc, cr, 0, 0, p.bg, style::style().light())
+    };
     if !blurred {
         fill(dc, cr, p.bg);
     }
@@ -1975,7 +1981,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_SIZE => {
             // winrust-rt: WinRust's live blur: a resize outside a drag (maximise, restore, snap) is captured at once
-            if with(|a| a.own_glass).unwrap_or(false) && !winrust_common::backdrop::in_move_size() {
+            if with(|a| a.own_glass).unwrap_or(false) && DRAG_ORIGIN.get().is_none() {
                 winrust_common::backdrop::live_capture(h);
             }
             with(|a| {
@@ -1989,20 +1995,26 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_ERASEBKGND => 1,
+        WM_ENTERSIZEMOVE => {
+            let mut origin = POINT::default();
+            if ClientToScreen(h, &mut origin) != 0 { DRAG_ORIGIN.set(Some((origin.x, origin.y))); }
+            DefWindowProcW(h, m, wp, lp)
+        }
         // winrust-rt: WinRust's own blur shows the wallpaper under the window: moved, another part
         WM_MOVE => {
-            if with(|a| a.own_glass).unwrap_or(false) && winrust_common::backdrop::repaint_on_move() {
+            if DRAG_ORIGIN.get().is_none() && with(|a| a.own_glass).unwrap_or(false) && winrust_common::backdrop::repaint_on_move() {
                 InvalidateRect(h, null(), 0);
             }
             0
         }
         // winrust-rt: WinRust's live blur (a capture of what is behind): taken again once the move ends, not on every step
         WM_EXITSIZEMOVE => {
+            DRAG_ORIGIN.set(None);
             if with(|a| a.own_glass).unwrap_or(false) {
                 winrust_common::backdrop::live_capture(h);
-                InvalidateRect(h, null(), 0);
             }
-            0
+            RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+            DefWindowProcW(h, m, wp, lp)
         }
         WM_PRINTCLIENT => {
             // PrintWindow (tests): the same picture into the DC it hands over
@@ -2292,7 +2304,18 @@ pub unsafe fn show(hwnd: HWND, mut req: Req, proxy: HWND) {
     });
     // winrust-rt: the chosen glass, like the other WinRust windows (Hamed after ui kit 11: the blur on the whole ui);
     // Windows' blur drawn per pixel in bands, so text and the edit boxes stay solid (after ui kit 13)
-    let look = winrust_common::glass::window_look(hwnd, pal().bg, true); // real edit boxes: solid under Windows' blur kinds
+    let native_blur = winrust_common::glass::effective().dwm();
+    let edits_isolated = !native_blur || with(|a| {
+        [a.addr, a.find, a.name].into_iter().chain(a.req.controls.iter().map(|control| control.edit))
+            .filter(|edit| !edit.is_null()).fold(true, |ok, edit| {
+                let style = GetWindowLongW(edit, GWL_EXSTYLE);
+                SetWindowLongW(edit, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+                let layered = SetLayeredWindowAttributes(edit, 0, 255, LWA_ALPHA) != 0;
+                if !layered { SetWindowLongW(edit, GWL_EXSTYLE, style); }
+                ok && layered
+            })
+    }).unwrap_or(false);
+    let look = winrust_common::glass::window_look(hwnd, pal().bg, !edits_isolated);
     with(|a| {
         a.own_glass = look == winrust_common::glass::Look::Own;
         a.glass = look == winrust_common::glass::Look::Glass;

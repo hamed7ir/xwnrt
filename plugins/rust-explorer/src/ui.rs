@@ -35,6 +35,9 @@ const CMD: i32 = 10; // + 0..5: cut, copy, paste, rename, delete (Windows 11 com
 const CMD_GLYPHS: [&str; 5] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}"];
 const TAB: i32 = 100; // + index
 const CLOSE: i32 = 200; // + index
+const MIN: i32 = 300;
+const MAX: i32 = 301;
+const EXIT: i32 = 302;
 const CRUMB: i32 = 400; // + index: a part of the path in the address pill
 
 thread_local! {
@@ -57,6 +60,7 @@ fn crumb_at(x: i32, y: i32) -> Option<usize> { CRUMBS.with_borrow(|c| c.iter().p
 
 /// Path parts with the folder each one opens: C:\Users\me -> [("C:", C:\), ("Users", C:\Users), ("me", C:\Users\me)].
 fn crumbs_of(dir: &Path) -> Vec<(String, PathBuf)> {
+    if this_pc(dir) { return vec![(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑").into(), PathBuf::from(THIS_PC))]; }
     let mut acc = PathBuf::new();
     dir.components().filter_map(|c| {
         acc.push(c.as_os_str());
@@ -135,7 +139,7 @@ pub fn font(px: i32, weight: i32, face: &str) -> isize {
 
 /// Dark title bar in the bar's colours, rounded corners, accent border.
 pub fn dark_title(h: HWND) {
-    unsafe { winrust_common::frame::set(h) };
+    if winrust_common::client_frame::height(h) == 0 { unsafe { winrust_common::frame::set(h) }; }
 }
 
 /// Dark context menus / scrollbars for the whole process (uxtheme's unnamed exports 135 and 136). Missing = stays light.
@@ -183,11 +187,20 @@ pub fn style_browser_list(list: HWND, edit: HWND) {
     unsafe { SendMessageW(edit, WM_SETFONT, body as usize, 1); }
 }
 
+pub fn style_rename(edit: HWND) {
+    let (body, _) = list_fonts();
+    unsafe {
+        SendMessageW(edit, WM_SETFONT, body as usize, 1);
+        SetWindowTheme(edit, w("DarkMode_Explorer").as_ptr(), ptr::null());
+    }
+}
+
 fn style_list_with_font(list: HWND, body: isize) {
     unsafe {
         SetWindowTheme(list, w("DarkMode_Explorer").as_ptr(), ptr::null());
         let hdr = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
         SetWindowTheme(hdr, w("DarkMode_ItemsView").as_ptr(), ptr::null());
+        if !hdr.is_null() { SetWindowSubclass(hdr, Some(header_sub), 1, 0); }
         for (m, c) in [(LVM_SETBKCOLOR, listbg()), (LVM_SETTEXTBKCOLOR, listbg()), (LVM_SETTEXTCOLOR, pal().text)] { SendMessageW(list, m, 0, c as isize); }
         SendMessageW(list, WM_SETFONT, body as usize, 1);
         row_height(list, SendMessageW(list, LVM_GETVIEW, 0, 0) == LV_VIEW_DETAILS as isize);
@@ -247,6 +260,30 @@ unsafe fn checkbox(dc: HDC, r: RECT, selected: bool) {
     DeleteObject(pen);
 }
 
+unsafe fn all_selected(list: HWND) -> bool {
+    let n = SendMessageW(list, LVM_GETITEMCOUNT, 0, 0);
+    n > 0 && SendMessageW(list, LVM_GETSELECTEDCOUNT, 0, 0) == n
+}
+
+unsafe extern "system" fn header_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_LBUTTONDOWN && checkboxes() {
+        let x = (lp & 0xFFFF) as i16 as i32;
+        if (0..sc(34)).contains(&x) {
+            let list = GetParent(h);
+            let on = !all_selected(list);
+            let mut item: LVITEMW = std::mem::zeroed();
+            item.stateMask = LVIS_SELECTED;
+            item.state = if on { LVIS_SELECTED } else { 0 };
+            SendMessageW(list, LVM_SETITEMSTATE, usize::MAX, &item as *const _ as isize);
+            SetFocus(list);
+            InvalidateRect(h, ptr::null(), 0);
+            InvalidateRect(list, ptr::null(), 0);
+            return 0;
+        }
+    }
+    DefSubclassProc(h, m, wp, lp)
+}
+
 /// Details rows get ROW_H tall through an empty 1 px wide state image list (a row is as tall as its tallest image).
 /// Off for the thumbnail view, where a state image would take room next to every thumbnail.
 pub fn row_height(list: HWND, on: bool) {
@@ -302,6 +339,12 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
     let cd = &*(lp as *const NMLVCUSTOMDRAW);
     let list = cd.nmcd.hdr.hwndFrom;
     if ST.with(|c| c.try_borrow().map_or(true, |s| s.thumbs)) {
+        if LABEL_ROW.load(Relaxed) == cd.nmcd.dwItemSpec as isize && cd.nmcd.dwDrawStage == CDDS_ITEMPREPAINT {
+            let b = CreateSolidBrush(listbg());
+            FillRect(cd.nmcd.hdc, &cd.nmcd.rc, b);
+            DeleteObject(b);
+            return CDRF_SKIPDEFAULT as isize;
+        }
         if checkboxes() && cd.nmcd.dwDrawStage == CDDS_ITEMPOSTPAINT {
             let i = cd.nmcd.dwItemSpec;
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
@@ -311,7 +354,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             checkbox(cd.nmcd.hdc, box_rc, selected);
         }
         return match cd.nmcd.dwDrawStage {
-            CDDS_PREPAINT if checkboxes() => CDRF_NOTIFYITEMDRAW as isize,
+            CDDS_PREPAINT => CDRF_NOTIFYITEMDRAW as isize,
             CDDS_ITEMPREPAINT if checkboxes() => CDRF_NOTIFYPOSTPAINT as isize,
             _ => CDRF_DODEFAULT as isize,
         };
@@ -344,7 +387,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let mut st = c.try_borrow_mut().ok()?;
                 let State { dir, rows, .. } = &mut *st;
                 let r = rows.get_mut(i)?;
-                if r.icon < 0 && !r.hdr { r.icon = icon_of(&dir.join(&r.name), r.dir); }
+                if r.icon < 0 && !r.hdr { r.icon = icon_of(&row_path(dir, &r.name), r.dir); }
                 Some((r.name.clone(), r.dir, r.time, r.size, r.icon, r.hdr))
             });
             let Some((name, is_dir, time, size, icon, hdr)) = row else { return CDRF_DODEFAULT as isize };
@@ -356,6 +399,9 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
                 let b = CreateSolidBrush(listbg());
                 FillRect(dc, &row_r, b);
                 DeleteObject(b);
+            }
+            if LABEL_ROW.load(Relaxed) == i as isize {
+                return CDRF_SKIPDEFAULT as isize; // the rename editor replaces the row text, including a long name
             }
             if hdr {
                 // a date heading: only its name, in the accent colour, never highlighted
@@ -460,6 +506,16 @@ unsafe fn checkbox_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_ERASEBKGND && wp != 0 {
+        let mut client = RECT::default();
+        GetClientRect(h, &mut client);
+        if !crate::glassbg::own() || !crate::glassbg::paint(wp as HDC, crate::glassbg::rect_of(h), 0, 0) {
+            let dc = wp as HDC;
+            SetDCBrushColor(dc, listbg());
+            FillRect(dc, &client, GetStockObject(DC_BRUSH));
+        }
+        return 1;
+    }
     if m == WM_LBUTTONDOWN {
         let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
         if let Some(i) = checkbox_hit(h, x, y) {
@@ -496,7 +552,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
         if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
             return match nm.dwDrawStage {
                 CDDS_PREPAINT => {
-                    // winrust-rt: the blur behind the columns with our own glass, else the bar colour
+                    // winrust-rt: the list header uses the same readable blurred background as the rows.
                     let hm = crate::glassbg::rect_of(hdr);
                     let part = rc(hm.left + nm.rc.left, hm.top + nm.rc.top, hm.left + nm.rc.right, hm.top + nm.rc.bottom);
                     if !crate::glassbg::paint(nm.hdc, part, nm.rc.left, nm.rc.top) {
@@ -515,6 +571,13 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                         DeleteObject(b);
                     }
                     fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), pal().line, 0);
+                    let title_left = if i == 0 && checkboxes() {
+                        let list = GetParent(hdr);
+                        checkbox(dc, rc(r.left + sc(8), (r.top + r.bottom - sc(18)) / 2, r.left + sc(26), (r.top + r.bottom + sc(18)) / 2), all_selected(list));
+                        r.left + sc(38)
+                    } else {
+                        r.left + sc(10)
+                    };
                     let mut buf = [0u16; 128];
                     let mut it: HDITEMW = std::mem::zeroed();
                     it.mask = HDI_TEXT;
@@ -527,7 +590,7 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
                     let of = SelectObject(dc, f);
                     SetBkMode(dc, TRANSPARENT as i32);
                     let align = if i == 3 { DT_RIGHT } else { DT_LEFT }; // the size column is right-aligned like its numbers
-                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(r.left + sc(10), r.top, r.right - sc(12), r.bottom), if sorted { pal().text } else { pal().dim }, align);
+                    text(dc, &format!("{}{arrow}", wstr(buf.as_ptr())), rc(title_left, r.top, r.right - sc(12), r.bottom), if sorted { pal().text } else { pal().dim }, align);
                     SelectObject(dc, of);
                     DeleteObject(f);
                     CDRF_SKIPDEFAULT as isize
@@ -541,18 +604,23 @@ unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id:
 
 // ---------- layout and hit testing ----------
 
-struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
+struct Layout { tabs: Vec<RECT>, close: Vec<RECT>, plus: RECT, min: RECT, max: RECT, exit: RECT, back: RECT, fwd: RECT, up: RECT, reload: RECT, pill: RECT, search: RECT, view: RECT, more: RECT, cmds: Vec<RECT> }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT { RECT { left: l, top: t, right: r, bottom: b } }
 
 fn layout(cw: i32, n: usize) -> Layout {
-    let (ty0, ty1) = (sc(8), sc(36));
-    let tw = ((cw - sc(12) * 2 - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
+    let (ty0, ty1) = (sc(4), sc(40));
+    let bw = sc(48);
+    let exit = rc(cw - bw, 0, cw, sc(44));
+    let max = rc(exit.left - bw, 0, exit.left, sc(44));
+    let min = rc(max.left - bw, 0, max.left, sc(44));
+    let tabs_right = min.left - sc(8);
+    let tw = ((tabs_right - sc(12) - sc(36)) / n.max(1) as i32 - sc(4)).clamp(sc(90), sc(220));
     let tabs: Vec<RECT> = (0..n as i32).map(|i| { let l = sc(12) + i * (tw + sc(4)); rc(l, ty0, l + tw, ty1) }).collect();
     let close = tabs.iter().map(|t| rc(t.right - sc(26), (t.top + t.bottom) / 2 - sc(10), t.right - sc(6), (t.top + t.bottom) / 2 + sc(10))).collect();
     let px = tabs.last().map_or(sc(12), |t| t.right + sc(4));
     let plus = rc(px, ty0 + sc(2), px + sc(26), ty1 - sc(2));
-    let (by0, by1, bs) = (sc(44), sc(80), sc(36));
+    let (by0, by1, bs) = (sc(48), sc(84), sc(36));
     let btn = |i: i32| rc(sc(12) + i * (bs + sc(4)), by0, sc(12) + i * (bs + sc(4)) + bs, by1);
     let more = rc(cw - sc(12) - bs, by0, cw - sc(12), by1);
     let view = rc(more.left - sc(4) - bs, by0, more.left - sc(4), by1);
@@ -561,7 +629,7 @@ fn layout(cw: i32, n: usize) -> Layout {
     // command buttons only while the address pill keeps a usable width
     let cmds: Vec<RECT> = if cw >= sc(900) { (4..9).map(btn).collect() } else { vec![] };
     let pill = rc(cmds.last().unwrap_or(&reload).right + sc(8), by0, search.left - sc(8), by1);
-    Layout { tabs, close, plus, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
+    Layout { tabs, close, plus, min, max, exit, back: btn(0), fwd: btn(1), up: btn(2), reload, pill, search, view, more, cmds }
 }
 
 fn inside(r: &RECT, x: i32, y: i32) -> bool { x >= r.left && x < r.right && y >= r.top && y < r.bottom }
@@ -575,6 +643,9 @@ pub unsafe fn tab_at(chrome: HWND, x: i32, y: i32) -> Option<usize> {
 }
 
 fn hit(l: &Layout, x: i32, y: i32) -> i32 {
+    for (k, r) in [(MIN, &l.min), (MAX, &l.max), (EXIT, &l.exit)] {
+        if inside(r, x, y) { return k; }
+    }
     for (i, c) in l.close.iter().enumerate() { if inside(c, x, y) && l.tabs.len() > 1 { return CLOSE + i as i32; } }
     for (i, t) in l.tabs.iter().enumerate() { if inside(t, x, y) { return TAB + i as i32; } }
     for (k, r) in [(BACK, &l.back), (FWD, &l.fwd), (UP, &l.up), (RELOAD, &l.reload), (SEARCH, &l.search), (VIEW, &l.view), (MORE, &l.more), (PLUS, &l.plus)] {
@@ -711,6 +782,15 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
+    // Windows 11 / Chrome style: the window controls share the tab strip instead of a separate title bar.
+    SelectObject(dc, f_txt);
+    let maximized = IsZoomed(GetParent(hwnd)) != 0;
+    for (k, r, glyph) in [(MIN, l.min, "─"), (MAX, l.max, if maximized { "❐" } else { "□" }), (EXIT, l.exit, "✕")] {
+        let danger = k == EXIT && hot == EXIT;
+        glow(dc, k, r, pal().bg, if k == EXIT { 0x001c2bc4 } else { pal().hover }, 0, hot == k);
+        text(dc, glyph, r, if danger { 0x00ffffff } else { pal().text }, DT_CENTER);
+    }
+
     // toolbar buttons
     SelectObject(dc, f_glyph);
     for (k, r, g, enabled) in [(BACK, l.back, "\u{E72B}", can_back), (FWD, l.fwd, "\u{E72A}", can_fwd), (UP, l.up, "\u{E74A}", true), (RELOAD, l.reload, "\u{E72C}", true), (SEARCH, l.search, "\u{E721}", true), (VIEW, l.view, if thumbs { "\u{E8FD}" } else { "\u{E80A}" }, true), (MORE, l.more, "\u{E712}", true)] {
@@ -792,6 +872,16 @@ pub unsafe fn paint_status(h: HWND) {
     let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
+    let caption = winrust_common::client_frame::height(h);
+    if caption > 0 && ps.rcPaint.top < caption {
+        let title = font(13, 500, ui_face()) as HFONT;
+        winrust_common::client_frame::paint(h, wdc, cr.right, cr.bottom, title as isize);
+        DeleteObject(title);
+        if ps.rcPaint.bottom <= caption {
+            EndPaint(h, &ps);
+            return;
+        }
+    }
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     // winrust-rt: Windows' glass: the status line is the bottom glass band, painted into a canvas of its own size; `s` is
     // the strip in the coordinates of the DC it is drawn into
@@ -911,7 +1001,11 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let l = layout_now();
             let k = hit(&l, x, y);
             if k == NONE {
-                if let Some(i) = crumb_at(x, y) {
+                if y < sc(44) {
+                    let mut point = POINT { x, y };
+                    ClientToScreen(h, &mut point);
+                    SendMessageW(GetParent(h), WM_NCLBUTTONDOWN, HTCAPTION as usize, ((point.y as u16 as isize) << 16) | point.x as u16 as isize);
+                } else if let Some(i) = crumb_at(x, y) {
                     PRESS.set((CRUMB + i as i32, now()));
                     PostMessageW(GetParent(h), WM_UI, 21, i as isize); // a path part: go there
                 } else if inside(&l.pill, x, y) {
@@ -926,6 +1020,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             PRESS.set((k, now()));
             InvalidateRect(h, ptr::null(), 0);
             let (act, idx) = match k {
+                MIN => (30, 0), MAX => (31, 0), EXIT => (32, 0),
                 k if (CMD..CMD + 5).contains(&k) => (k as usize - CMD as usize + 10, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it
@@ -1064,6 +1159,7 @@ pub fn nav_init(h: HWND) {
         if p.is_dir() { v.push(NavItem { title: p.file_name().map_or_else(|| p.to_string_lossy().into_owned(), |n| n.to_string_lossy().into_owned()), path: p, glyph: "\u{E718}", cap: None }); }
     }
     v.push(head(t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑")));
+    v.push(NavItem { title: t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑").into(), path: PathBuf::from(THIS_PC), glyph: "\u{E7F8}", cap: None });
     unsafe {
         use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
         let mask = GetLogicalDrives();
@@ -1274,5 +1370,22 @@ mod nav_tests {
         assert_eq!(nav_clamp(0, 50, 900, 400), 50);
         assert_eq!(nav_clamp(480, 50, 900, 400), 500);
         assert_eq!(nav_clamp(500, 0, 300, 400), 0); // everything fits
+    }
+}
+
+#[cfg(test)]
+mod chrome_layout_tests {
+    use super::*;
+
+    #[test]
+    fn caption_controls_fit_and_hit_at_surface_dpi() {
+        SCALE.set(1.5);
+        let l = layout(1500, 2);
+        assert!(l.tabs.iter().all(|r| r.right <= l.min.left));
+        for (r, expected) in [(&l.min, MIN), (&l.max, MAX), (&l.exit, EXIT)] {
+            assert_eq!(hit(&l, (r.left + r.right) / 2, (r.top + r.bottom) / 2), expected);
+        }
+        assert_eq!(l.exit.right, 1500);
+        assert!(l.min.left > l.plus.right);
     }
 }

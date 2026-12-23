@@ -122,7 +122,7 @@ pub fn delete_asking(h: HWND, paths: &[PathBuf], dir: &PathBuf) {
         _ => tf!("Удалить эти элементы ({}) навсегда?", "Are you sure you want to permanently delete these {} items?", ja: "これら {} 個の項目を完全に削除しますか?", pt: "Tem certeza de que deseja excluir permanentemente estes {} itens?", zh: "确实要永久删除这 {} 项吗?", paths.len()),
     };
     let title = t!("Удаление", "Delete", ja: "削除", pt: "Excluir", zh: "删除");
-    if unsafe { MessageBoxW(h, w(&what).as_ptr(), w(title).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) } == IDYES {
+    if winrust_common::confirm::ask(h, title, &what, false) {
         copywin::shell(h, copywin::What::Erase, paths.to_vec(), None);
     }
 }
@@ -142,6 +142,12 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
     let busy = jobs::busy();
     let dir_buf = dir.to_path_buf();
     let mut m = Menu::new();
+    if desk() { m.scroll_only(); }
+    m.quick(CUT, "\u{E8C6}", t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切"));
+    m.quick(COPY, "\u{E8C8}", t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制"));
+    if one.is_some() { m.quick(MENU_RENAME, "\u{E8AC}", t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名")); }
+    m.quick(DELETE, "\u{E74D}", t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除"));
+    m.sep();
     // a folder opens here (the shell's Open would start whatever program is registered for folders)
     if folder.is_some() {
         m.item(OPEN, "\u{E8E5}", l_open()).bold();
@@ -165,12 +171,11 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
     m.item(MENU_ZIP, "\u{E7B8}", t!("Сжать в ZIP", "Compress to ZIP", ja: "ZIP に圧縮", pt: "Compactar em ZIP", zh: "压缩为 ZIP")).disabled(busy);
     if folder.is_some() {
         m.item(MENU_CMD, "\u{E756}", l_cmd());
+        m.item(MENU_PS, "\u{E756}", t!("Открыть PowerShell здесь", "Open PowerShell here", ja: "ここで PowerShell を開く", pt: "Abrir PowerShell aqui", zh: "在此处打开 PowerShell"));
         if wt().is_some() { m.item(MENU_TERM, "\u{E756}", term_label()); }
     }
     if one.is_some() && code().is_some() { m.item(MENU_CODE, "\u{E943}", code_label()); }
     m.sep();
-    m.item(CUT, "\u{E8C6}", t!("Вырезать", "Cut", ja: "切り取り", pt: "Recortar", zh: "剪切")).hint("Ctrl+X");
-    m.item(COPY, "\u{E8C8}", t!("Копировать", "Copy", ja: "コピー", pt: "Copiar", zh: "复制")).hint("Ctrl+C");
     if folder.is_some() { m.item(PASTE, "\u{E77F}", l_paste()).disabled(!can_paste()); }
     m.item(COPY_PATH, "\u{E71B}", t!("Копировать как путь", "Copy as path", ja: "パスのコピー", pt: "Copiar como caminho", zh: "复制为路径"));
     m.sep();
@@ -185,8 +190,6 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
         m.item(PIN_BAR, "\u{E718}", t!("Закрепить на панели задач", "Pin to taskbar", ja: "タスク バーにピン留めする", pt: "Fixar na barra de tarefas", zh: "固定到任务栏"));
     }
     m.sep();
-    m.item(DELETE, "\u{E74D}", t!("Удалить", "Delete", ja: "削除", pt: "Excluir", zh: "删除")).hint("Del");
-    if one.is_some() { m.item(MENU_RENAME, "\u{E8AC}", t!("Переименовать", "Rename", ja: "名前の変更", pt: "Renomear", zh: "重命名")).hint("F2"); }
     m.item(PROPS, "\u{E946}", l_props()).hint("Alt+Enter");
 
     let before = sh::top_windows();
@@ -196,6 +199,7 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
             NEW_TAB => if let Some(p) = folder { tab_open(p.clone()) },
             NEW_WINDOW => if let Some(p) = folder { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); },
             MENU_CMD => open_cmd(folder.map_or(dir, |p| p.as_path())),
+            MENU_PS => open_powershell(folder.map_or(dir, |p| p.as_path())),
             MENU_TERM => open_term(folder.map_or(dir, |p| p.as_path())),
             MENU_CODE => open_code(&paths[0]),
             MENU_PIN => ui::toggle_pin(&paths[0]),
@@ -205,6 +209,7 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
             PASTE => if let Some(p) = folder { paste(h, p); },
             COPY_PATH => clip_text(h, &paths.iter().map(|p| format!("\"{}\"", p.display())).collect::<Vec<_>>().join("\r\n")),
             DELETE => { delete_asking(h, paths, &dir_buf); reload(h); }
+            MENU_RENAME if native_menu::mode() => native_menu::rename_selected(),
             MENU_RENAME => unsafe {
                 let (list, ..) = selected();
                 let i = put(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
@@ -282,7 +287,13 @@ pub unsafe fn bg_menu(h: HWND) {
     let dir = cur_dir();
     let real = zipx::split_zip(&dir).is_none() && dir.is_dir(); // not inside an archive (read-only here)
     let mut m = Menu::new();
+    if desk() { m.scroll_only(); }
 
+    // Explorer supplies the other native desktop commands below; Refresh always stays available as our own row.
+    if native_menu::mode() {
+        m.item(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).hint("F5");
+        m.sep();
+    } else {
     let mut view = Menu::new();
     if !desk() {
         let thumbs = THUMBS.load(Relaxed);
@@ -337,19 +348,27 @@ pub unsafe fn bg_menu(h: HWND) {
     }
     m.item(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).hint("F5");
     m.sep();
+    }
     if real {
         m.item(3, "\u{E77F}", l_paste()).disabled(!can_paste()).hint("Ctrl+V");
         m.item(PASTE_LINK, "\u{E71B}", t!("Вставить ярлык", "Paste shortcut", ja: "ショートカットの貼り付け", pt: "Colar atalho", zh: "粘贴快捷方式")).disabled(sh::clip_get().is_none());
         m.sep();
     }
-    m.item(17, "\u{E756}", l_cmd());
-    if wt().is_some() { m.item(18, "\u{E756}", term_label()); }
-    if code().is_some() { m.item(19, "\u{E943}", code_label()); }
+    if console_dir(&dir) { m.item(17, "\u{E756}", l_cmd()); }
+    if console_dir(&dir) { m.item(MENU_PS, "\u{E756}", t!("Открыть PowerShell здесь", "Open PowerShell here", ja: "ここで PowerShell を開く", pt: "Abrir PowerShell aqui", zh: "在此处打开 PowerShell")); }
+    if console_dir(&dir) && wt().is_some() { m.item(18, "\u{E756}", term_label()); }
+    if console_dir(&dir) && code().is_some() { m.item(19, "\u{E943}", code_label()); }
     // the shell's own rows for this folder: the apps' "... here" entries. Its New, Paste, View... are ours above
     if real {
         if let Some(s) = Shell::background(h, &dir) {
             m.shell(s);
-            m.hide_verbs(&["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "view", "arrange", "groupby", "customize"]);
+            // On Explorer's desktop, its View / Sort commands run inside our themed menu instead.
+            let hide = if native_menu::mode() {
+                vec!["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "customize"]
+            } else {
+                vec!["new", "newfolder", "newlink", "properties", "paste", "pastelink", "undo", "redo", "refresh", "view", "arrange", "groupby", "customize"]
+            };
+            m.hide_verbs(&hide);
             // The shell's New submenu has no verb on some Windows builds; its localized label is the remaining stable key.
             for label in ["Создать", "New", "新規作成", "Novo", "新建"] {
                 m.hide_label(label);
@@ -367,7 +386,7 @@ pub unsafe fn bg_menu(h: HWND) {
         }
         new.sep();
         for (i, k) in kinds.iter().enumerate().filter(|(_, k)| !k.ext.eq_ignore_ascii_case(".lnk")) {
-            let ic = newmenu::icon(&k.ext);
+            let ic = if native_menu::mode() { std::ptr::null_mut() } else { newmenu::icon(&k.ext) };
             icons.push(ic);
             new.item(NEW_KIND + i as u32, if ic.is_null() { "\u{E8A5}" } else { "" }, &k.label).icon(if ic.is_null() { Icon::Glyph("\u{E8A5}") } else { Icon::Hicon(ic) });
         }
@@ -396,6 +415,7 @@ pub unsafe fn bg_menu(h: HWND) {
         _ => return,
     };
     match id {
+        4 if native_menu::mode() => return native_menu::refresh(),
         7 => return set_icons_hidden(!icons_hidden()), // the list is still filled: no reload (#267)
         DETAILS | THUMBNAILS => { if (id == THUMBNAILS) != THUMBS.load(Relaxed) { toggle_view(h); } return; }
         ITEM_BOXES => {
@@ -406,6 +426,7 @@ pub unsafe fn bg_menu(h: HWND) {
         }
         16 => { SHOW_HIDDEN.fetch_xor(true, Relaxed); } // the reload below lists them
         17 => return open_cmd(&dir),
+        MENU_PS => return open_powershell(&dir),
         18 => return open_term(&dir),
         19 => return open_code(&dir),
         20..=23 => SORT_COL.store(id as usize - 20, Relaxed), // the reload below sorts again

@@ -363,7 +363,7 @@ unsafe fn draw(lp: LPARAM) -> LRESULT {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             put(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             if !crate::glassbg::own() {
-                // (with our own blur the parent painted this row's background: the blur stays)
+                // With WinRust's cached blur the parent already painted this row's background.
                 let b = CreateSolidBrush(ui::listbg());
                 FillRect(dc, &rc(0, r.top, cr.right, r.bottom), b);
                 DeleteObject(b as _);
@@ -511,7 +511,7 @@ fn selected() -> Vec<usize> {
 }
 
 fn ask(h: HWND, text: &str) -> bool {
-    unsafe { MessageBoxW(h, w(text).as_ptr(), w(title()).as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES }
+    winrust_common::confirm::ask(h, title(), text, false)
 }
 
 /// Runs `op` on the items at `idx`; the ones that failed are named in one message.
@@ -638,7 +638,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         // and as the window shows
         WM_EXITSIZEMOVE if crate::glassbg::own() => { crate::glassbg::live_capture(h); crate::glassbg::repaint(h); 0 }
         WM_SHOWWINDOW if wp != 0 && crate::glassbg::own() => { crate::glassbg::live_capture(h); DefWindowProcW(h, m, wp, lp) }
-        // WM_PAINT covers the window itself, double buffered; the list asks here for its background (our own blur)
+        // WM_PAINT covers the window itself, double buffered; the list asks here for its blurred background.
         WM_ERASEBKGND => {
             if crate::glassbg::own() {
                 let mut cr: RECT = std::mem::zeroed();

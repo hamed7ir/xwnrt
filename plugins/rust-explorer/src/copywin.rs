@@ -205,21 +205,16 @@ unsafe fn window(owner: HWND, job: Arc<Job>) -> HWND {
             RegisterClassW(&wc);
         });
         let style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
-        let mut r = RECT { left: 0, top: 0, right: crate::ui::sc(460), bottom: crate::ui::sc(170) };
-        AdjustWindowRectEx(&mut r, style, 0, 0);
-        let (ww, wh) = (r.right - r.left, r.bottom - r.top);
-        let mut o: RECT = std::mem::zeroed();
-        if owner.is_null() || GetWindowRect(owner, &mut o) == 0 {
-            o = RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
-        }
+        let r = winrust_common::client_frame::popup_rect(owner, crate::ui::sc(460), crate::ui::sc(214));
         let title = w16(&job.title.lock().unwrap());
-        let h = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style, (o.left + o.right - ww) / 2, (o.top + o.bottom - wh) / 2, ww, wh, owner, null_mut(), inst, null());
+        let h = CreateWindowExW(0, cls.as_ptr(), title.as_ptr(), style, r.left, r.top, r.right - r.left, r.bottom - r.top, owner, null_mut(), inst, null());
         if h.is_null() {
             return h;
         }
         let face = ui_face();
         let fonts = (crate::ui::font(15, 600, face) as HFONT, crate::ui::font(13, 400, face) as HFONT);
-        // the chosen glass, like the menus: under Windows' see-through kinds drawn per pixel (text and the bar stay solid)
+        winrust_common::client_frame::init(h, crate::ui::sc(96));
+        // Frame first, glass second: changing non-client rendering after the accent policy can clear Windows' blur.
         let own = if winrust_common::glass::per_pixel_now() {
             winrust_common::glass::per_pixel(h, true);
             winrust_common::glass::apply(h, pal().bg);
@@ -229,7 +224,6 @@ unsafe fn window(owner: HWND, job: Arc<Job>) -> HWND {
         };
         let st = Box::new(Win { job, owner, hot: false, failed_view: false, fonts, own });
         SetWindowLongPtrW(h, GWLP_USERDATA, Box::into_raw(st) as isize);
-        crate::ui::dark_title(h);
         SetTimer(h, 1, 100, None);
         h
     }
@@ -273,7 +267,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         KillTimer(h, 1);
                         let mut r: RECT = std::mem::zeroed();
                         GetWindowRect(h, &mut r);
-                        SetWindowPos(h, null_mut(), 0, 0, r.right - r.left, r.bottom - r.top + crate::ui::sc(90), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        let r = winrust_common::client_frame::popup_rect(h, r.right - r.left, r.bottom - r.top + crate::ui::sc(90));
+                        SetWindowPos(h, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
                         if s.own {
                             winrust_common::backdrop::live_capture(h); // WinRust's live blur: the taller window
                         }
@@ -424,6 +419,10 @@ unsafe fn paint(h: HWND, s: &Win, pdc: HDC) {
         if let Some(c) = canvas.as_mut() {
             c.snapshot(); // what is still this background at the end is glass
         }
+        let caption = winrust_common::client_frame::height(h);
+        winrust_common::client_frame::paint(h, dc, rc.right, rc.bottom, s.fonts.1 as isize);
+        SetViewportOrgEx(dc, 0, caption, null_mut());
+        rc.bottom -= caption;
         SetBkMode(dc, TRANSPARENT as i32);
         let j = &s.job;
         let (l, r) = (sc(20), rc.right - sc(20));
@@ -475,6 +474,8 @@ unsafe fn paint(h: HWND, s: &Win, pdc: HDC) {
         let b = button(&rc);
         round(dc, b, if s.hot { p.active } else { p.hover }, sc(8));
         text(dc, s.fonts.1, if finished { t!("Закрыть", "Close") } else { t!("Отмена", "Cancel") }, b, p.text, DT_CENTER);
+        rc.bottom += caption;
+        SetViewportOrgEx(dc, 0, 0, null_mut());
         match canvas.as_mut() {
             Some(c) => {
                 c.matte(winrust_common::glass::panel_glass_alpha());
