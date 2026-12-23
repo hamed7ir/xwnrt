@@ -55,6 +55,39 @@ pub(crate) fn cli(args: &[String]) -> i32 {
     }
     let usage = t!("использование: plugin-launcher list | install <плагин>...|all --yes | update <плагин>|all | uninstall <плагин> | rollback --yes | try [минут] [--lang en|ru|ja|pt|zh]", "usage: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes | try [minutes] [--lang en|ru|ja|pt|zh]", ja: "使い方: plugin-launcher list | install <プラグイン>...|all --yes | update <プラグイン>|all | uninstall <プラグイン> | rollback --yes [--lang en|ru|ja|pt|zh]", pt: "uso: plugin-launcher list | install <plugin>...|all --yes | update <plugin>|all | uninstall <plugin> | rollback --yes [--lang en|ru|ja|pt|zh]", zh: "用法：plugin-launcher list | install <插件>...|all --yes | update <插件>|all | uninstall <插件> | rollback --yes [--lang en|ru|ja|pt|zh]");
     let result = match words.as_slice() {
+        ["reset-desktops"] if yes => {
+            if winrust_common::glass::build() != 15035 {
+                say("Desktop reset is only supported on the Windows 10 build 15035 kit.");
+                return 1;
+            }
+            let result = (|| {
+                let mut attempts = 0;
+                let (service, ids) = loop {
+                    match winrust_common::virtual_desktops::Desktops::open()
+                        .and_then(|service| Ok((service.ids()?, service))) {
+                        Ok((ids, service)) if !ids.is_empty() => break (service, ids),
+                        Err(hr) if attempts >= 8 => return Err(hr),
+                        Ok(_) if attempts >= 8 => return Err(0x8000ffffu32 as i32),
+                        _ => {
+                            attempts += 1;
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    }
+                };
+                let first = ids[0];
+                if service.current()? != first { service.switch(first)?; }
+                for &id in ids.iter().skip(1).rev() {
+                    service.remove(id, first)?;
+                    say(&format!("Removed desktop {id:032x}; Windows kept its windows on the first desktop."));
+                }
+                if service.ids()?.as_slice() != [first] { return Err(0x8000ffffu32 as i32); }
+                Ok(ids.len() - 1)
+            })();
+            return match result {
+                Ok(count) => { say(&format!("Desktop reset verified: removed {count}; one desktop remains.")); 0 }
+                Err(hr) => { say(&format!("Could not complete desktop reset (HRESULT {hr:#010x}).")); 1 }
+            };
+        }
         ["list"] => {
             for p in PLUGINS {
                 say(&format!("{:<16}{}", p.name, if p.actions.is_none() { t!("заглушка", "stub", ja: "未実装", pt: "esboço", zh: "占位") } else if (p.installed)() { t!("установлен", "installed", ja: "インストール済み", pt: "instalado", zh: "已安装") } else { t!("не установлен", "not installed", ja: "未インストール", pt: "não instalado", zh: "未安装") }));

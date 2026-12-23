@@ -19,14 +19,18 @@ impl Drop for Handle {
 
 impl Handle {
     fn open(name: &str, access: u32) -> Result<Self, String> {
+        Self::open_raw(name, access).map_err(|error| format!("{name}: {error}"))
+    }
+
+    fn open_raw(name: &str, access: u32) -> std::io::Result<Self> {
         let scm = unsafe { OpenSCManagerW(null(), null(), SC_MANAGER_CONNECT) };
         if scm.is_null() {
-            return Err(service_error(name));
+            return Err(std::io::Error::last_os_error());
         }
         let scm = Self(scm);
         let service = unsafe { OpenServiceW(scm.0, wide(name).as_ptr(), access) };
         if service.is_null() {
-            return Err(service_error(name));
+            return Err(std::io::Error::last_os_error());
         }
         Ok(Self(service))
     }
@@ -69,6 +73,11 @@ fn settled_status(name: &str) -> Result<u32, String> {
 
 pub(super) fn can_configure(name: &str) -> bool {
     Handle::open(name, SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS).is_ok()
+}
+
+pub(super) fn service_missing(name: &str) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SERVICE_DOES_NOT_EXIST;
+    Handle::open_raw(name, SERVICE_QUERY_STATUS).is_err_and(|error| error.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST as i32))
 }
 
 pub(super) fn is_stopped(name: &str) -> Result<bool, String> {

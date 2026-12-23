@@ -2,14 +2,14 @@
 use crate::*;
 use windows_sys::Win32::System::Registry::{
     HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, RRF_RT_REG_DWORD,
-    RegCloseKey, RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegFlushKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 
 mod dword_snapshot;
 mod service_control;
 mod service_state;
 use dword_snapshot::{Dword, backup_and_set, restore};
-use service_control::{can_configure, change_start, current_state, ensure_state, is_stopped};
+use service_control::{can_configure, change_start, current_state, ensure_state, is_stopped, service_missing};
 use service_state::{ServiceState, restore_start_and_state};
 
 pub(crate) fn rx_dir() -> PathBuf {
@@ -29,6 +29,12 @@ const AUTO_RESTART_SHELL: dword_snapshot::OptionalDwordBackup<'static> = dword_s
     target: (WINLOGON_KEY, "AutoRestartShell"),
     saved: (RX_STATE, "AutoRestartShell"),
     absent: (RX_STATE, "AutoRestartShellAbsent"),
+};
+const EDGE_UI_KEY: &str = r"HKLM\SOFTWARE\Policies\Microsoft\Windows\EdgeUI";
+const LEGACY_EDGE_SWIPE: dword_snapshot::OptionalDwordBackup<'static> = dword_snapshot::OptionalDwordBackup {
+    target: (EDGE_UI_KEY, "AllowEdgeSwipe"),
+    saved: (RX_STATE, "AllowEdgeSwipe"),
+    absent: (RX_STATE, "AllowEdgeSwipeAbsent"),
 };
 const MISSING_AUTO_RESTART_BACKUP: Tr = Tr(
     "нет копии AutoRestartShell: значение оставлено как есть",
@@ -97,6 +103,21 @@ fn trim_write((key, name): Dword<'_>, value: u32) -> Result<(), String> {
     Ok(())
 }
 
+fn edge_write(address: Dword<'_>, value: u32) -> Result<(), String> {
+    if address.0 == EDGE_UI_KEY && trim_read(address)?.is_none() {
+        let subkey = trim_subkey(address.0);
+        let mut handle = null_mut();
+        let code = unsafe {
+            RegCreateKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, null_mut(), 0, KEY_SET_VALUE, null_mut(), &mut handle, null_mut())
+        };
+        if code != ERROR_SUCCESS {
+            return Err(trim_registry_error(address.0, address.1, code));
+        }
+        unsafe { RegCloseKey(handle) };
+    }
+    trim_write(address, value)
+}
+
 fn saved_service_state(name: &str) -> Result<Option<ServiceState>, String> {
     let Some(value) = trim_read((RX_STATE, &format!("{name}State")))? else { return Ok(None) };
     ServiceState::from_status(value).map(Some).ok_or_else(|| tf!("{name}: неверное сохранённое состояние {value}",
@@ -135,6 +156,10 @@ fn apply_service_setting(name: &str, start: u32) -> Result<(), String> {
 fn restore_service_setting(name: &str) -> Result<bool, String> {
     let Some(start) = trim_read((RX_STATE, name))? else { return Ok(false) };
     let key = svc_key(name);
+    if trim_read((&key, "Start"))?.is_none() && service_missing(name) {
+        log(&format!("{name}: service absent; saved settings retained"));
+        return Ok(false);
+    }
     let scm = (|| {
         let Some(state) = saved_service_state(name)? else {
             return restore((&key, "Start"), (RX_STATE, name), trim_read, trim_write);
@@ -384,6 +409,7 @@ pub(crate) fn rx_installed() -> bool {
     // An interrupted or damaged installation can still have registry changes to undo.
     rx_dir().join("rust-explorer.exe").is_file()
         || !matches!(AUTO_RESTART_SHELL.load(trim_read), Ok(None))
+        || !matches!(LEGACY_EDGE_SWIPE.load(trim_read), Ok(None))
 }
 
 pub(crate) fn rx_install() -> Result<(), String> {
@@ -444,7 +470,11 @@ pub(crate) fn rx_install() -> Result<(), String> {
             WARN.lock().unwrap().push(t!("задача rs-overlay не создана: запуск через Run, с задержкой Windows", "rs-overlay task was not created: it starts via Run, with a Windows startup delay", ja: "rs-overlay タスクを作成できませんでした: Windows の起動遅延付きで Run 経由で起動します", pt: "a tarefa rs-overlay não foi criada: ela inicia pelo Run, com o atraso de inicialização do Windows", zh: "rs-overlay 计划任务未创建：它将通过 Run 启动，会有 Windows 启动延迟").into());
             run("reg", &["add", RUN_KEY, "/v", "rs-overlay", "/t", "REG_SZ", "/d", &format!("\"{}\" --overlay", sh.display()), "/f"])?;
         }
-        // on by default, but an update keeps the user's choice: turning it off in the gear menu must survive a reinstall
+        // Explorer's desktop is the default: Store apps keep their normal host and no desktop hand-back is needed.
+        // The custom WinRust desktop remains available in settings; an explicit choice survives a reinstall.
+        if first_setup || winrust_common::reg::get_dword(RX_SWITCH, "NativeDesktop").is_none() {
+            run("reg", &["add", RX_SWITCH, "/v", "NativeDesktop", "/t", "REG_DWORD", "/d", "1", "/f"])?;
+        }
         if first_setup || winrust_common::reg::get_dword(RX_SWITCH, "ReplaceExplorer").is_none() {
             run("reg", &["add", RX_SWITCH, "/v", "ReplaceExplorer", "/t", "REG_DWORD", "/d", "1", "/f"])?;
         }
@@ -453,6 +483,8 @@ pub(crate) fn rx_install() -> Result<(), String> {
         } else {
             WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
         }
+        // Kit 49 experimented with this policy; kit 50 only restores its saved baseline and never applies it again.
+        soft("restore legacy EdgeUI AllowEdgeSwipe", LEGACY_EDGE_SWIPE.restore(trim_read, edge_write, remove_dword).map(|_| ()));
         if first_setup {
             apply_service_trim();
             remove_dword(RX_SETUP_PENDING)?;
@@ -474,6 +506,7 @@ pub(crate) fn rx_install() -> Result<(), String> {
 
 pub(crate) fn rx_uninstall() -> Result<(), String> {
     let has_snapshot = AUTO_RESTART_SHELL.load(trim_read)?.is_some();
+    let has_edge_snapshot = LEGACY_EDGE_SWIPE.load(trim_read)?.is_some();
     if !has_snapshot && trim_read(RX_SETUP_PENDING)? == Some(1) {
         // The installer writes the shell associations only after it captures the baseline.
         let dir = rx_dir();
@@ -484,11 +517,12 @@ pub(crate) fn rx_uninstall() -> Result<(), String> {
         }
         return remove_dword(RX_SETUP_PENDING);
     }
-    if !has_snapshot && !rx_dir().join("rust-explorer.exe").is_file() {
+    if !has_snapshot && !has_edge_snapshot && !rx_dir().join("rust-explorer.exe").is_file() {
         return Ok(());
     }
     let service_restore = restore_service_trim();
     // Windows may restart its shell again; our hooks off; then the shell back, unelevated, only if none is running
+    LEGACY_EDGE_SWIPE.restore(trim_read, edge_write, remove_dword)?;
     if !AUTO_RESTART_SHELL.restore(trim_read, trim_write, remove_dword)? && rx_dir().join("rust-explorer.exe").is_file() {
         WARN.lock().unwrap().push(MISSING_AUTO_RESTART_BACKUP.get().into());
     }
