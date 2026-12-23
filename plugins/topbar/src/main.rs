@@ -217,8 +217,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad }
-pub(crate) const OPTS: [(Opt, &str); 11] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab }
+pub(crate) const OPTS: [(Opt, &str); 13] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -230,8 +230,10 @@ pub(crate) const OPTS: [(Opt, &str); 11] = [
     (Opt::FontPct, "topbar-font-percent.txt"),
     (Opt::NoToasts, "topbar-no-toasts.txt"),
     (Opt::Touchpad, "topbar-touchpad.txt"), // winrust-rt: 0 = default (on for touch tablets), 1 = on, 2 = off
+    (Opt::StockTaskView, "topbar-stock-taskview.txt"),
+    (Opt::StockAltTab, "topbar-stock-alttab.txt"),
 ];
-static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; 11]> = std::sync::OnceLock::new();
+static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 fn opt_default(o: Opt) -> u32 {
     match o {
@@ -240,7 +242,7 @@ fn opt_default(o: Opt) -> u32 {
     }
 }
 
-fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; 11] {
+fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
     OPT_VALS.get_or_init(|| OPTS.map(|(o, f)| std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or(opt_default(o)).into()))
 }
 
@@ -316,6 +318,7 @@ thread_local! {
     static EP: RefCell<Option<IAudioEndpointVolume>> = const { RefCell::new(None) };
     static TB_MSG: Cell<u32> = const { Cell::new(0) }; // "TaskbarCreated"
     static LEND_MSG: Cell<u32> = const { Cell::new(0) }; // winrust-rt: uwp::LEND_MSG (Explorer lent / handed back)
+    static ACTION_MSG: Cell<u32> = const { Cell::new(0) }; // winrust-rt: Win+A from reshell opens our action center
     static SH_MSG: Cell<u32> = const { Cell::new(0) }; // "SHELLHOOK": window events for the shell (we are the shell hook window without explorer)
     static EXP_TRAY: Cell<HWND> = const { Cell::new(null_mut()) }; // explorer's taskbar we registered with
     static FLASH: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) }; // windows asking for attention (FlashWindowEx) until activated (#129)
@@ -595,6 +598,9 @@ unsafe fn tip_font() -> HFONT {
 }
 
 unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_ERASEBKGND {
+        return 1; // winrust-rt: no white stock-window erase behind the themed popup
+    }
     if msg != WM_PAINT {
         return DefWindowProcW(hwnd, msg, wp, lp);
     }
@@ -602,12 +608,18 @@ unsafe extern "system" fn tip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
     let dc = BeginPaint(hwnd, &mut ps);
     let mut r: RECT = zeroed();
     GetClientRect(hwnd, &mut r);
-    fill(dc, r, pal().line, sc(8));
-    fill(dc, RECT { left: 1, top: 1, right: r.right - 1, bottom: r.bottom - 1 }, pal().bg, sc(8));
+    let bg = card();
+    // winrust-rt: plain GDI is reliable on 15035; the GDI+ tooltip path could leave a white rectangle with no readable text.
+    let back = CreateSolidBrush(bg);
+    FillRect(dc, &r, back);
+    let edge = CreateSolidBrush(pal().line);
+    FrameRect(dc, &r, edge);
+    DeleteObject(back as _);
+    DeleteObject(edge as _);
     let f = tip_font();
     let of = SelectObject(dc, f);
     SetBkMode(dc, TRANSPARENT as i32);
-    SetTextColor(dc, pal().text);
+    SetTextColor(dc, fly::start::ink_on(bg));
     let mut tr = RECT { left: sc(8), top: sc(5), right: r.right - sc(8), bottom: r.bottom - sc(5) };
     TIP.with_borrow(|s| DrawTextW(dc, wide(s).as_ptr(), -1, &mut tr, DT_LEFT | DT_NOPREFIX | DT_WORDBREAK));
     SelectObject(dc, of);
@@ -692,15 +704,16 @@ unsafe fn show_tip(s: String, cx: i32) {
     let (w, h) = (r.right + sc(16), r.bottom + sc(10));
     TIP.set(s);
     SetWindowRgn(tw, CreateRoundRectRgn(0, 0, w + 1, h + 1, rr(8), rr(8)), 1);
-    if vert() {
-        let y = (cx - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(4)).max(sc(4));
-        SetWindowPos(tw, HWND_TOPMOST, side_x(w), y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        InvalidateRect(tw, null(), 1);
-        return;
-    }
-    let x = (cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4));
-    SetWindowPos(tw, HWND_TOPMOST, x, if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) }, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    InvalidateRect(tw, null(), 1);
+    let (x, y) = if vert() {
+        (side_x(w), (cx - h / 2).min(GetSystemMetrics(SM_CYSCREEN) - h - sc(4)).max(sc(4)))
+    } else {
+        ((cx - w / 2).min(GetSystemMetrics(SM_CXSCREEN) - w - sc(4)).max(sc(4)), if at_top() { bar_h() - bar_off() + sc(6) } else { bar_top() + bar_off() - h - sc(6) })
+    };
+    // winrust-rt: paint the theme before Windows reveals the popup; showing first exposed a white frame on slow devices.
+    SetWindowPos(tw, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    InvalidateRect(tw, null(), 0);
+    UpdateWindow(tw);
+    ShowWindow(tw, SW_SHOWNOACTIVATE);
 }
 
 // ---------- Alt+Tab switcher: a grid of the open windows with live previews, most recently used first (#92) ----------
@@ -906,6 +919,7 @@ unsafe fn set_state(hwnd: HWND, state: usize) {
 /// winrust-rt: the bar takes the task manager window role (minimized windows hide properly, HSHELL_GETMINRECT) when no
 /// Explorer taskbar is there and the role is free or left on a dead window.
 unsafe fn take_taskman(hwnd: HWND) {
+    if i18n::style::native_desktop() { return; }
     let t = winrust_common::uwp::taskman();
     if find_other("Shell_TrayWnd").is_null() && t != hwnd && (t.is_null() || IsWindow(t) == 0) {
         let ok = winrust_common::uwp::set_taskman(hwnd);
@@ -1197,6 +1211,7 @@ unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> i32 {
     let ours = String::from_utf16_lossy(&cls[..n]) == "topbar";
     let skipped = SKIP.with_borrow(|s| s.contains(&h));
     if IsWindowVisible(h) != 0 && GetWindow(h, GW_OWNER).is_null() && cloaked == 0 && !ours && GetWindowTextLengthW(h) > 0 && (ex & WS_EX_TOOLWINDOW == 0 || ex & WS_EX_APPWINDOW != 0) && !skipped {
+        charms::edge::suppress_native(h);
         (*(lp as *mut Vec<HWND>)).push(h);
     }
     1
@@ -1726,8 +1741,8 @@ fn refresh_status() {
             // The empty-tray check below misses this when some icons already reached the bar.
             announce();
         }
-        if !up && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
-            notif::poll(); // Explorer shows the pop-ups itself when it is there (#223)
+        if (!up || i18n::style::native_desktop()) && n % 4 == 1 && opt(Opt::NoToasts) == 0 {
+            notif::poll(); // winrust-rt: with Windows' Action Center suppressed, ours still reads the notification store
         }
         if TAPPS.with_borrow(|t| t.is_empty()) && n % 4 == 2 {
             announce(); // no icons yet (apps started before us, or explorer restarted): ask them to register again
@@ -1812,7 +1827,7 @@ unsafe fn power_click(key: i32) {
     } else {
         (t!("Выключить компьютер?", "Shut down the computer?", ja: "コンピューターをシャットダウンしますか?", pt: "Desligar o computador?", zh: "要关闭计算机吗？"), "/s")
     };
-    if MessageBoxW(BAR.load(Relaxed) as HWND, wide(q).as_ptr(), wide("WinRust").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND) == IDYES {
+    if winrust_common::confirm::ask(BAR.load(Relaxed) as HWND, "WinRust", q, true) {
         let _ = Command::new("shutdown.exe").args([arg, "/t", "0"]).creation_flags(NO_WINDOW).spawn();
     }
 }
@@ -3681,16 +3696,8 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
         // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
-        TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
-        TASKVIEW if left => {
-            if IsWindowVisible(SWWND.get()) != 0 {
-                SWITCHING.store(false, Relaxed);
-                alt_done(true);
-            } else {
-                SWITCHING.store(true, Relaxed);
-                alt_tab(false);
-            }
-        }
+        TASKVIEW if left && opt(Opt::StockTaskView) != 0 => keys(&[VK_LWIN, VK_TAB]),
+        TASKVIEW if left => charms::open(charms::Pane::Switcher),
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
@@ -3738,8 +3745,14 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         0 if left => fly::toggle_click(fly::Kind::Start),
         0 => start_menu(),
         1.. => {
-            let (wins, lnk) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| (b.wins.clone(), b.pin.and_then(|p| PINS.with_borrow(|p2| p2.get(p).map(|x| x.lnk.clone()))))).unwrap_or_default());
+            let (wins, lnk, target) = BTNS.with_borrow(|b| b.get(h as usize).map(|b| {
+                let pin = b.pin.and_then(|p| PINS.with_borrow(|pins| pins.get(p).map(|x| (x.lnk.clone(), x.target.clone()))));
+                (b.wins.clone(), pin.as_ref().map(|x| x.0.clone()), pin.map(|x| x.1).unwrap_or_default())
+            })).unwrap_or_default();
             match (wins.first(), left) {
+                (None, true) if i18n::style::tray_restore() && tray_icon_of(&target).is_some() => {
+                    tray_click(tray_icon_of(&target).unwrap(), true);
+                }
                 // not running: launch the pinned app (a Store app may have updated since the pins were loaded)
                 (None, true) => lnk.iter().for_each(|l| {
                     PINS.with_borrow_mut(|p| p.iter_mut().filter(|x| x.lnk == *l).for_each(|x| x.target = fix_msix_pin(l, &x.target).unwrap_or(std::mem::take(&mut x.target))));
@@ -3840,6 +3853,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         second::invalidate();
         return 0;
     }
+    if msg != 0 && msg == ACTION_MSG.get() {
+        charms::open(charms::Pane::Action);
+        return 1;
+    }
     if msg != 0 && msg == LEND_MSG.get() {
         // winrust-rt: Explorer is about to be lent for a Store app (wp 1): give up the task manager role so its taskbar can
         // take it; handed back (wp 0): take it again (common/src/uwp.rs tell_bar)
@@ -3917,7 +3934,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
-        ALT_TAB => alt_tab(wp == 1),
+        ALT_TAB => {
+            if IsWindowVisible(SWWND.get()) != 0 { alt_done(true); }
+            charms::alt_tab(wp == 1);
+        }
         WIN_NUM => win_num(wp),
         WIN_X => start_menu(),
         WIN_V => {
@@ -3927,8 +3947,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         0x031D => hist::on_update(hwnd), // WM_CLIPBOARDUPDATE
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(),
-        ALT_UP if wp == 2 => alt_close(),
-        ALT_UP => alt_done(wp == 1),
+        ALT_UP if wp == 2 => charms::alt_close(),
+        ALT_UP => charms::alt_done(wp == 1),
         TOAST => {
             let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
             if !text.is_empty() && !fly::any_open() {
@@ -4191,6 +4211,7 @@ fn main() {
         TB_MSG.set(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()));
         SH_MSG.set(RegisterWindowMessageW(wide("SHELLHOOK").as_ptr()));
         LEND_MSG.set(RegisterWindowMessageW(wide(winrust_common::uwp::LEND_MSG).as_ptr()));
+        ACTION_MSG.set(RegisterWindowMessageW(wide("WinRust-CharmsAction").as_ptr()));
         SetProcessDPIAware();
         let dc = GetDC(null_mut());
         SCALE.set(GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0);
@@ -4198,7 +4219,7 @@ fn main() {
         SHOWN.set(std::fs::read_to_string(appdata_file("topbar-tray.txt")).ok().map(|s| s.lines().map(str::to_string).collect()));
         load_pins();
         fly::init(GetModuleHandleW(null()));
-        thread::spawn(fly::load_apps);
+        thread::spawn(move || fly::load_apps(sc(30)));
         thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
         thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
         let hi = GetModuleHandleW(null());
@@ -4241,9 +4262,7 @@ fn main() {
         // Without explorer nobody is the "taskman" window, so Windows treats minimized windows as loose icons and leaves
         // them as caption stubs on the desktop. Becoming that window (what explorer's taskbar does) makes them hide properly
         // and gets us HSHELL_GETMINRECT. Only when explorer's taskbar is absent: with it running its own registration stays.
-        if find_other("Shell_TrayWnd").is_null() {
-            winrust_common::uwp::set_taskman(hwnd);
-        }
+        take_taskman(hwnd);
         // window events for the shell (minimize target, HSHELL_FLASH): also next to explorer, whose taskbar we hide
         RegisterShellHookWindow(hwnd);
         hide_taskbar();

@@ -39,6 +39,12 @@ thread_local! {
     static S: Cell<State> = const { Cell::new(State { bar: 0, card: 0, open: false, t0: None, opening: false, hot: -1, own: false, own_card: false, rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, card_rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0 }) };
 }
 
+pub(super) unsafe fn owns(target: HWND) -> bool {
+    let state = S.get();
+    [state.bar, state.card].into_iter().any(|window|
+        window != 0 && (target == window as HWND || IsChild(window as HWND, target) != 0))
+}
+
 fn st() -> State {
     S.get()
 }
@@ -307,10 +313,6 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             } else if k == VK_RETURN && hot >= 0 {
                 act(hot);
             }
-            0
-        }
-        WM_ACTIVATE if (wp & 0xFFFF) as u32 == WA_INACTIVE => {
-            close(); // a tap or click elsewhere
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),

@@ -34,6 +34,7 @@ const HK: i32 = 1_500_000_000;
 thread_local! {
     static BG: Cell<(i32, i32, u32, u64, isize)> = const { Cell::new((0, 0, 0, 0, 0)) }; // w, h, colour, wallpaper / glass key, bitmap (0 none yet, -1 no wallpaper)
     static SORT: Cell<u8> = const { Cell::new(0) }; // Apps view: 0 by name, 1 by most used
+    static JUMP: Cell<Option<char>> = const { Cell::new(None) };
     static LAY: RefCell<AppsLay> = RefCell::new(AppsLay::default()); // the Apps view / results layout
     static HOME: RefCell<HomeLay> = RefCell::new(HomeLay::default()); // the tile layout
     static CHECK: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // when the tile sizes were last compared
@@ -43,6 +44,10 @@ thread_local! {
     static DESKTOP_MIGRATED: Cell<bool> = const { Cell::new(false) }; // old file-based hide flag migrated to the pin list
     static SEE_THROUGH: Cell<Option<bool>> = const { Cell::new(None) }; // cached see-through setting
     static SEE_BMP: Cell<(i32, i32, isize, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // screen_w, screen_h, bitmap, cap_w, cap_h
+    static BG_RETRY: Cell<u64> = const { Cell::new(0) };
+    static BG_KEY: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
+    static SEE_COMPOSED: Cell<(i32, i32, u32, isize)> = const { Cell::new((0, 0, 0, 0)) };
+    static SEE_RETRY: Cell<u64> = const { Cell::new(0) };
 }
 
 #[allow(dead_code)]
@@ -135,7 +140,12 @@ pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
     m.item(4, "", t!("Открепить от начального экрана", "Unpin from Start", ja: "スタートからピン留めを外す", pt: "Desafixar do Iniciar", zh: "从“开始”屏幕取消固定"));
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
-    match popup(hw, m, At::Point(pt.x, pt.y)) {
+    KillTimer(hw, 1);
+    KillTimer(hw, 3);
+    let picked = popup(hw, m, At::Point(pt.x, pt.y));
+    SetTimer(hw, 1, 1000, None);
+    SetTimer(hw, 3, 16, None);
+    match picked {
         Pick::Item(4) => desktop_hide(true),
         Pick::Item(id) if (10..=13).contains(&id) => set_tile_size("desktop", TILE_SIZES[(id - 10) as usize]),
         _ => {}
@@ -261,16 +271,26 @@ fn background_key() -> u64 {
     h.finish()
 }
 
+fn drop_see_composed() {
+    let (_, _, _, bitmap) = SEE_COMPOSED.replace((0, 0, 0, 0));
+    if bitmap != 0 { unsafe { DeleteObject(bitmap as _) }; }
+}
+
 /// The background, drawn once into a cached screen-sized bitmap (the blurred wallpaper or the see-through desktop capture
 /// under a veil) and copied each paint; a solid fill when the tiles are not glass or there is no picture wallpaper.
 unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
+    let _profile = start_profile::span(start_profile::Phase::Background81);
     if tile_glass() {
         // see-through: capture the actual desktop (with any open apps) and blur it
         if see_through() {
             let mut see = SEE_BMP.get();
             let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-            if see.2 == 0 || see.0 != sw || see.1 != sh {
-                if see.2 != 0 {
+            let retry = see.2 < 0 && now_ms().saturating_sub(SEE_RETRY.get()) >= 2000;
+            if see.2 == 0 || retry || see.0 != sw || see.1 != sh {
+                drop_see_composed();
+                let _profile = start_profile::span(start_profile::Phase::Rebuild81);
+                SEE_RETRY.set(now_ms());
+                if see.2 > 0 {
                     DeleteObject(see.2 as _);
                 }
                 if let Some((bmp, cw, ch, _hash)) = capture_see_through(sw, sh) {
@@ -282,18 +302,49 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
             }
             if see.2 > 0 {
                 let src = CreateCompatibleDC(dc);
-                let old = SelectObject(src, see.2 as _);
-                SetStretchBltMode(dc, HALFTONE);
-                SetBrushOrgEx(dc, 0, 0, null_mut());
-                StretchBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, see.3, see.4, SRCCOPY);
+                let mut composed = SEE_COMPOSED.get();
+                if (composed.0, composed.1, composed.2) != (cx.w, cx.h, bgc) {
+                    drop_see_composed();
+                    let temp = CreateCompatibleDC(dc);
+                    let bitmap = CreateCompatibleBitmap(dc, cx.w, cx.h);
+                    if !temp.is_null() && !bitmap.is_null() && !src.is_null() {
+                        let old = SelectObject(src, see.2 as _);
+                        let previous = SelectObject(temp, bitmap);
+                        SetStretchBltMode(temp, HALFTONE);
+                        SetBrushOrgEx(temp, 0, 0, null_mut());
+                        StretchBlt(temp, 0, 0, cx.w, cx.h, src, 0, 0, see.3, see.4, SRCCOPY);
+                        i18n::glass::veil(temp, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bgc, 190);
+                        SelectObject(temp, previous);
+                        SelectObject(src, old);
+                        composed = (cx.w, cx.h, bgc, bitmap as isize);
+                        SEE_COMPOSED.set(composed);
+                    } else {
+                        if !bitmap.is_null() { DeleteObject(bitmap); }
+                        composed = (0, 0, 0, 0);
+                    }
+                    if !temp.is_null() { DeleteDC(temp); }
+                }
+                if composed.3 == 0 || src.is_null() {
+                    if !src.is_null() { DeleteDC(src); }
+                } else {
+                let old = SelectObject(src, composed.3 as _);
+                BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
                 SelectObject(src, old);
                 DeleteDC(src);
-                i18n::glass::veil(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bgc, 190);
                 return;
+                }
             }
         }
         let mut e = BG.get();
-        if e.4 == 0 || (e.0, e.1, e.2, e.3) != (cx.w, cx.h, bgc, background_key()) {
+        let now = now_ms();
+        let key = match BG_KEY.get() {
+            Some((at, key)) if now.saturating_sub(at) < 1000 => key,
+            _ => { let key = background_key(); BG_KEY.set(Some((now, key))); key }
+        };
+        let retry = e.4 < 0 && now_ms().saturating_sub(BG_RETRY.get()) >= 2000;
+        if e.4 == 0 || retry || (e.0, e.1, e.2, e.3) != (cx.w, cx.h, bgc, key) {
+            let _profile = start_profile::span(start_profile::Phase::Rebuild81);
+            BG_RETRY.set(now_ms());
             if e.4 > 0 {
                 DeleteObject(e.4 as _);
             }
@@ -311,7 +362,7 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
                 DeleteObject(bmp as _);
                 -1
             };
-            e = (cx.w, cx.h, bgc, background_key(), h);
+            e = (cx.w, cx.h, bgc, key, h);
             BG.set(e);
         }
         if e.4 > 0 {
@@ -454,6 +505,12 @@ struct AppsLay {
     ncols: i32,
 }
 
+impl AppsLay {
+    fn jump_position(&self, letter: char, colw: i32, limit: i32) -> Option<i32> {
+        self.heads.iter().find(|head| head.2 == letter).map(|head| (head.0 * colw).min(limit.max(0)))
+    }
+}
+
 /// A hash of two index lists (the layout cache keys).
 fn fnv(a: &[usize], b: &[usize]) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
@@ -535,6 +592,7 @@ unsafe fn fring(dc: HDC, cx: &Ctx, fi: usize, rc: RECT) {
 }
 
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
+    let _profile = start_profile::span(start_profile::Phase::Win81);
     let (w, h) = (cx.w, cx.h);
     let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
     let bgc = bg_color();
@@ -545,7 +603,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let searching = !d.query.is_empty();
     let apps_view = !searching && cx.view == View::AllApps;
     let apps_mode = searching || apps_view;
-    if APPS_MODE.replace(apps_mode) != apps_mode {
+    if APPS_MODE.replace(apps_mode) != apps_mode && !i18n::style::reduce_motion() {
         SWITCH.set(Some(std::time::Instant::now()));
     }
     let slide = if apps_mode {
@@ -573,7 +631,6 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if searching || apps_view {
         let top = sc(LIST_TOP);
         let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
-        let scroll = scroll_area(0, area, true);
         let (colw, rowh) = (sc(COL_W), sc(ROW_H));
         let rows = ((foot_top - top) / rowh).max(2);
         let by_used = apps_view && SORT.get() == 1;
@@ -581,9 +638,17 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         let key = (if searching { 2 } else { by_used as u8 }, n, rows, d.serial);
         let mut lay = LAY.take();
         if lay.key != key || (lay.ents.is_empty() && n > 0) {
+            let _profile = start_profile::span(start_profile::Phase::Layout81);
             lay = build_apps(d, searching, by_used, rows);
             lay.key = key;
         }
+        let content_w = lm + lay.ncols * colw + lm / 2;
+        if let Some(letter) = JUMP.take() {
+            if let Some(position) = lay.jump_position(letter, colw, content_w - w) {
+                scroll_to(0, position);
+            }
+        }
+        let scroll = scroll_area(0, area, true);
         let ipx = sc(30);
         let rc_of = |col: i32, row: i32| {
             let x = lm + col * colw - scroll + slide;
@@ -620,19 +685,22 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             keep_in_view(cx, cx.focus, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
         }
         if !lay.heads.is_empty() {
-            SelectObject(dc, f.get(22, 300, false));
-            for &(c, r, l) in &lay.heads {
-                let hx = lm + c * colw - scroll + slide;
-                if hx + colw > 0 && hx < w {
-                    text(dc, &l.to_string(), RECT { left: hx + sc(8), top: top + r * rowh, right: hx + colw, bottom: top + (r + 1) * rowh }, dim, DT_LEFT);
-                }
+            let first = lay.heads.partition_point(|head| head.0 < lo);
+            for (index, &(col, row, letter)) in lay.heads.iter().enumerate().skip(first).take_while(|(_, head)| head.0 <= hi) {
+                let rect = rc_of(col, row);
+                if rect.right <= 0 || rect.left >= w { continue; }
+                let action = Act::Model(A_HEAD + index as u16);
+                lit(dc, cx, action, HK + 200 + index as i32, rect, 0);
+                SelectObject(dc, f.get(22, 300, false));
+                text(dc, &letter.to_string(), RECT { left: rect.left + sc(8), ..rect }, WHITE, DT_LEFT);
+                push_clipped(&mut v, rect, screen_rc, action);
             }
         }
         if n == 0 {
             SelectObject(dc, f.get(16, 300, false));
             text(dc, t_none(), RECT { left: lm, top, right: w - rm, bottom: top + rowh }, dim, DT_LEFT);
         }
-        scroll_content(0, lm + lay.ncols * colw + lm / 2);
+        scroll_content(0, content_w);
         focus.extend(lay.ents.iter().map(|e| Act::Item(e.2, e.3)));
         LAY.set(lay);
         // under the title: the sort choice, or how many results
@@ -715,7 +783,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 text(dc, if g == 0 { t_pinned() } else { t_most_used() }, RECT { left: l, top: ty - sc(CAP), right: l + cw, bottom: ty - sc(4) }, dim, DT_LEFT);
             }
         }
-        if !lay.items.iter().any(|x| x.0 == LIST_PINNED) {
+        if !lay.items.iter().any(|x| matches!(x.0, LIST_PINNED | LIST_DESKTOP)) {
             let hint = t!(
                 "Здесь пока нет закреплённых приложений. Откройте «Приложения» стрелкой внизу, нажмите на приложение правой кнопкой мыши (или удерживайте палец) и выберите «Закрепить на начальном экране».",
                 "No pinned apps yet. Open Apps with the arrow below, right-click an app (or touch and hold it) and choose Pin to Start.",
@@ -828,11 +896,17 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if cx.user {
         v.extend(user_card(dc, cx, f, user, true));
     }
-    (v, focus, 1)
+    let cols = if apps_view && SORT.get() == 0 && alphabet_open() {
+        LAY.with_borrow(|lay| paint_alphabet(dc, cx, f, RECT { top: sc(HEAD), bottom: foot_top, ..screen_rc },
+            lay.heads.iter().map(|head| head.2), &mut v, &mut focus))
+    } else { 1 };
+    (v, focus, cols)
 }
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
 pub(super) fn begin() {
+    BG_KEY.set(None);
+    drop_see_composed();
     let e = BG.replace((0, 0, 0, 0, 0));
     if e.4 > 0 {
         unsafe { DeleteObject(e.4 as _) };
@@ -843,11 +917,14 @@ pub(super) fn begin() {
         unsafe { DeleteObject(desktop as _) };
     }
     let see = SEE_BMP.get();
-    if see.2 != 0 {
+    if see.2 > 0 {
         unsafe { DeleteObject(see.2 as _) };
     }
     SEE_BMP.set((0, 0, 0, 0, 0));
+    BG_RETRY.set(0);
+    SEE_RETRY.set(0);
     SORT.set(0);
+    JUMP.set(None);
     LAY.take();
     HOME.take();
     CHECK.set(None);
@@ -855,6 +932,8 @@ pub(super) fn begin() {
 
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
 pub(super) fn end() {
+    BG_KEY.set(None);
+    drop_see_composed();
     let desktop = DESKTOP_BG.get();
     DESKTOP_BG.set(0);
     if desktop != 0 {
@@ -865,10 +944,12 @@ pub(super) fn end() {
         unsafe { DeleteObject(e.4 as _) };
     }
     let see = SEE_BMP.get();
-    if see.2 != 0 {
+    if see.2 > 0 {
         unsafe { DeleteObject(see.2 as _) };
     }
     SEE_BMP.set((0, 0, 0, 0, 0));
+    BG_RETRY.set(0);
+    SEE_RETRY.set(0);
     LAY.take();
     HOME.take();
 }
@@ -923,9 +1004,33 @@ pub(super) fn key(vk: u32, i: usize) -> Option<usize> {
 
 /// This model's own action (Act::Model(n)): the Apps view's sort choice; false = the panel stays.
 pub(super) unsafe fn act(n: u16) -> bool {
-    if n == M_NAME || n == M_USED {
-        SORT.set(if n == M_USED { 1 } else { 0 });
-        set_view(View::AllApps); // back to the first column
+    match n {
+        M_NAME | M_USED => {
+            SORT.set(if n == M_USED { 1 } else { 0 });
+            JUMP.set(None);
+            set_view(View::AllApps);
+        }
+        A_GRID_OFF => { close_alphabet(); }
+        n if n >= A_HEAD => open_alphabet(),
+        n if n >= A_LETTER => {
+            if let Some(letter) = choose_letter(n) {
+                JUMP.set(Some(letter));
+            }
+        }
+        _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppsLay;
+
+    #[test]
+    fn alphabet_jump_uses_heading_column_even_below_first_row() {
+        let layout = AppsLay { heads: vec![(0, 1, 'A'), (3, 4, 'B'), (8, 0, 'Z')], ..Default::default() };
+        assert_eq!(layout.jump_position('B', 260, 1200), Some(780));
+        assert_eq!(layout.jump_position('Z', 260, 1200), Some(1200));
+        assert_eq!(layout.jump_position('C', 260, 1200), None);
+    }
 }

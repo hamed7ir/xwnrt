@@ -14,6 +14,8 @@ mod start11;
 mod start7;
 #[path = "start81.rs"]
 mod start81;
+#[path = "start_profile.rs"]
+mod start_profile;
 #[path = "livetile.rs"]
 mod livetile; // winrust-rt: live tiles of the Windows 10 / 8.1 models
 use std::{
@@ -289,7 +291,7 @@ fn weekday_initials() -> [&'static str; 7] {
 // ---------- data ----------
 
 /// Background: collects the Start menu shortcuts once.
-pub fn load_apps() {
+pub fn load_apps(icon_px: i32) {
     fn walk(dir: &std::path::Path, depth: u8, out: &mut Vec<(String, Vec<u16>)>) {
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let p = e.path();
@@ -331,12 +333,22 @@ pub fn load_apps() {
     v.sort_by_key(|a| a.0.to_lowercase());
     v.dedup_by(|a, b| a.0.eq_ignore_ascii_case(&b.0));
     start::load_recent(&v); // winrust-rt: recent files and new apps for Start, read on this thread
-    {
+    let changed = {
         let mut g = APPS.lock().unwrap();
-        APPS_BASE.store(v.len(), Relaxed); // winrust-rt: under the lock, so a reader never sees the list and its length apart
-        *g = v;
+        let base = APPS_BASE.load(Relaxed).min(g.len());
+        // winrust-rt: an unchanged reload must not invalidate every Start layout and repaint the fullscreen 8.1 Apps view.
+        if base == v.len() && g[..base] == v {
+            false
+        } else {
+            APPS_BASE.store(v.len(), Relaxed); // under the lock, so a reader never sees the list and its length apart
+            *g = v.clone();
+            true
+        }
+    };
+    if changed {
+        APPS_GEN.fetch_add(1, Relaxed); // the open Start paints a genuinely new list (start::tick)
     }
-    APPS_GEN.fetch_add(1, Relaxed); // winrust-rt: the open Start paints the new list (start::tick)
+    start::warm_apps(&v, icon_px);
 }
 
 /// (display name, app id) of everything in the shell's Apps folder (what the Windows Start menu lists).
@@ -734,7 +746,7 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
     {
         let mut out: Vec<Net> = Vec::new();
         let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = null_mut();
-        let err = WlanGetAvailableNetworkList(h, g, 0, null(), &mut list);
+        let err = WlanGetAvailableNetworkList(h, g, WLAN_AVAILABLE_NETWORK_INCLUDE_ALL_MANUAL_HIDDEN_PROFILES, null(), &mut list);
         NO_ACCESS.store(err == ERROR_ACCESS_DENIED, Relaxed);
         if err == 0 {
             let l = &*list;
@@ -747,7 +759,7 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
                 let pn = String::from_utf16_lossy(&n.strProfileName[..n.strProfileName.iter().position(|&c| c == 0).unwrap_or(0)]);
                 let net = Net { ssid, q: n.wlanSignalQuality as i32, secure: n.bSecurityEnabled != 0, profile: (n.dwFlags & 2 != 0 && !pn.is_empty()).then_some(pn), connected: n.dwFlags & 1 != 0, auth: n.dot11DefaultAuthAlgorithm as i32, g: *g };
                 match out.iter_mut().find(|o| o.ssid == net.ssid) {
-                    Some(o) if o.q < net.q => *o = net,
+                    Some(o) if net_order(&net) < net_order(o) => *o = net,
                     Some(_) => {}
                     None => out.push(net),
                 }
@@ -756,31 +768,39 @@ unsafe fn read_one(h: HANDLE, g: &windows_sys::core::GUID) -> (Vec<Net>, Option<
         }
         out.sort_by_key(|n| (!n.connected, -n.q));
         let (mut size, mut data) = (0u32, null_mut());
-        let conn = (WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0).then(|| {
+        let connection = (WlanQueryInterface(h, g, wlan_intf_opcode_current_connection, null(), &mut size, &mut data, null_mut()) == 0).then(|| {
             let at = &*(data as *const WLAN_CONNECTION_ATTRIBUTES);
             let a = &at.wlanAssociationAttributes;
             let ssid = String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..a.dot11Ssid.uSSIDLength as usize]).to_string();
             let c = Conn { ssid, auth: at.wlanSecurityAttributes.dot11AuthAlgorithm as i32, q: a.wlanSignalQuality as i32, rx: a.ulRxRate / 1000, tx: a.ulTxRate / 1000, phy: phy_name(a.dot11PhyType as i32) };
+            let end = at.strProfileName.iter().position(|&unit| unit == 0).unwrap_or(at.strProfileName.len());
+            let profile = (end > 0).then(|| String::from_utf16_lossy(&at.strProfileName[..end]));
             WlanFreeMemory(data);
-            c
+            (c, profile)
         });
         // the network we are on can be missing from the scan list (hidden / not rescanned yet): show it anyway
-        if let Some(c) = &conn {
+        if let Some((c, profile)) = &connection {
             match out.iter().position(|n| n.ssid == c.ssid) {
                 Some(i) => {
                     out[i].connected = true;
+                    if profile.is_some() { out[i].profile = profile.clone(); }
                     out.swap(0, i);
                 }
-                None => out.insert(0, Net { ssid: c.ssid.clone(), q: c.q, secure: c.auth != 1, profile: Some(c.ssid.clone()), connected: true, auth: c.auth, g: *g }),
+                None => out.insert(0, Net { ssid: c.ssid.clone(), q: c.q, secure: c.auth != 1, profile: profile.clone(), connected: true, auth: c.auth, g: *g }),
             }
         }
-        (out, conn)
+        (out, connection.map(|(connection, _)| connection))
     }
 }
 
 static NET_READING: AtomicBool = AtomicBool::new(false);
+fn net_order(net: &Net) -> (bool, bool, i32) { (!net.connected, net.profile.is_none(), -net.q) }
 static NET_GEN: AtomicU32 = AtomicU32::new(0);
 const NETS_MSG: u32 = WM_APP + 0x72;
+const WM_START_ICONS: u32 = WM_APP + 0x73;
+thread_local! {
+    static ICON_REDRAW: Cell<bool> = const { Cell::new(false) };
+}
 
 /// Reads WLAN on a worker and posts the answer to the panel; no driver wait runs on its UI thread.
 unsafe fn read_nets(scan: bool) {
@@ -809,7 +829,7 @@ unsafe fn read_nets_worker() -> (Vec<Net>, Option<Conn>) {
         for n in o {
             // one entry per network: the adapter that is connected to it, else the one with the better signal
             match nets.iter_mut().find(|x| x.ssid == n.ssid) {
-                Some(x) if (n.connected && !x.connected) || (!x.connected && x.q < n.q) => *x = n,
+                Some(x) if net_order(&n) < net_order(x) => *x = n,
                 Some(_) => {}
                 None => nets.push(n),
             }
@@ -819,7 +839,7 @@ unsafe fn read_nets_worker() -> (Vec<Net>, Option<Conn>) {
         }
     });
     // winrust-rt: signal strength changes must not move a row under the finger between down and up
-    nets.sort_by_key(|n| (!n.connected, n.ssid.to_lowercase()));
+    nets.sort_by_key(|n| (!n.connected, n.profile.is_none(), n.ssid.to_lowercase()));
     nets.truncate(7);
     (nets, conn)
 }
@@ -986,6 +1006,10 @@ fn set_order(o: [u8; TILES as usize]) {
     let _ = std::fs::write(f, o.map(|i| i.to_string()).join(" "));
 }
 
+pub(crate) fn reset_tile_order() {
+    set_order(std::array::from_fn(|i| i as u8));
+}
+
 /// Top left of grid place `p`, in unscaled pixels.
 fn slot(p: usize) -> (i32, i32) {
     (16 + 112 * (p % 3) as i32, 16 + 84 * (p / 3) as i32)
@@ -1013,14 +1037,14 @@ fn dragging(g: (u8, (i32, i32), (i32, i32))) -> bool {
 
 /// One step of a glide toward `to`: frame-rate independent, about 90% of the way in 160 ms.
 fn glide(from: f32, to: f32, dt: f32) -> f32 {
-    if dt > 100.0 { to } else { to + (from - to) * (-dt / 70.0).exp() }
+    if i18n::style::reduce_motion() || dt > 100.0 { to } else { to + (from - to) * (-dt / 70.0).exp() }
 }
 
 /// Where each tile is drawn this frame, unscaled: the dragged one under the pointer, the others gliding to the places
 /// they would take if it were dropped now; after the drop it glides into its new place.
 unsafe fn tiles_drawn() -> [(i32, i32); TILES as usize] {
     let now = now_ms();
-    let dt = now.saturating_sub(TILE_T.replace(now)) as f32; // a long gap (the panel just opened) snaps them in place
+    let dt = if i18n::style::reduce_motion() { 1000.0 } else { now.saturating_sub(TILE_T.replace(now)) as f32 }; // a long gap (the panel just opened) snaps them in place
     let grab = TILE_GRAB.get().filter(|&g| dragging(g));
     let o = match grab {
         Some((t, _, (x, y))) => tile_under(x, y).map_or(order(), |u| moved(order(), t, u)),
@@ -1162,6 +1186,7 @@ fn rects(k: Kind) -> Vec<(RECT, Act)> {
 }
 
 fn act_at(k: Kind, x: i32, y: i32) -> Option<(RECT, Act)> {
+    if k == Kind::Start { return start::hit(x, y); }
     rects(k).into_iter().rev().find(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
 }
 
@@ -1382,7 +1407,7 @@ unsafe fn anim_step(hw: HWND) {
             kill_ghost();
         }
     } else if hw == FH.get() {
-        let t = (now.saturating_sub(T0.get()) as f32 / if FLY.get() == Some(Kind::Start) && start::fullscreen() { 100.0 } else { 220.0 }).min(1.0);
+        let t = if i18n::style::reduce_motion() { 1.0 } else { (now.saturating_sub(T0.get()) as f32 / if FLY.get() == Some(Kind::Start) && start::fullscreen() { 100.0 } else { 220.0 }).min(1.0) };
         let p = 1.0 - (1.0 - t).powi(3);
         // winrust-rt: per pixel the whole picture fades (its glass is in it); else up to the panel's glass alpha
         if i18n::glass::is_per_pixel(hw) {
@@ -1501,9 +1526,10 @@ pub fn toggle(k: Kind) {
             }
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
+                ICON_REDRAW.set(false);
                 start::begin(); // winrust-rt: the chosen model, a fresh state (start.rs)
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
-                std::thread::spawn(load_apps); // apps installed since the last open show up (the panel repaints every second)
+                std::thread::spawn(move || load_apps(sc(30))); // apps installed since the last open show up; only changes repaint
             }
             _ => {}
         }
@@ -1566,7 +1592,7 @@ pub fn toggle(k: Kind) {
             force_fg(hw);
         }
         SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, if k == Kind::Start && start::fullscreen() { 33 } else { 15 }, None);
+        SetTimer(hw, 3, 16, None);
     }
 }
 
@@ -1736,12 +1762,12 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 close();
             }
         }
-        Act::AllApps => start::set_view(start::View::AllApps),
+        Act::AllApps => start::switch_view(start::View::AllApps),
         Act::Desktop => {
             start81::desktop_open();
             close();
         }
-        Act::Back => start::set_view(start::View::Home),
+        Act::Back => start::switch_view(start::View::Home),
         Act::PowerMenu => {
             start::set_power_open(!start::power_open());
             CONFIRM.set(-1);
@@ -1889,6 +1915,8 @@ fn bg_key(hw: HWND, cr: RECT, prad: i32) -> u64 {
 }
 
 unsafe fn paint(hw: HWND, k: Kind) {
+    let _profile = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Fly)).flatten();
+    let prepare = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Prepare)).flatten();
     let _part = i18n::glass::scope(if k == Kind::Menu { i18n::glass::Part::Menus } else { i18n::glass::Part::Panels }); // winrust-rt
     let mut ps: PAINTSTRUCT = zeroed();
     let wdc = BeginPaint(hw, &mut ps);
@@ -1964,6 +1992,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     // hover highlight that fades; the key is the element's position (flyout keys start at 1_000_000)
     let g = |a: Act, rc: RECT, from: u32, to: u32, rad: i32| glow(dc, rc.top * 4096 + rc.left + 1_000_000, hot(a), rc, from, to, rad);
     let (vol, muted) = VOL.get();
+    drop(prepare);
 
     match k {
         Kind::Quick => {
@@ -2422,6 +2451,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
         }
     }
 
+    let present = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Present)).flatten();
     match canvas.as_mut() {
         Some(c) => {
             c.matte(i18n::glass::panel_glass_alpha());
@@ -2434,9 +2464,11 @@ unsafe fn paint(hw: HWND, k: Kind) {
     }
     SelectObject(dc, of);
     drop(canvas); // (the memory DC without per-pixel glass is kept in MEM for the next paint)
+    if present.is_some() { GdiFlush(); }
+    drop(present);
     if BUSY.get() {
-        // next animation frame (winrust-rt: the full-screen Start screen at 30 a second: it is the whole monitor)
-        SetTimer(hw, 2, if k == Kind::Start && start::fullscreen() { 33 } else { 16 }, None);
+        // next animation frame (winrust-rt: short full-screen transitions use the same 60 Hz cadence as the other panels)
+        SetTimer(hw, 2, 16, None);
     } else {
         KillTimer(hw, 2);
     }
@@ -2574,6 +2606,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
         }
+        WM_START_ICONS if k == Kind::Start => {
+            if !ICON_REDRAW.get() && SetTimer(hw, 8, 32, None) != 0 { ICON_REDRAW.set(true); }
+        }
+        WM_TIMER if wp == 8 && k == Kind::Start => {
+            KillTimer(hw, 8);
+            ICON_REDRAW.set(false);
+            InvalidateRect(hw, null(), 0);
+        }
         WM_TIMER if wp == 2 => {
             InvalidateRect(hw, null(), 0);
         }
@@ -2701,8 +2741,12 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else if let Some((rc, a)) = hit {
                 // a tile acts when the button comes up: until then it may be a drag
                 if let Act::Tile(i) = a {
-                    TILE_GRAB.set(Some((i, (x, y), (x, y))));
-                    SetCapture(hw);
+                    if k == Kind::Quick && !i18n::style::quick_reorder() {
+                        run_act(a, rc, x);
+                    } else {
+                        TILE_GRAB.set(Some((i, (x, y), (x, y))));
+                        SetCapture(hw);
+                    }
                 } else {
                     run_act(a, rc, x);
                 }
@@ -2774,13 +2818,21 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     menu_rows(); // clamp
                 }
                 Kind::Start => {
-                    // winrust-rt: the model's scrolling area under the pointer (the wheel's position is on the screen)
-                    let mut pt = POINT { x, y };
+                    // Some touchpad drivers do not fill wheel coordinates reliably; the pointer's screen position is enough.
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
                     ScreenToClient(hw, &mut pt);
-                    start::wheel_at((wp >> 16) as i16 as i32, pt.x, pt.y);
+                    start::wheel_at((wp >> 16) as i16 as i32, false, pt.x, pt.y);
                 }
                 _ => {}
             }
+            InvalidateRect(hw, null(), 0);
+        }
+        WM_MOUSEHWHEEL if k == Kind::Start => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(hw, &mut pt);
+            start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y);
             InvalidateRect(hw, null(), 0);
         }
         WM_KEYDOWN if k == Kind::Start => {

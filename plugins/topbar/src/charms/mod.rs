@@ -17,7 +17,7 @@
 mod action;
 mod bar;
 mod draw;
-mod edge;
+pub(crate) mod edge;
 mod search;
 mod switcher;
 
@@ -138,6 +138,7 @@ pub enum Pane {
 
 /// A corner of the mouse (the hook thread posts it) or a swipe (the touch input).
 pub(crate) const WM_CORNER: u32 = WM_APP + 0x31; // wp: 0 = right (charms), 1 = left (switcher)
+pub(crate) const WM_OUTSIDE_CLICK: u32 = WM_APP + 0x32;
 
 thread_local! {
     static MSGWND: Cell<isize> = const { Cell::new(0) };
@@ -163,14 +164,16 @@ pub unsafe fn init(hi: HINSTANCE, h: Host) {
     search::register(hi);
     action::register(hi);
     edge::start(m);
+    edge::capture::start(hi, m);
 }
 
-/// Opens a pane; the others close. Opening the one that is open closes it (a second swipe, a second corner).
+/// Opens a pane; the others close. Opening the one that is open closes it.
 pub unsafe fn open(p: Pane) {
     let was = open_pane();
     close_all(Some(p));
     if was == Some(p) {
         close(p);
+        edge::capture::refresh();
         return;
     }
     match p {
@@ -179,6 +182,22 @@ pub unsafe fn open(p: Pane) {
         Pane::Search => search::open(),
         Pane::Action => action::open(),
     }
+    edge::capture::refresh();
+}
+
+/// Alt+Tab opens the same left switcher as the edge gesture, without toggling it closed on repeat presses.
+pub(crate) unsafe fn alt_tab(back: bool) {
+    close_all(Some(Pane::Switcher));
+    switcher::alt_tab(back);
+    edge::capture::refresh();
+}
+
+pub(crate) unsafe fn alt_done(cancel: bool) {
+    switcher::alt_done(cancel);
+}
+
+pub(crate) unsafe fn alt_close() {
+    switcher::alt_close();
 }
 
 /// Which pane shows now.
@@ -237,11 +256,33 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             }
             DefWindowProcW(h, m, wp, lp) // the system frees the input
         }
+        WM_TIMER if wp == edge::capture::TIMER => {
+            edge::capture::refresh();
+            0
+        }
+        WM_DESTROY => {
+            edge::capture::stop(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_CORNER => {
             // the hook thread only watches; the corners switch (charms.txt, the settings) is read here
-            if config().corners {
-                act(if wp == 0 { edge::Gesture::Charms } else { edge::Gesture::SwitchList });
+            let settings = config();
+            let pane = if wp == 0 { Pane::Charms } else { Pane::Switcher };
+            if settings.on && settings.corners && open_pane().is_none() {
+                open(pane);
             }
+            0
+        }
+        WM_OUTSIDE_CLICK => {
+            let mut target = wp as HWND;
+            let pane = open_pane();
+            if pane == Some(Pane::Switcher) && switcher::modal() { return 0; }
+            while !target.is_null() {
+                if (pane == Some(Pane::Switcher) && switcher::owns(target)) ||
+                    (pane == Some(Pane::Charms) && bar::owns(target)) { return 0; }
+                target = GetWindow(GetAncestor(target, GA_ROOT), GW_OWNER);
+            }
+            if matches!(pane, Some(Pane::Switcher | Pane::Charms)) { close_all(None); }
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),

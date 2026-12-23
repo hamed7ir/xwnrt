@@ -19,6 +19,7 @@ pub(crate) unsafe fn style_menu() {
         fly::MItem::new(t!("Меню «Пуск»", "Start menu", ja: "スタート メニュー", pt: "Menu Iniciar", zh: "开始菜单")).hint(st::start_menu().label()), // winrust-rt
         fly::MItem::new(t!("Прятать панель, пока она не нужна", "Hide the bar until needed", ja: "必要なときだけバーを表示", pt: "Esconder a barra até ser necessária", zh: "不用时隐藏任务栏")).on(st::autohide()),
         fly::MItem::new(t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器")).hint("›"),
+        fly::MItem::new(t!("Диагностика", "Troubleshooting", ja: "トラブルシューティング", pt: "Solução de problemas", zh: "疑难解答")).hint("›"),
         fly::MItem::new(t!("Сбросить всё по умолчанию…", "Reset everything to defaults…", ja: "すべて初期設定に戻す…", pt: "Restaurar tudo ao padrão…", zh: "将所有设置恢复默认…")).danger().sep(),
     ];
     gear_page("\u{E713}", t!("Настройки панели", "Bar settings", ja: "バーの設定", pt: "Configurações da barra", zh: "任务栏设置"), t!("Вид панели и программ WinRust", "Look of the bar and the WinRust programs", ja: "バーと WinRust プログラムの外観", pt: "Aparência da barra e dos programas da WinRust", zh: "任务栏与 WinRust 程序的外观"), items, |i| match i {
@@ -37,7 +38,8 @@ pub(crate) unsafe fn style_menu() {
             style_menu();
         }
         12 => windows_page(),
-        13 => reset_page(),
+        13 => troubleshooting_page(),
+        14 => reset_page(),
         _ => {}
     });
 }
@@ -63,6 +65,7 @@ pub(crate) fn style_name(s: i18n::style::Style) -> &'static str {
         Ruby => t!("Рубин", "Ruby", ja: "ルビー", pt: "Rubi", zh: "红宝石"),
         Win98 => "Windows 98",
         Win7 => "Windows 7",
+        Violet => t!("Фиалковый", "Violet", ja: "バイオレット", pt: "Violeta", zh: "紫色"),
     }
 }
 
@@ -337,6 +340,14 @@ pub(crate) unsafe fn windows_page() {
         fly::MItem::new(t!("Крупные карточки Alt+Tab", "Large Alt+Tab cards", ja: "Alt+Tab のカードを大きく", pt: "Cartões grandes no Alt+Tab", zh: "Alt+Tab 大卡片")).on(crate::opt(Opt::BigAltTab) != 0),
         fly::MItem::head(t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知")),
         fly::MItem::new(t!("Всплывают у часов (без Проводника)", "Pop up by the clock (without Explorer)", ja: "時計のそばに表示 (エクスプローラーなし)", pt: "Aparecem perto do relógio (sem o Explorer)", zh: "在时钟旁弹出（无资源管理器时）")).on(crate::opt(Opt::NoToasts) == 0),
+        fly::MItem::head(t!("Удобство", "Quality of life", ja: "使いやすさ", pt: "Qualidade de uso", zh: "使用体验")),
+        fly::MItem::new(t!("Уменьшить анимацию", "Reduced motion", ja: "アニメーションを減らす", pt: "Movimento reduzido", zh: "减少动画")).on(st::reduce_motion()),
+        fly::MItem::new(t!("Перетаскивать плитки быстрых настроек", "Reorder quick-settings tiles by dragging", ja: "クイック設定のタイルをドラッグで並べ替える", pt: "Reordenar blocos das configurações rápidas", zh: "拖动重新排列快速设置磁贴")).on(st::quick_reorder()),
+        fly::MItem::new(t!("Кнопка закреплённого приложения открывает его из трея", "Pinned buttons restore apps hidden in the tray", ja: "ピン留めボタンでトレイのアプリを復元", pt: "Botões fixados restauram apps na bandeja", zh: "固定按钮恢复隐藏在托盘中的应用")).on(st::tray_restore()),
+        fly::MItem::new(t!("Подтверждать код Bluetooth", "Confirm Bluetooth pairing codes", ja: "Bluetooth のコードを確認", pt: "Confirmar códigos Bluetooth", zh: "确认 Bluetooth 配对代码")).on(st::confirm_bluetooth_pin()),
+        fly::MItem::new(t!("Рабочий стол Windows и быстрый запуск Store (после входа)", "Windows desktop and faster Store apps (next sign-in)", ja: "Windows デスクトップと Store の高速起動 (次回サインイン)", pt: "Área de trabalho do Windows e apps Store mais rápidos (próxima entrada)", zh: "Windows 桌面和更快的应用商店启动（下次登录）")).on(st::native_desktop()),
+        fly::MItem::new("Use Windows Task View for the Task View button").on(crate::opt(Opt::StockTaskView) != 0),
+        fly::MItem::new("Use Windows Alt+Tab").on(crate::opt(Opt::StockAltTab) != 0),
     ];
     gear_page("\u{E7F4}", t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器"), t!("Как ведут себя окна", "How windows behave", ja: "ウィンドウの動作", pt: "Como as janelas se comportam", zh: "窗口的行为"), items, |i| {
         match i {
@@ -349,6 +360,13 @@ pub(crate) unsafe fn windows_page() {
             6 => st::set_alttab_per_monitor(!st::alttab_per_monitor()),
             7 => toggle(Opt::BigAltTab),
             9 => toggle(Opt::NoToasts),
+            11 => st::set_reduce_motion(!st::reduce_motion()),
+            12 => st::set_quick_reorder(!st::quick_reorder()),
+            13 => st::set_tray_restore(!st::tray_restore()),
+            14 => st::set_confirm_bluetooth_pin(!st::confirm_bluetooth_pin()),
+            15 => st::set_native_desktop(!st::native_desktop()),
+            16 => toggle(Opt::StockTaskView),
+            17 => toggle(Opt::StockAltTab),
             _ => return style_menu(),
         }
         windows_page();
@@ -506,5 +524,39 @@ pub(crate) unsafe fn reset_page() {
             relook(true);
         }
         style_menu();
+    });
+}
+
+
+/// Logs and recovery actions that used to require finding the install folder by hand.
+pub(crate) unsafe fn troubleshooting_page() {
+    let items = vec![
+        back(),
+        fly::MItem::head(t!("Диагностика", "Troubleshooting", ja: "トラブルシューティング", pt: "Solução de problemas", zh: "疑难解答")).sep(),
+        fly::MItem::new(t!("Открыть журнал установки", "Open the install log", ja: "インストール ログを開く", pt: "Abrir log de instalação", zh: "打开安装日志")),
+        fly::MItem::new(t!("Перезапустить панель", "Restart the bar", ja: "バーを再起動", pt: "Reiniciar a barra", zh: "重启任务栏")),
+        fly::MItem::new(t!("Сбросить порядок плиток быстрых настроек", "Reset quick-settings tile order", ja: "クイック設定のタイル順をリセット", pt: "Redefinir ordem dos blocos rápidos", zh: "重置快速设置磁贴顺序")),
+    ];
+    gear_page("\u{E9D9}", t!("Диагностика", "Troubleshooting", ja: "トラブルシューティング", pt: "Solução de problemas", zh: "疑难解答"), t!("Журнал и восстановление", "Logs and recovery", ja: "ログと復旧", pt: "Logs e recuperação", zh: "日志和恢复"), items, |i| {
+        match i {
+            2 => {
+                let log = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join(r"plugin-launcher\install.log")).filter(|p| p.is_file());
+                if let Some(log) = log {
+                    let _ = Command::new("notepad.exe").arg(log).spawn();
+                }
+            }
+            3 => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let line = format!("/c ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"", exe.display());
+                    if Command::new("cmd.exe").raw_arg(line).creation_flags(NO_WINDOW).spawn().is_ok() {
+                        PostMessageW(BAR.load(Relaxed) as HWND, WM_CLOSE, 0, 0);
+                    }
+                }
+                return;
+            }
+            4 => fly::reset_tile_order(),
+            _ => return style_menu(),
+        }
+        troubleshooting_page();
     });
 }

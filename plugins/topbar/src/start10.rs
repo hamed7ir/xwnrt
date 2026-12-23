@@ -30,14 +30,10 @@ const USED_MAX: usize = 6;
 
 // Act::Model codes
 const A_RAIL: u16 = 0; // expand / collapse the rail
-const A_GRID_OFF: u16 = 2; // close it
 const A_RAIL_BG: u16 = 3; // the empty part of the expanded rail (folds it; not drawn)
-const A_LETTER: u16 = 100; // + index in grid_letters()
-const A_HEAD: u16 = 1000; // + index of the heading: opens the letter grid (own code per heading, so hover lights one)
 
 thread_local! {
     static OPEN: Cell<bool> = const { Cell::new(false) }; // the rail is expanded
-    static GRID: Cell<bool> = const { Cell::new(false) }; // the letter grid shows instead of the list
     static JUMP: Cell<Option<char>> = const { Cell::new(None) }; // the list scrolls to this letter at the next paint
     static CUSTOM: Cell<(i32, i32)> = const { Cell::new((2, H)) }; // tile columns, height
 }
@@ -134,82 +130,51 @@ fn visible(r: RECT, area: RECT) -> bool {
 
 // ---------------------------------------------------------------- the letter grid
 
-/// The letters of the grid: "#", A-Z, then any other letter that heads a group; with the index of the group's first app
-/// (None = no app: dimmed).
-fn grid_letters(d: &Data) -> Vec<(char, Option<usize>)> {
-    let mut firsts: Vec<(char, usize)> = Vec::new();
+fn jump_position(
+    letters: impl IntoIterator<Item = char>, target: char, start: i32, row: i32, heading: i32, bottom: i32, height: i32,
+) -> Option<i32> {
+    let mut offset = start;
     let mut last = '\0';
-    for (i, a) in d.apps.iter().enumerate() {
-        let l = letter_of(&a.0);
-        if l != last {
-            last = l;
-            if !firsts.iter().any(|x| x.0 == l) {
-                firsts.push((l, i));
-            }
+    let mut wanted = None;
+    for letter in letters {
+        if letter != last {
+            if letter == target && wanted.is_none() { wanted = Some(offset); }
+            last = letter;
+            offset += heading;
         }
+        offset += row;
     }
-    let mut out: Vec<(char, Option<usize>)> = Vec::with_capacity(40);
-    for c in std::iter::once('#').chain('A'..='Z') {
-        out.push((c, firsts.iter().find(|x| x.0 == c).map(|x| x.1)));
-    }
-    for &(c, i) in &firsts {
-        if !out.iter().any(|x| x.0 == c) {
-            out.push((c, Some(i)));
-        }
-    }
-    out
-}
-
-unsafe fn grid(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>, area: RECT) {
-    v.push((area, Act::Model(A_GRID_OFF))); // a tap beside the letters closes the grid
-    let letters = grid_letters(d);
-    let cols = 4;
-    let rows = (letters.len() as i32 + cols - 1) / cols;
-    let pad = sc(10);
-    let cw = (area.right - area.left - 2 * pad) / cols;
-    let ch = sc(56).min((area.bottom - area.top - sc(20)) / rows.max(1)).max(sc(30));
-    let fill_c = mix(pal().bg, pal().text, 0.08);
-    for (k, (c, first)) in letters.iter().enumerate() {
-        let (cc, rr) = (k as i32 % cols, k as i32 / cols);
-        let r = rc(area.left + pad + cw * cc + sc(2), area.top + sc(10) + ch * rr + sc(2), area.left + pad + cw * (cc + 1) - sc(2), area.top + sc(10) + ch * (rr + 1) - sc(2));
-        let a = Act::Model(A_LETTER + k as u16);
-        if first.is_some() {
-            fill(dc, r, fill_c, 0);
-            hover(dc, cx, a, r, fill_c, 0);
-            v.push((r, a));
-        }
-        SelectObject(dc, f.head);
-        text(dc, &c.to_string(), r, if first.is_some() { pal().text } else { mix(pal().bg, pal().text, 0.28) }, DT_CENTER);
-    }
+    wanted.map(|position| position.min((offset + bottom - height).max(0)))
 }
 
 // ---------------------------------------------------------------- the app list
 
 unsafe fn list_col(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>) {
     let area = rc(sc(RAIL), 0, sc(RAIL + LIST_W), cx.h);
-    if GRID.get() {
-        // same focus entries as the list, so a focus index keeps its meaning while the grid shows
-        for i in 0..d.used.len().min(USED_MAX) {
-            focus.push(Act::Item(LIST_USED, i));
+    if alphabet_open() { return; }
+    let added_n = if start_opt("recently-added") { d.added.len() } else { 0 };
+    let used_n = if start_opt("most-used") { d.used.len().min(USED_MAX) } else { 0 };
+    if let Some(letter) = JUMP.take() {
+        let start = sc(8) + [added_n, used_n].into_iter().filter(|&n| n > 0)
+            .map(|n| sc(CAP) + n as i32 * sc(ROW)).sum::<i32>();
+        if let Some(position) = jump_position(d.apps.iter().map(|app| letter_of(&app.0)),
+            letter, start, sc(ROW), sc(HEAD), sc(8), cx.h)
+        {
+            scroll_to(0, position);
         }
-        for i in 0..d.apps.len() {
-            focus.push(Act::Item(LIST_ALL, i));
-        }
-        grid(dc, cx, d, f, v, area);
-        return;
     }
     let mut hi = 0u16;
     let scroll = scroll_area(0, area, false);
     let rg = clip(dc, area);
     let (l, r) = (area.left, area.right - sc(4));
     let mut y = area.top + sc(8) - scroll;
-    if start_opt("recently-added") && !d.added.is_empty() {
+    if added_n > 0 {
         if y + sc(CAP) > area.top && y < area.bottom {
             SelectObject(dc, f.small);
             text(dc, t!("Недавно добавленные", "Recently added", ja: "最近追加された項目", pt: "Adicionados recentemente", zh: "最近添加"), rc(l + sc(14), y, r, y + sc(CAP)), pal().dim, DT_LEFT);
         }
         y += sc(CAP);
-        for i in 0..d.added.len() {
+        for i in 0..added_n {
             let row = rc(l, y, r, y + sc(ROW));
             let a = Act::Item(LIST_ADDED, i);
             keep_in_view(cx, focus.len(), row, 0);
@@ -223,7 +188,6 @@ unsafe fn list_col(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Ac
             y += sc(ROW);
         }
     }
-    let used_n = if start_opt("most-used") { d.used.len().min(USED_MAX) } else { 0 };
     if used_n > 0 {
         if y + sc(CAP) > area.top && y < area.bottom {
             SelectObject(dc, f.small);
@@ -250,10 +214,6 @@ unsafe fn list_col(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Ac
         if ltr != last {
             last = ltr;
             let head = rc(l, y, r, y + sc(HEAD));
-            if JUMP.get() == Some(ltr) {
-                JUMP.set(None);
-                scroll_to(0, scroll + (y - area.top)); // the heading goes to the top of the list (painted again)
-            }
             if visible(head, area) {
                 let ha = Act::Model(A_HEAD + hi);
                 hover(dc, cx, ha, head, pal().bg, sc(4));
@@ -544,10 +504,12 @@ unsafe fn rail(dc: HDC, cx: &Ctx, f: &Fonts, v: &mut Vec<(RECT, Act)>, focus: &m
 }
 
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
+    let _profile = start_profile::span(start_profile::Phase::Win10);
     let mut v: Vec<(RECT, Act)> = Vec::new();
     let mut focus: Vec<Act> = Vec::new();
     if !d.query.is_empty() {
-        GRID.set(false); // the search page replaces the list: the letter grid closes with it
+        close_alphabet();
+        JUMP.set(None);
     }
     let strip_left;
     if d.query.is_empty() {
@@ -559,7 +521,6 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         search_page(dc, cx, d, f, &mut v, &mut focus);
         strip_left = sc(RAIL + PAD);
     }
-    JUMP.set(None);
     strip(dc, cx, f, strip_left);
     let pw = rail(dc, cx, f, &mut v, &mut focus);
     if cx.power {
@@ -568,13 +529,16 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if cx.user {
         v.extend(user_card(dc, cx, f, pw, false));
     }
-    (v, focus, 1)
+    let cols = if alphabet_open() {
+        paint_alphabet(dc, cx, f, rc(sc(RAIL), 0, sc(RAIL + LIST_W).min(cx.w), cx.h),
+            d.apps.iter().map(|app| letter_of(&app.0)), &mut v, &mut focus)
+    } else { 1 };
+    (v, focus, cols)
 }
 
 /// Start opened: this model's own state starts fresh.
 pub(super) fn begin() {
     OPEN.set(false);
-    GRID.set(false);
     JUMP.set(None);
     if let Ok(saved) = std::fs::read_to_string(size_file())
         && let Some((cols, height)) = saved.trim().split_once('x').and_then(|(c, h)| Some((c.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
@@ -583,12 +547,8 @@ pub(super) fn begin() {
     }
 }
 
-/// Esc: the letter grid closes first, then the expanded rail folds; false = nothing of the model's was open.
+/// Esc folds the expanded rail after the shared alphabet overlay has closed.
 pub(super) fn escape() -> bool {
-    if GRID.get() {
-        GRID.set(false);
-        return true;
-    }
     if OPEN.get() {
         OPEN.set(false);
         return true;
@@ -600,19 +560,30 @@ pub(super) fn escape() -> bool {
 pub(super) unsafe fn act(n: u16) -> bool {
     match n {
         A_RAIL | A_RAIL_BG => OPEN.set(!OPEN.get()),
-        A_GRID_OFF => GRID.set(false),
+        A_GRID_OFF => { close_alphabet(); }
         n if n >= A_HEAD => {
-            GRID.set(true);
+            open_alphabet();
             OPEN.set(false);
         }
         n if n >= A_LETTER => {
-            let d = Data::now();
-            GRID.set(false);
-            if let Some(&(c, Some(_))) = grid_letters(&d).get((n - A_LETTER) as usize) {
-                JUMP.set(Some(c)); // the next paint scrolls the list to its heading
+            if let Some(letter) = choose_letter(n) {
+                JUMP.set(Some(letter));
             }
         }
         _ => {}
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jump_position;
+
+    #[test]
+    fn alphabet_jump_accounts_for_prefix_and_clamps_at_end() {
+        let letters = ['#', 'A', 'A', 'B', 'Z'];
+        assert_eq!(jump_position(letters, 'B', 60, 40, 40, 8, 150), Some(260));
+        assert_eq!(jump_position(letters, 'Z', 60, 40, 40, 8, 150), Some(278));
+        assert_eq!(jump_position(letters, 'C', 60, 40, 40, 8, 150), None);
+    }
 }

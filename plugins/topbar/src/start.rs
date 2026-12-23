@@ -9,6 +9,7 @@
 use super::*;
 use crate::*;
 use i18n::style::StartMenu;
+use super::start_profile::{self, Phase};
 use std::rc::Rc;
 use std::sync::atomic::AtomicU8;
 use windows_sys::Win32::Graphics::GdiPlus::GdipAddPathRectangle;
@@ -42,6 +43,9 @@ fn desktop_app() -> &'static (String, Vec<u16>) {
 pub(super) const M_USER: u16 = 60000; // + row
 pub(super) const M_NEW_GROUP: u16 = 60100;
 pub(super) const M_GROUP: u16 = 61000; // + group index
+pub(super) const A_GRID_OFF: u16 = 99;
+pub(super) const A_LETTER: u16 = 100;
+pub(super) const A_HEAD: u16 = 1000;
 
 /// `--preview start:win10` and the like (main.rs): the model to show instead of the chosen one (u8::MAX = none).
 pub(crate) static PREVIEW_MODEL: AtomicU8 = AtomicU8::new(u8::MAX);
@@ -52,13 +56,16 @@ pub(crate) static PREVIEW_SCREEN: std::sync::atomic::AtomicU64 = std::sync::atom
 thread_local! {
     static MODEL: Cell<StartMenu> = const { Cell::new(StartMenu::Win11) };
     static VIEW: Cell<View> = const { Cell::new(View::Home) };
+    static VIEW_AT: Cell<u64> = const { Cell::new(0) };
     static POWER: Cell<bool> = const { Cell::new(false) }; // the power choices are open
     static SCROLLS: Cell<[i32; AREAS_MAX as usize]> = const { Cell::new([0; AREAS_MAX as usize]) }; // px per scrolling area
+    static PANS: Cell<[Option<Pan>; AREAS_MAX as usize]> = const { Cell::new([None; AREAS_MAX as usize]) };
     static AREAS: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the last paint's scrolling areas
     static AREAS_NOW: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the ones this paint declares
     static FOCUS: Cell<usize> = const { Cell::new(0) }; // index into the model's focus list (arrow keys, Enter)
     static RECTS: RefCell<Vec<(RECT, Act)>> = const { RefCell::new(Vec::new()) }; // the last paint's hit rects
     static FOCUSABLE: RefCell<(Vec<Act>, usize)> = const { RefCell::new((Vec::new(), 1)) }; // the last paint's focus list, columns
+    static ALPHABET: RefCell<Option<Alphabet>> = const { RefCell::new(None) };
     static PRESS: Cell<Option<Press>> = const { Cell::new(None) }; // the button or finger is down
     static LIFT: Cell<Option<Lift>> = const { Cell::new(None) }; // a tile is lifted: it follows the pointer
     static USERM: Cell<bool> = const { Cell::new(false) }; // the user card is open
@@ -68,7 +75,6 @@ thread_local! {
     static CLIENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the last paint's client size, px
     static OPTS: RefCell<String> = const { RefCell::new(String::new()) }; // the Start choices (style::start_opts), read as Start opens
     static TILES: RefCell<HashMap<String, TileSize>> = RefCell::new(HashMap::new()); // by lower-case path
-    static ICON2: RefCell<HashMap<(Vec<u16>, i32), HICON>> = RefCell::new(HashMap::new()); // by path and size
     static BUDGET: Cell<u32> = const { Cell::new(0) }; // icons this paint may still load
     static MORE: Cell<bool> = const { Cell::new(false) }; // an icon waited for the next paint
     static KEYED: Cell<bool> = const { Cell::new(false) }; // the focus just moved by a key: scroll it into view
@@ -82,6 +88,31 @@ thread_local! {
     static SEEN: Cell<(u32, usize, u64)> = const { Cell::new((0, 0, 0)) }; // tick(): app list generation, pins, status line
 }
 
+// winrust-rt: usize handles are Send, so the existing app-list worker can fill this cache for the UI thread.
+type IconKey = (Vec<u16>, i32);
+static ICON2: std::sync::LazyLock<std::sync::Mutex<HashMap<i32, HashMap<Vec<u16>, usize>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+static QUEUED_ICONS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<IconKey>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+static ICON_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static ICON_WORKER: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<IconKey>>> = std::sync::LazyLock::new(|| {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<IconKey>(96);
+    std::thread::Builder::new().name("start-icons".into()).spawn(move || {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        while let Ok((path, px)) = rx.recv() {
+            if cached_icon(&path, px).is_none() {
+                let icon = unsafe { load_icon(&path, px) };
+                cache_icon((path.clone(), px), icon);
+            }
+            QUEUED_ICONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(path, px));
+            let hwnd = ICON_WINDOW.load(Relaxed) as HWND;
+            if !hwnd.is_null() { unsafe { PostMessageW(hwnd, super::WM_START_ICONS, 0, 0) }; }
+        }
+        if com { unsafe { CoUninitialize() }; }
+    }).ok().map(|_| tx)
+});
+
 /// The model of the open Start (read once when it opens, so size, rects and paint agree).
 pub(super) fn model() -> StartMenu {
     MODEL.get()
@@ -89,8 +120,32 @@ pub(super) fn model() -> StartMenu {
 
 pub(super) fn set_view(v: View) {
     VIEW.set(v);
+    VIEW_AT.set(unsafe { now_ms() });
     SCROLLS.set([0; AREAS_MAX as usize]);
+    PANS.set([None; AREAS_MAX as usize]);
     FOCUS.set(0);
+}
+
+/// The bottom arrow can produce a second click while the new page is arriving. Ignore that bounce and record real transitions.
+pub(super) fn switch_view(v: View) {
+    if unsafe { now_ms() }.saturating_sub(VIEW_AT.get()) < 250 { return; }
+    change_view(v);
+}
+
+fn change_view(v: View) {
+    let old = VIEW.get();
+    if old == v { return; }
+    set_view(v);
+    if model() == StartMenu::Win81 {
+        use std::io::Write as _;
+        if let Some(base) = std::env::var_os("ProgramData") {
+            let dir = std::path::PathBuf::from(base).join("WinRust");
+            let _ = std::fs::create_dir_all(&dir);
+            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("start81.log")) {
+                let _ = writeln!(f, "view {old:?} -> {v:?}");
+            }
+        }
+    }
 }
 
 pub(super) fn power_open() -> bool {
@@ -120,6 +175,11 @@ pub(super) fn corner() -> i32 {
 pub(super) fn begin() {
     let p = PREVIEW_MODEL.load(Relaxed);
     MODEL.set(if (p as usize) < i18n::style::START_MENUS.len() { i18n::style::START_MENUS[p as usize] } else { i18n::style::start_menu() });
+    match model() {
+        StartMenu::Win10 => start_profile::begin("win10"),
+        StartMenu::Win81 => start_profile::begin("win81"),
+        _ => {}
+    }
     VIEW.set(View::Home);
     POWER.set(false);
     USERM.set(false);
@@ -135,7 +195,9 @@ pub(super) fn begin() {
     DATA.set(None);
     PAINTED.set(None);
     SCREEN.set(None);
-    ICON2.with_borrow_mut(|m| m.retain(|_, ic| !ic.is_null())); // icons that failed last time are tried again
+    for icons in ICON2.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
+        icons.retain(|_, ic| *ic != 0); // icons that failed last time are tried again
+    }
     PRESS.set(None);
     RECTS.with_borrow_mut(|r| r.clear());
     FOCUSABLE.set((Vec::new(), 1));
@@ -143,7 +205,7 @@ pub(super) fn begin() {
     // each model's own state, and the live tiles start reading
     super::start11::begin();
     super::start10::begin();
-    super::start81::begin();
+    if model() == StartMenu::Win81 { super::start81::begin(); }
     super::start7::begin();
     if tile_model() {
         super::livetile::begin();
@@ -179,6 +241,7 @@ pub(super) unsafe fn model_act(n: u16) -> bool {
 /// line changed, a live tile turns. Hover, keys and clicks paint by themselves, icons still loading keep the frame timer
 /// going (BUSY); nothing else needs a full repaint every second (the 8.1 screen is the whole monitor).
 pub(super) fn tick() -> bool {
+    start_profile::flush(false);
     let pins = PINNED.lock().map(|p| p.len()).unwrap_or(0);
     let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
     let now = (APPS_GEN.load(Relaxed), pins, note);
@@ -234,7 +297,8 @@ pub(super) unsafe fn screen() -> RECT {
 }
 
 /// Where the panel opens (screen px) for a panel `w` x `h` px: Windows 11 centred over the bar (left with the left-aligned
-/// buttons), Windows 10 and 7 at the Start button, the 8.1 screen over the whole monitor.
+/// buttons), Windows 10 centred on its monitor (at the Start button with left-aligned buttons), Windows 7 at the button,
+/// and the 8.1 screen over the whole monitor.
 pub(super) unsafe fn place(w: i32, h: i32) -> (i32, i32) {
     let sw = GetSystemMetrics(SM_CXSCREEN);
     match MODEL.get() {
@@ -245,10 +309,11 @@ pub(super) unsafe fn place(w: i32, h: i32) -> (i32, i32) {
         _ if vert() => (side_x(w), pop_y(h)),
         StartMenu::Win11 => (if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 }, pop_y(h)),
         StartMenu::Win10 => {
+            let s = screen();
             let bar = BAR.load(Relaxed) as HWND;
-            let cx = if bar.is_null() { sc(24) } else { tip_cx(&bar_layout(bar), 0) };
-            let x = if i18n::style::start_left() || i18n::style::align_left() { cx - sc(24) } else { cx - w / 2 };
-            (x.clamp(sc(4), (sw - w - sc(4)).max(sc(4))), pop_y(h))
+            let cx = if bar.is_null() { s.left + sc(24) } else { tip_cx(&bar_layout(bar), 0) };
+            let x = if i18n::style::start_left() || i18n::style::align_left() { cx - sc(24) } else { (s.left + s.right - w) / 2 };
+            (x.clamp(s.left + sc(4), (s.right - w - sc(4)).max(s.left + sc(4))), pop_y(h))
         }
         StartMenu::Win7 => {
             let bar = BAR.load(Relaxed) as HWND;
@@ -286,6 +351,7 @@ impl Data {
     /// the Start menu's apps (load_apps sorted them) and the pinned programs that are no shortcut, in their place;
     /// rust-search's finds for the query (loose .exe files) only while a query is typed, after Z.
     pub unsafe fn now() -> Rc<Data> {
+        let _profile = start_profile::span(Phase::Data);
         let query = QUERY.with_borrow(|q| q.clone());
         let pins = PINNED.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let g = APPS.lock().unwrap_or_else(|e| e.into_inner());
@@ -299,6 +365,7 @@ impl Data {
         if let Some(d) = DATA.with_borrow(|d| d.as_ref().filter(|d| d.serial == serial).cloned()) {
             return d;
         }
+        let _rebuild = start_profile::span(Phase::DataRebuild);
         let mut apps: Vec<(String, Vec<u16>)> = g[..base].to_vec();
         let found: Vec<(String, Vec<u16>)> = if query.is_empty() { Vec::new() } else { g[base..].to_vec() };
         drop(g);
@@ -378,6 +445,97 @@ pub(super) fn letter_of(name: &str) -> char {
     }
 }
 
+struct Alphabet {
+    letters: Vec<(char, bool)>,
+    focus: usize,
+}
+
+pub(super) fn alphabet_open() -> bool {
+    ALPHABET.with_borrow(|state| state.is_some())
+}
+
+pub(super) fn open_alphabet() {
+    if !alphabet_open() {
+        ALPHABET.set(Some(Alphabet { letters: Vec::new(), focus: FOCUS.replace(0) }));
+    }
+}
+
+pub(super) fn close_alphabet() -> bool {
+    let Some(state) = ALPHABET.take() else { return false };
+    FOCUS.set(state.focus);
+    KEYED.set(false);
+    true
+}
+
+pub(super) fn choose_letter(action: u16) -> Option<char> {
+    let letter = ALPHABET.with_borrow(|state| {
+        let &(letter, enabled) = state.as_ref()?.letters.get(action.checked_sub(A_LETTER)? as usize)?;
+        enabled.then_some(letter)
+    })?;
+    close_alphabet();
+    Some(letter)
+}
+
+fn alphabet_letters(available: impl IntoIterator<Item = char>) -> Vec<(char, bool)> {
+    let mut letters: Vec<_> = std::iter::once('#').chain('A'..='Z').map(|letter| (letter, false)).collect();
+    for letter in available {
+        if let Some(entry) = letters.iter_mut().find(|entry| entry.0 == letter) {
+            entry.1 = true;
+        } else if letters.len() < (A_HEAD - A_LETTER) as usize {
+            letters.push((letter, true));
+        }
+    }
+    letters
+}
+
+fn alphabet_dimensions(count: i32, width: i32, height: i32, target: i32) -> (i32, i32, i32) {
+    let cols = (4..=count.max(4)).find(|&cols| {
+        let rows = (count + cols - 1) / cols;
+        height / rows.max(1) >= target
+    }).unwrap_or(4).min((width / target).max(1));
+    let rows = ((count + cols - 1) / cols).max(1);
+    (cols, (width / cols).min(sc(64)), (height / rows).min(sc(56)))
+}
+
+pub(super) unsafe fn paint_alphabet(
+    dc: HDC, cx: &Ctx, f: &Fonts, area: RECT, available: impl IntoIterator<Item = char>,
+    hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>,
+) -> usize {
+    let letters = alphabet_letters(available);
+    let pad = sc(8);
+    let (cols, cell_w, cell_h) = alphabet_dimensions(letters.len() as i32,
+        (area.right - area.left - 2 * pad).max(1), (area.bottom - area.top - 2 * pad).max(1), sc(42));
+    let rows = (letters.len() as i32 + cols - 1) / cols;
+    let left = (area.left + area.right - cols * cell_w) / 2;
+    let top = (area.top + area.bottom - rows * cell_h) / 2;
+    let panel = RECT { left: left - pad, top: top - pad, right: left + cols * cell_w + pad, bottom: top + rows * cell_h + pad };
+    fill(dc, panel, pal().bg, 0);
+    hits.clear();
+    focus.clear();
+    AREAS_NOW.with_borrow_mut(|areas| areas.clear()); // winrust-rt: the modal grid takes input, not the list below it
+    hits.push((RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, Act::Model(A_GRID_OFF)));
+    let face = mix(pal().bg, pal().text, 0.08);
+    for (index, &(letter, enabled)) in letters.iter().enumerate() {
+        let x = left + index as i32 % cols * cell_w;
+        let y = top + index as i32 / cols * cell_h;
+        let rect = RECT { left: x + 1, top: y + 1, right: x + cell_w - 1, bottom: y + cell_h - 1 };
+        let action = if enabled { Act::Model(A_LETTER + index as u16) } else { Act::Nop };
+        if enabled {
+            fill(dc, rect, face, 0);
+            hover(dc, cx, action, rect, face, 0);
+            focus_ring(dc, cx, focus.len(), rect, 0);
+            focus.push(action);
+        }
+        hits.push((rect, action));
+        SelectObject(dc, f.head);
+        text(dc, &letter.to_string(), rect, if enabled { pal().text } else { mix(pal().bg, pal().text, 0.34) }, DT_CENTER);
+    }
+    ALPHABET.with_borrow_mut(|state| {
+        if let Some(state) = state { state.letters = letters; }
+    });
+    cols as usize
+}
+
 // ---------------------------------------------------------------- what the models draw with
 
 /// The state a model paints and lays out with (`w`, `h`: the client size in px). Scrolling: `scroll_area`.
@@ -451,18 +609,8 @@ pub(super) unsafe fn focus_ring(dc: HDC, cx: &Ctx, i: usize, rc: RECT, rad: i32)
     }
 }
 
-/// The app's icon at `px` px (loaded at exactly that size, cached by path and size). A few new icons per paint at most:
-/// the rest come with the next paints (the model just leaves the place empty meanwhile).
-pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
-    let key = (path.to_vec(), px);
-    if let Some(&ic) = ICON2.with_borrow(|m| m.get(&key).copied()).as_ref() {
-        return ic;
-    }
-    if BUDGET.get() == 0 {
-        MORE.set(true);
-        return null_mut();
-    }
-    BUDGET.set(BUDGET.get() - 1);
+/// Loads an app's icon at exactly `px` px. The app-list worker and the painter share the cache below.
+unsafe fn load_icon(path: &[u16], px: i32) -> HICON {
     let p = wstr(path);
     // a shortcut: its own icon (the shell's picture of the .lnk carries the shortcut arrow)
     let mut ic = if p.to_lowercase().ends_with(".lnk") { lnk_own_icon(path, px) } else { null_mut() };
@@ -486,8 +634,59 @@ pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
         SHGetFileInfoW(path.as_ptr(), 0, &mut sfi, size_of::<SHFILEINFOW>() as u32, SHGFI_ICON | if px > 20 { SHGFI_LARGEICON } else { SHGFI_SMALLICON });
         ic = sfi.hIcon;
     }
-    ICON2.with_borrow_mut(|m| m.insert(key, ic));
     ic
+}
+
+/// Keeps the first successful handle if the worker and painter loaded the same icon at once.
+fn cached_icon(path: &[u16], px: i32) -> Option<HICON> {
+    ICON2.lock().unwrap_or_else(|e| e.into_inner()).get(&px)?.get(path).copied().map(|ic| ic as HICON)
+}
+
+fn cache_icon((key, px): IconKey, ic: HICON) -> HICON {
+    let mut sizes = ICON2.lock().unwrap_or_else(|e| e.into_inner());
+    let icons = sizes.entry(px).or_default();
+    if let Some(old) = icons.get(&key).copied().filter(|&old| old != 0) {
+        if !ic.is_null() && old != ic as usize {
+            unsafe { DestroyIcon(ic) };
+        }
+        return old as HICON;
+    }
+    icons.insert(key, ic as usize);
+    ic
+}
+
+/// The app's icon at `px` px (cached by path and size). A few new icons per paint at most:
+/// the rest come with the next paints or the app-list worker (the model leaves the place empty meanwhile).
+pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
+    if let Some(icon) = cached_icon(path, px) { return icon; }
+    if tile_model() && !super::FH.get().is_null() {
+        if let Some(worker) = &*ICON_WORKER {
+            ICON_WINDOW.store(super::FH.get() as isize, Relaxed);
+            let key = (path.to_vec(), px);
+            let mut pending = QUEUED_ICONS.lock().unwrap_or_else(|e| e.into_inner());
+            if !pending.contains(&key) && worker.try_send(key.clone()).is_ok() {
+                pending.insert(key);
+            }
+            return null_mut();
+        }
+    }
+    if BUDGET.get() == 0 {
+        MORE.set(true);
+        return null_mut();
+    }
+    BUDGET.set(BUDGET.get() - 1);
+    let _profile = start_profile::span(Phase::Icon);
+    cache_icon((path.to_vec(), px), load_icon(path, px))
+}
+
+/// winrust-rt: extracts list icons on load_apps' COM thread, not one batch at a time inside fullscreen repaints.
+pub fn warm_apps(apps: &[(String, Vec<u16>)], px: i32) {
+    for (_, path) in apps {
+        if cached_icon(path, px).is_some() {
+            continue;
+        }
+        cache_icon((path.clone(), px), unsafe { load_icon(path, px) });
+    }
 }
 
 /// A shortcut's own icon at exactly `px`: its icon location, else its target's (a document or folder target: the icon of
@@ -775,7 +974,7 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
 }
 
 /// Text colour that reads on background `c` (0x00BBGGRR): white on dark, near black on light.
-pub(super) fn ink_on(c: u32) -> u32 {
+pub(crate) fn ink_on(c: u32) -> u32 {
     let (r, g, b) = ((c & 255) as f32, ((c >> 8) & 255) as f32, ((c >> 16) & 255) as f32);
     if 0.299 * r + 0.587 * g + 0.114 * b > 150.0 { 0x0020_2020 } else { 0x00FF_FFFF }
 }
@@ -963,6 +1162,8 @@ pub(super) unsafe fn power_card(dc: HDC, cx: &Ctx, f: &Fonts, anchor: RECT, down
 
 /// Paints the open Start (fly::paint's Start arm): one data snapshot, the model's paint, its rects kept for the mouse.
 pub(super) unsafe fn paint(dc: HDC, cr: RECT, f: &Fonts) {
+    advance_pans(now_ms());
+    let _profile = start_profile::span(Phase::Paint);
     BUDGET.set(8);
     MORE.set(false);
     if tile_model() {
@@ -1028,9 +1229,54 @@ fn inside(rc: RECT, x: i32, y: i32) -> bool {
 }
 
 fn set_scroll(id: u8, v: i32) {
+    let mut pans = PANS.get();
+    pans[id as usize] = None;
+    PANS.set(pans);
     let mut s = SCROLLS.get();
     s[id as usize] = v;
     SCROLLS.set(s);
+}
+
+#[derive(Clone, Copy)]
+struct Pan { from: i32, to: i32, began: u64 }
+
+impl Pan {
+    fn offset(self, now: u64) -> i32 {
+        let t = (now.saturating_sub(self.began) as f32 / 150.0).min(1.0);
+        (self.from as f32 + (self.to - self.from) as f32 * (1.0 - (1.0 - t).powi(3))).round() as i32
+    }
+}
+
+#[cfg(test)]
+mod pan_tests {
+    use super::Pan;
+
+    #[test]
+    fn elapsed_time_scrolls_in_either_direction_and_settles() {
+        for (from, to) in [(0, 160), (220, 50)] {
+            let pan = Pan { from, to, began: 100 };
+            assert_eq!(pan.offset(100), from);
+            let next = pan.offset(116);
+            assert!(next > from.min(to) && next < from.max(to));
+            assert_eq!(pan.offset(260), to);
+        }
+    }
+}
+
+fn advance_pans(now: u64) {
+    let mut pans = PANS.get();
+    let mut offsets = SCROLLS.get();
+    for (id, pending) in pans.iter_mut().enumerate() {
+        let Some(pan) = *pending else { continue };
+        offsets[id] = pan.offset(now);
+        if offsets[id] == pan.to {
+            *pending = None;
+        } else {
+            BUSY.set(true);
+        }
+    }
+    SCROLLS.set(offsets);
+    PANS.set(pans);
 }
 
 /// Declares scrolling area `id` at `rc` for this paint (sideways when `horizontal`, like the 8.1 screen) and returns how
@@ -1060,6 +1306,12 @@ pub(super) fn scroll_content(id: u8, len: i32) {
                 set_scroll(id, a.max);
                 BUSY.set(true);
             }
+            let mut pans = PANS.get();
+            if let Some(pan) = pans[id as usize].as_mut() {
+                pan.to = pan.to.min(a.max);
+                pans[id as usize] = (pan.from <= a.max).then_some(*pan);
+                PANS.set(pans);
+            }
         }
     });
 }
@@ -1073,14 +1325,18 @@ pub(super) fn scroll_to(id: u8, px: i32) {
 /// Start closed (fly::close): the models let their big caches go (the 8.1 screen's background bitmap), the live tiles
 /// their pictures; the icon cache is cleared once it holds more than 300 (sizes of several models, search finds).
 pub(super) fn end() {
+    ICON_WINDOW.store(0, Relaxed);
+    start_profile::flush(true);
+    close_alphabet();
     super::start81::end();
     super::livetile::end();
     DATA.set(None);
     PAINTED.set(None);
-    if ICON2.with_borrow(|m| m.len()) > 300 {
-        for (_, ic) in ICON2.take() {
-            if !ic.is_null() {
-                unsafe { DestroyIcon(ic) };
+    let mut sizes = ICON2.lock().unwrap_or_else(|e| e.into_inner());
+    if sizes.values().map(HashMap::len).sum::<usize>() > 300 {
+        for (_, ic) in sizes.drain().flat_map(|(_, icons)| icons) {
+            if ic != 0 {
+                unsafe { DestroyIcon(ic as HICON) };
             }
         }
     }
@@ -1088,17 +1344,43 @@ pub(super) fn end() {
 
 /// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
 /// under the pointer, else the first one.
-pub(super) fn wheel_at(delta: i32, x: i32, y: i32) {
+pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
+    if delta == 0 || alphabet_open() { return; }
+    if MODEL.get() == StartMenu::Win81 && !horizontal && QUERY.with_borrow(|q| q.is_empty()) {
+        if !POWER.get() && !USERM.get() && !pressing() {
+            change_view(wheel_view(VIEW.get(), delta));
+        }
+        return;
+    }
     // the area under the pointer; when there is none, the only one (with several, nothing: the Windows 10 rail)
     let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).or(if v.len() == 1 { v.first() } else { None }).copied());
     if let Some(a) = a {
-        set_scroll(a.id, (SCROLLS.get()[a.id as usize] - delta * sc(120) / 120).clamp(0, a.max));
+        let step = if horizontal { delta } else { -delta };
+        let id = a.id as usize;
+        let mut pans = PANS.get();
+        let from = SCROLLS.get()[id];
+        let target = pans[id].map_or(from, |pan| pan.to);
+        let to = (target + step * sc(120) / 120).clamp(0, a.max);
+        if to == target { return; }
+        if i18n::style::reduce_motion() {
+            set_scroll(a.id, to);
+        } else {
+            pans[id] = Some(Pan { from, to, began: unsafe { now_ms() } });
+            PANS.set(pans);
+        }
+        BUSY.set(true);
     }
+}
+
+fn wheel_view(view: View, delta: i32) -> View {
+    if delta < 0 { View::AllApps } else if delta > 0 { View::Home } else { view }
 }
 
 /// The typed query changed (fly's WM_CHAR): back to the top, the first result focused.
 pub(super) fn query_changed() {
+    close_alphabet();
     SCROLLS.set([0; AREAS_MAX as usize]);
+    PANS.set([None; AREAS_MAX as usize]);
     FOCUS.set(0);
     POWER.set(false);
     CONFIRM.set(-1); // an armed Restart / Shut down is disarmed
@@ -1122,8 +1404,7 @@ pub(super) fn escape() -> bool {
         CONFIRM.set(-1); // an armed Restart / Shut down is disarmed
         return true;
     }
-    // the model's own first (Windows 10: the letter grid, the expanded rail)
-    if MODEL.get() == StartMenu::Win10 && super::start10::escape() {
+    if close_alphabet() || (MODEL.get() == StartMenu::Win10 && super::start10::escape()) {
         return true;
     }
     if VIEW.get() == View::AllApps && QUERY.with_borrow(|q| q.is_empty()) {
@@ -1141,7 +1422,7 @@ pub(super) fn key(vk: u32) -> bool {
     }
     let i = FOCUS.get();
     // a model that knows where its entries are moves the focus itself (the 8.1 screen's tile columns)
-    let own = if MODEL.get() == StartMenu::Win81 { super::start81::key(vk, i) } else { None };
+    let own = if MODEL.get() == StartMenu::Win81 && !alphabet_open() { super::start81::key(vk, i) } else { None };
     let j = match own {
         Some(j) => j.min(n - 1),
         None => match vk {
@@ -1213,6 +1494,7 @@ struct Press {
     edge: u8,       // the Windows 10 panel's edge it resizes: 0 none, 1 its height, 2 its width
     size0: (i32, i32), // the panel's size at the press, logical px
     scr: (i32, i32),   // the pointer on the screen at the press (a resize moves the window under it)
+    sample: (u64, i32, f32), // last touch movement, offset, estimated pixels/ms
 }
 
 /// A lifted tile (Windows 10 and 8.1 models): pinned app `k` follows the pointer, the others make room.
@@ -1240,7 +1522,7 @@ fn cursor() -> (i32, i32) {
     (pt.x, pt.y)
 }
 
-fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
+pub(super) fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
     RECTS.with_borrow(|r| r.iter().rev().find(|(rc, _)| inside(*rc, x, y)).copied())
 }
 
@@ -1316,17 +1598,19 @@ pub(super) fn lift_scroll(id: u8) {
 /// Mouse or touch down: a press that may become a drag of the scrolling area under it, a lifted tile, or (on the Windows
 /// 10 panel's free edges) a resize.
 pub(super) fn press(x: i32, y: i32, touch: bool) {
+    PANS.set([None; AREAS_MAX as usize]);
     let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).map(|a| a.id));
     let id = a.unwrap_or(u8::MAX);
     let s0 = a.map_or(0, |id| SCROLLS.get()[id as usize]);
     let edge = edge_at(x, y);
-    PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, edge, size0: size(), scr: cursor() }));
+    PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, edge, size0: size(),
+        scr: cursor(), sample: (unsafe { now_ms() }, s0, 0.0) }));
 }
 
 /// The Windows 10 panel's edge at (x, y) that resizes it: 1 the edge away from the bar (its height), 2 the right edge
 /// (its width), 0 none.
 pub(super) fn edge_at(x: i32, y: i32) -> u8 {
-    if MODEL.get() != StartMenu::Win10 || vert() {
+    if MODEL.get() != StartMenu::Win10 || vert() || alphabet_open() {
         return 0;
     }
     let (w, h) = CLIENT.get();
@@ -1343,6 +1627,7 @@ pub(super) fn edge_at(x: i32, y: i32) -> u8 {
 /// A finger rested 450 ms where it went down (fly's timer 7): a tile lifts; anything else opens its menu when the finger
 /// goes up. true = repaint.
 pub(super) fn hold() -> bool {
+    if alphabet_open() { return false; }
     let Some(mut p) = PRESS.get() else { return false };
     if p.dragging || p.strayed || p.edge != 0 || LIFT.get().is_some() {
         return false;
@@ -1409,10 +1694,21 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     if !p.dragging && d.abs() < sc(10) {
         return false;
     }
+    let offset = (p.s0 - d).clamp(0, a.max);
+    let before = SCROLLS.get()[a.id as usize];
+    if p.touch && offset != before {
+        let now = unsafe { now_ms() };
+        let (time, previous, velocity) = p.sample;
+        let elapsed = now.saturating_sub(time);
+        if elapsed >= 8 {
+            let measured = (offset - previous) as f32 / elapsed as f32;
+            p.sample = (now, offset, if elapsed <= 80 { velocity * 0.25 + measured * 0.75 } else { 0.0 });
+        }
+    }
     p.dragging = true;
     PRESS.set(Some(p));
-    set_scroll(p.area, (p.s0 - d).clamp(0, a.max));
-    true
+    set_scroll(p.area, offset);
+    offset != before
 }
 
 /// Released: what was under the press, unless it became a drag. A lifted tile stays where it was taken to (the pin
@@ -1435,7 +1731,21 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         groups_save();
         return None;
     }
-    if p.dragging {
+    if p.dragging || (p.strayed && alphabet_open()) {
+        let now = unsafe { now_ms() };
+        if p.touch && p.dragging && now.saturating_sub(p.sample.0) < 75 && !i18n::style::reduce_motion() {
+            if let Some(area) = AREAS.with_borrow(|areas| areas.iter().find(|area| area.id == p.area).copied()) {
+                let id = area.id as usize;
+                let from = SCROLLS.get()[id];
+                let glide = (p.sample.2 * 68.0) as i32;
+                let to = (from + glide.clamp(-sc(360), sc(360))).clamp(0, area.max);
+                if (to - from).abs() >= sc(8) {
+                    let mut pans = PANS.get();
+                    pans[id] = Some(Pan { from, to, began: now });
+                    PANS.set(pans);
+                }
+            }
+        }
         return None;
     }
     let h = hit(x, y);
@@ -1888,7 +2198,13 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
     }
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
-    match popup(hw, m, At::Point(pt.x, pt.y)) {
+    // The full-screen Start must not repaint over its owned context menu while the popup's nested loop runs.
+    KillTimer(hw, 1);
+    KillTimer(hw, 3);
+    let picked = popup(hw, m, At::Point(pt.x, pt.y));
+    SetTimer(hw, 1, 1000, None);
+    SetTimer(hw, 3, 16, None);
+    match picked {
         Pick::Item(1) => {
             if desktop {
                 super::start81::desktop_open();
@@ -1935,6 +2251,36 @@ mod tests {
         assert_eq!(letter_of("  7-Zip"), '#');
         assert_eq!(letter_of("Блокнот"), 'Б');
         assert_eq!(letter_of(""), '#');
+    }
+
+    #[test]
+    fn start81_wheel_direction_is_idempotent() {
+        assert_eq!(wheel_view(View::Home, -120), View::AllApps);
+        assert_eq!(wheel_view(View::AllApps, -30), View::AllApps);
+        assert_eq!(wheel_view(View::AllApps, 30), View::Home);
+        assert_eq!(wheel_view(View::Home, 120), View::Home);
+        assert_eq!(wheel_view(View::AllApps, 0), View::AllApps);
+    }
+
+    #[test]
+    fn alphabet_uses_painted_letters_and_ignores_disabled_cells() {
+        let letters = alphabet_letters(['#', 'A', 'A', '界', '界']);
+        assert_eq!(letters.len(), 28);
+        assert_eq!(letters[0..3], [('#', true), ('A', true), ('B', false)]);
+        assert_eq!(letters[27], ('界', true));
+
+        FOCUS.set(17);
+        open_alphabet();
+        ALPHABET.with_borrow_mut(|state| state.as_mut().unwrap().letters = letters);
+        assert_eq!(choose_letter(A_LETTER + 2), None);
+        assert!(alphabet_open());
+        assert_eq!(choose_letter(A_LETTER + 27), Some('界'));
+        assert!(!alphabet_open());
+        assert_eq!(FOCUS.get(), 17);
+
+        open_alphabet();
+        assert!(escape());
+        assert!(!alphabet_open());
     }
 
     #[test]

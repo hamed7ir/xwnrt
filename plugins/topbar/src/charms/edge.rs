@@ -4,7 +4,7 @@
 //! Mouse: a small hook thread watches the two free corners (away from the bar's edge).
 use std::{
     cell::RefCell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ptr::null_mut,
     sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering::Relaxed},
 };
@@ -14,6 +14,8 @@ use windows_sys::Win32::{
     Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     UI::{Input::*, WindowsAndMessaging::*},
 };
+
+pub(super) mod capture;
 
 /// hid.dll's report parser, looked up at run time: the bar must start even on a Windows whose hid.dll lacked one of
 /// these (only the touch swipes are off then). Not in the collected 15035 export list, so not checked by the kit.
@@ -41,6 +43,25 @@ fn hid() -> Option<&'static Hid> {
         })
     })
     .as_ref()
+}
+
+/// Ask Windows not to consume edge gestures for this app window. The property applies while that window is active;
+/// WinRust continues to receive the digitizer through raw input. One COM call per window, never a machine policy.
+pub unsafe fn suppress_native(h: HWND) {
+    use windows::Win32::{
+        Foundation::{HWND as WHWND, PROPERTYKEY},
+        System::Com::StructuredStorage::PROPVARIANT,
+        UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow},
+    };
+    thread_local! { static SEEN: RefCell<HashSet<isize>> = RefCell::new(HashSet::new()); }
+    if h.is_null() || SEEN.with_borrow(|seen| seen.contains(&(h as isize))) { return; }
+    SEEN.with_borrow_mut(|seen| seen.insert(h as isize));
+    let store: windows::core::Result<IPropertyStore> = SHGetPropertyStoreForWindow(WHWND(h as _));
+    if let Ok(store) = store {
+        let key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x32ce38b2_2c9a_41b1_9bc5_b3784394aa44), pid: 2 };
+        let value = PROPVARIANT::from(true);
+        if store.SetValue(&key, &value).is_ok() { let _ = store.Commit(); }
+    }
 }
 
 /// What a swipe or a corner asks for.
@@ -91,6 +112,10 @@ pub struct Tracker {
 }
 
 impl Tracker {
+    fn left_active(&self) -> bool {
+        self.c.as_ref().is_some_and(|c| c.side == Side::Left && !c.done)
+    }
+
     /// One finger of one report: its id, whether it touches, where it is (`x` across the screen), the time (ms).
     pub fn feed(&mut self, id: u32, tip: bool, x: f32, now: u64) -> Option<Gesture> {
         if self.c.as_ref().is_some_and(|c| now.saturating_sub(c.seen) > LOST_MS) {
@@ -156,21 +181,50 @@ struct Finger {
 struct Dev {
     pp: Vec<u8>, // the preparsed data
     fingers: Vec<Finger>,
+    usage_page: u16,
+    usage: u16,
 }
 
 thread_local! {
     static DEVS: RefCell<HashMap<isize, Option<Dev>>> = RefCell::new(HashMap::new());
+    static INPUT_SEEN: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static TRACK: RefCell<Tracker> = RefCell::new(Tracker::default());
     static ORIENT: RefCell<(u32, u64)> = const { RefCell::new((0, 0)) };
 }
 
 /// Starts listening: touch reports to `msg` (when the user wants the edges) and the mouse corners.
 pub unsafe fn start(msg: HWND) {
-    let rid = RAWINPUTDEVICE { usUsagePage: 0x0D, usUsage: 0x04, dwFlags: RIDEV_INPUTSINK, hwndTarget: msg };
-    RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32);
+    let mut devices = vec![RAWINPUTDEVICE { usUsagePage: 0x0D, usUsage: 0x04, dwFlags: RIDEV_INPUTSINK, hwndTarget: msg }];
+    if winrust_common::trace::enabled("switcher") {
+        devices.push(RAWINPUTDEVICE { usUsagePage: 0x0D, usUsage: 0x05, dwFlags: RIDEV_INPUTSINK, hwndTarget: msg });
+    }
+    let registered = RegisterRawInputDevices(devices.as_ptr(), devices.len() as u32, size_of::<RAWINPUTDEVICE>() as u32);
+    winrust_common::trace::log("switcher", &format!("raw input registered={registered} devices={} error={}", devices.len(), windows_sys::Win32::Foundation::GetLastError()));
     TARGET.store(msg as isize, Relaxed);
     corner_side();
     std::thread::spawn(|| unsafe { corner_thread() });
+}
+
+unsafe fn trace_device(h: HANDLE) {
+    if !winrust_common::trace::enabled("switcher") { return; }
+    let mut n = 0u32;
+    GetRawInputDeviceInfoW(h, RIDI_DEVICENAME, null_mut(), &mut n);
+    let name = if n > 0 && n <= 4096 {
+        let mut buf = vec![0u16; n as usize];
+        let got = GetRawInputDeviceInfoW(h, RIDI_DEVICENAME, buf.as_mut_ptr().cast(), &mut n);
+        if got == u32::MAX { String::new() } else {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            String::from_utf16_lossy(&buf[..end])
+        }
+    } else { String::new() };
+    let mut info = RID_DEVICE_INFO { cbSize: size_of::<RID_DEVICE_INFO>() as u32, ..std::mem::zeroed() };
+    let mut size = info.cbSize;
+    let info_ok = GetRawInputDeviceInfoW(h, RIDI_DEVICEINFO, (&mut info as *mut RID_DEVICE_INFO).cast(), &mut size);
+    let hid = info.Anonymous.hid;
+    winrust_common::trace::log("switcher", &format!(
+        "input device=0x{:x} name={name:?} info_result={info_ok} type={} usage_page=0x{:04x} usage=0x{:04x} vendor=0x{:x} product=0x{:x}",
+        h as isize, info.dwType, hid.usUsagePage, hid.usUsage, hid.dwVendorId, hid.dwProductId
+    ));
 }
 
 /// A device's preparsed data and where each finger sits in its reports (read once per device).
@@ -212,7 +266,8 @@ unsafe fn load(h: HANDLE) -> Option<Dev> {
     }
     let mut fingers: Vec<Finger> = xs.into_iter().filter_map(|(link, x)| ys.get(&link).map(|&y| Finger { link, x, y })).collect();
     fingers.sort_by_key(|f| f.link);
-    (!fingers.is_empty()).then_some(Dev { pp, fingers })
+    winrust_common::trace::log("switcher", &format!("HID caps device=0x{:x} usage_page=0x{:04x} usage=0x{:04x} fingers={} links={}", h as isize, caps.UsagePage, caps.Usage, fingers.len(), caps.NumberLinkCollectionNodes));
+    (!fingers.is_empty()).then_some(Dev { pp, fingers, usage_page: caps.UsagePage, usage: caps.Usage })
 }
 
 /// The display's turn (DMDO_*), looked at no more than every two seconds.
@@ -242,7 +297,7 @@ fn screen_x(u: f32, v: f32, orient: u32) -> f32 {
 /// A WM_INPUT: every finger of every report it carries goes through the tracker. The gesture it ends, if any.
 pub unsafe fn on_input(lp: LPARAM) -> Option<super::edge::Gesture> {
     let cfg = super::config();
-    if !cfg.on || !cfg.edges {
+    if !cfg.on || !cfg.edges || capture::active() {
         return None;
     }
     let mut size = 0u32;
@@ -260,6 +315,12 @@ pub unsafe fn on_input(lp: LPARAM) -> Option<super::edge::Gesture> {
     }
     let dev = raw.header.hDevice as isize;
     let (each, count) = (raw.data.hid.dwSizeHid as usize, raw.data.hid.dwCount as usize);
+    if INPUT_SEEN.with_borrow_mut(|seen| seen.insert(dev)) {
+        trace_device(dev as HANDLE);
+    }
+    if winrust_common::trace::enabled("switcher-full") {
+        winrust_common::trace::log("switcher-full", &format!("WM_INPUT device=0x{dev:x} type={} report_size={each} reports={count}", raw.header.dwType));
+    }
     let data_at = std::ptr::addr_of!(raw.data.hid.bRawData) as usize - buf.as_ptr() as usize;
     if each == 0 || data_at + each * count > buf.len() {
         return None;
@@ -269,6 +330,10 @@ pub unsafe fn on_input(lp: LPARAM) -> Option<super::edge::Gesture> {
     let now = super::now_ms();
     DEVS.with_borrow_mut(|devs| {
         let d = devs.entry(dev).or_insert_with(|| load(dev as HANDLE)).as_ref()?;
+        if d.usage_page != 0x0D || d.usage != 0x04 {
+            winrust_common::trace::log("switcher", &format!("observed non-touchscreen device=0x{dev:x} usage_page=0x{:04x} usage=0x{:04x}", d.usage_page, d.usage));
+            return None;
+        }
         let ppd = d.pp.as_ptr() as PHIDP_PREPARSED_DATA;
         let mut found = None;
         for r in 0..count {
@@ -289,7 +354,15 @@ pub unsafe fn on_input(lp: LPARAM) -> Option<super::edge::Gesture> {
                 }
                 let norm = |v: u32, (lo, hi): (i32, i32)| if hi > lo { ((v as i32 - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0) } else { 0.0 };
                 let sx = screen_x(norm(x, f.x), norm(y, f.y), orient);
-                if let Some(g) = TRACK.with_borrow_mut(|t| t.feed(id, tip, sx, now)) {
+                let (gesture, left_active) = TRACK.with_borrow_mut(|t| {
+                    let gesture = t.feed(id, tip, sx, now);
+                    (gesture, t.left_active())
+                });
+                super::switcher::edge_contact(left_active || gesture == Some(Gesture::SwitchList));
+                if winrust_common::trace::enabled("switcher-full") {
+                    winrust_common::trace::log("switcher-full", &format!("touch device=0x{dev:x} id={id} tip={tip} x={sx:.5} now={now} gesture={gesture:?}"));
+                }
+                if let Some(g) = gesture {
                     found = Some(g);
                 }
             }
@@ -310,6 +383,11 @@ pub fn corner_side() {
 }
 
 unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code >= 0 && matches!(wp as u32, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN) {
+        let pointer = &*(lp as *const MSLLHOOKSTRUCT);
+        let window = WindowFromPoint(pointer.pt);
+        PostMessageW(TARGET.load(Relaxed) as HWND, super::WM_OUTSIDE_CLICK, window as usize, 0);
+    }
     if code >= 0 && wp as u32 == WM_MOUSEMOVE {
         let m = &*(lp as *const MSLLHOOKSTRUCT);
         // touch and pen make mouse moves too (marked MI_WP_SIGNATURE): the edges handle those
