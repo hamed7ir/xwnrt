@@ -210,6 +210,21 @@ fn main() {
         .size((300, 20))
         .build(&mut search)
         .unwrap();
+    // winrust-rt: make the search edit a layered control so Windows' blur kinds keep this window per-pixel
+    // glass (the solid search rect comes from glass_bands instead); without this the whole window goes solid
+    let mut search_solid = true;
+    if let Some(e) = search.handle.hwnd() {
+        unsafe {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongW, LWA_ALPHA, SetLayeredWindowAttributes, SetWindowLongW, WS_EX_LAYERED};
+            let e = e as windows_sys::Win32::Foundation::HWND;
+            let style = GetWindowLongW(e, GWL_EXSTYLE);
+            SetWindowLongW(e, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+            search_solid = SetLayeredWindowAttributes(e, 0, 255, LWA_ALPHA) == 0;
+            if search_solid {
+                SetWindowLongW(e, GWL_EXSTYLE, style);
+            }
+        }
+    }
     #[allow(deprecated)] // the plain WM_TIMER is all a 1-second refresh needs; AnimationTimer runs its own thread
     let mut timer = nwg::Timer::default();
     #[allow(deprecated)]
@@ -251,6 +266,7 @@ fn main() {
         search_rect: Cell::new(R::new(0, 0, 0, 0)),
         last_tick: Cell::new(Instant::now()),
         look: Cell::new(winrust_common::glass::Look::Solid),
+        search_solid: Cell::new(search_solid),
     });
     app.apply_theme();
     {

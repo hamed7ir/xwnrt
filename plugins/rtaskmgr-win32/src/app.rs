@@ -150,6 +150,8 @@ pub struct App {
     pub search_rect: Cell<R>,
     pub last_tick: Cell<Instant>,
     pub look: Cell<winrust_common::glass::Look>, // winrust-rt: how the window shows the glass (glass::window_look)
+    /// winrust-rt: the search edit could not be made layered: the window stays solid under Windows' blur
+    pub search_solid: Cell<bool>,
 }
 
 fn layout_log_path() -> Option<&'static std::ffi::OsString> {
@@ -1336,8 +1338,9 @@ impl App {
         if let Some(h) = self.win.handle.hwnd() {
             let tint = self.ui.borrow().th.bg.c();
             // the search box is a real control: while it shows, Windows' blur kinds leave the window solid (glass.rs);
-            // its own style, not IsWindowVisible (false for every child before the window is shown)
-            let has_controls = self.search.handle.hwnd().is_some_and(|e| unsafe { GetWindowLongW(e, GWL_STYLE) } as u32 & WS_VISIBLE != 0);
+            // its own style, not IsWindowVisible (false for every child before the window is shown). Isolated (layered)
+            // edits do not force solid: main.rs made the search box layered, so blur is per-pixel except the box itself.
+            let has_controls = self.search_solid.get() && self.search.handle.hwnd().is_some_and(|e| unsafe { GetWindowLongW(e, GWL_STYLE) } as u32 & WS_VISIBLE != 0);
             self.look.set(unsafe { winrust_common::glass::window_look(h as _, tint, has_controls) });
             unsafe { winrust_common::backdrop::live_capture(h as _) }; // WinRust's live blur: what is behind it now
             self.invalidate();
