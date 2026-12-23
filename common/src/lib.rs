@@ -28,6 +28,7 @@ pub mod pick;
 pub mod mft;
 pub mod mods;
 pub mod power;
+pub mod pgo;
 pub mod proc;
 pub mod reg;
 pub mod scrollbars;
