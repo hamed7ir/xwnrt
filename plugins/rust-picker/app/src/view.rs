@@ -2060,6 +2060,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     });
                 }
             } else if code == EN_SETFOCUS || code == EN_KILLFOCUS {
+                if code == EN_SETFOCUS { winrust_common::touch::field_focus(); }
                 InvalidateRect(h, null(), 0);
             }
             0

@@ -372,6 +372,7 @@ unsafe fn click(h: HWND, hit: Option<Hit>) {
     match hit {
         Some(Hit::Close) => _ = DestroyWindow(h),
         Some(Hit::Min) => _ = ShowWindow(h, SW_MINIMIZE),
+        Some(Hit::Search) => winrust_common::touch::field_focus(),
         Some(Hit::Tab(i)) => ss(|s| (s.tab, s.scroll) = (i, 0)),
         Some(Hit::Button(k)) => {
             let Some(&i) = shown().get(k) else { return };
