@@ -201,13 +201,19 @@ unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
                     ReleaseCapture();
                     invalidate_caption(hwnd);
                     if down == button {
-                        let command = match down.unwrap() {
-                            Button::Minimize => SC_MINIMIZE,
-                            Button::Maximize if IsZoomed(hwnd) != 0 => SC_RESTORE,
-                            Button::Maximize => SC_MAXIMIZE,
-                            Button::Close => SC_CLOSE,
-                        };
-                        PostMessageW(hwnd, WM_SYSCOMMAND, command as usize, 0);
+                        // act on the button directly: a posted WM_SYSCOMMAND depends on the
+                        // window proc forwarding it (nwg does not), which left the buttons dead
+                        match down.unwrap() {
+                            Button::Minimize => {
+                                ShowWindow(hwnd, SW_MINIMIZE);
+                            }
+                            Button::Maximize => {
+                                ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
+                            }
+                            Button::Close => {
+                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                            }
+                        }
                     }
                     Some(0)
                 }

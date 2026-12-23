@@ -847,7 +847,11 @@ impl App {
                 ui.toast = None;
             }
         }
-        self.invalidate();
+        // winrust-rt: no repaint while the user drags or sizes the window: a per-pixel-glass window
+        // repainted inside the move loop tears exactly like the picker's did before its drag fix
+        if !winrust_common::backdrop::in_move_size() {
+            self.invalidate();
+        }
     }
 
     pub fn toast(&self, msg: &str) {
