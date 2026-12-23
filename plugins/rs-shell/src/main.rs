@@ -540,6 +540,7 @@ fn uwp_diag(args: &[String]) {
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::crash::install("rs-shell"); // winrust-rt: crash-rs-shell.log on a panic
     let a: Vec<String> = std::env::args().skip(1).collect();
     let code = match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {

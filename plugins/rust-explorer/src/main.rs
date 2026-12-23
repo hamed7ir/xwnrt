@@ -3093,6 +3093,7 @@ fn bin_wanted() -> bool {
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     if env::args().nth(1).as_deref() == Some("--desktop-menu") {
         sh::init();
         native_menu::run();

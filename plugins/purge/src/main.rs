@@ -184,6 +184,7 @@ fn apply(od: bool, edge: bool) -> Result<(), String> {
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::utf8_console();
     let a: Vec<String> = env::args().skip(1).collect();
     let has = |f: &str| a.iter().any(|x| x == f);

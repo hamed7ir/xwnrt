@@ -442,6 +442,7 @@ fn take_note() -> Option<Vec<String>> {
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
     winrust_common::glass::set_app(winrust_common::glass::Part::DiskUsage); // winrust-rt: its own glass switch
     unsafe {

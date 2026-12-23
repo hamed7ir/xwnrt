@@ -2612,6 +2612,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     let preview = std::env::args().nth(1).as_deref() == Some("--offscreen-frame");
     winrust_common::trace::start("settings");
     winrust_common::crash::install("rust-settings"); // winrust-rt: crash-rust-settings.log on a panic

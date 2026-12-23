@@ -4132,6 +4132,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::crash::install("topbar"); // winrust-rt: crash-topbar.log on a panic
     i18n::glass::set_app(i18n::glass::Part::Taskbar); // winrust-rt: its glass switch (glass.rs; panels and menus say theirs)
     winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
