@@ -142,15 +142,26 @@ fn view(a: &App, cw: f64, ch: f64) -> Option<(f64, f64, f64)> {
     Some((z, (cw - i.w as f64 * z) / 2.0 + a.off.0, (ch - i.h as f64 * z) / 2.0 + a.off.1))
 }
 
+/// The drawable body below the shared caption. Image layout, hit testing and zoom all use this origin.
+fn body_area(mut rc: RECT, caption: i32) -> RECT {
+    rc.top = caption.clamp(0, rc.bottom - rc.top);
+    rc
+}
+
+unsafe fn body(hwnd: HWND) -> RECT {
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    body_area(rc, winrust_common::client_frame::height(hwnd))
+}
+
 /// File, place in the folder, size and the zoom it is shown at.
 fn title(hwnd: HWND) {
-    let mut rc: RECT = unsafe { std::mem::zeroed() };
-    unsafe { GetClientRect(hwnd, &mut rc) };
+    let rc = unsafe { body(hwnd) };
     let t = APP.with_borrow(|a| match (a.files.get(a.idx), &a.img) {
         (Some(p), img) => {
             let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             let size = img.as_ref().map_or(String::new(), |i| format!("  {}x{}", i.w, i.h));
-            let zoom = view(a, rc.right as f64, rc.bottom as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
+            let zoom = view(a, (rc.right - rc.left) as f64, (rc.bottom - rc.top) as f64).map_or(String::new(), |(z, _, _)| format!("  {} %", (z * 100.0).round()));
             format!("{name}  ({}/{}){size}{zoom}  - {}", a.idx + 1, a.files.len(), winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器"))
         }
         _ => winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器").into(),
@@ -173,6 +184,8 @@ unsafe fn render(hwnd: HWND, dc: HDC) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.right, rc.bottom);
+        let body = body_area(rc, winrust_common::client_frame::height(hwnd));
+        let (bw, bh) = ((body.right - body.left) as f64, (body.bottom - body.top) as f64);
         let (own, glass) = APP.with_borrow(|a| (a.own, a.glass));
         let mut canvas = if glass { winrust_common::glass::Canvas::new(dc, cw, ch) } else { None };
         let (mem, bmp) = match &canvas {
@@ -187,8 +200,11 @@ unsafe fn render(hwnd: HWND, dc: HDC) {
             FillRect(mem, &rc, b);
             DeleteObject(b as _);
         }
+        if let Some(c) = canvas.as_mut() {
+            c.snapshot(); // the backdrop alone is glass; the caption, picture and message stay solid
+        }
         APP.with_borrow_mut(|a| {
-            if let Some((z, x, y)) = view(a, cw as f64, ch as f64) {
+            if let Some((z, x, y)) = view(a, bw, bh) {
                 let (iw, ih) = a.img.as_ref().map_or((1, 1), |i| (i.w, i.h));
                 let (dw, dh) = ((iw as f64 * z).round() as i32, (ih as f64 * z).round() as i32);
                 // smaller than it is: the high-quality copy for this size (made once), drawn 1:1
@@ -204,16 +220,17 @@ unsafe fn render(hwnd: HWND, dc: HDC) {
                 bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: sw, biHeight: -sh, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB, ..std::mem::zeroed() };
                 SetStretchBltMode(mem, if z < 1.0 { HALFTONE } else { COLORONCOLOR } as _);
                 SetBrushOrgEx(mem, 0, 0, null_mut());
-                StretchDIBits(mem, x as i32, y as i32, dw, dh, 0, 0, sw, sh, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
+                StretchDIBits(mem, body.left + x as i32, body.top + y as i32, dw, dh, 0, 0, sw, sh, px.as_ptr() as _, &bi, DIB_RGB_COLORS, SRCCOPY);
             } else {
                 SelectObject(mem, a.font as _);
                 SetBkMode(mem, TRANSPARENT as _);
                 SetTextColor(mem, 0x93_8e_8e);
-                let mut r = rc;
+                let mut r = body;
                 let t = wide(if a.files.is_empty() { winrust_common::t!("Откройте фото этой программой или перетащите его сюда", "Open a picture with this program, or drop one here", ja: "このプログラムで画像を開くか、ここにドロップしてください", pt: "Abra uma imagem com este programa ou solte uma aqui", zh: "用它打开一张图片，或把图片拖到这里") } else { &a.note });
                 DrawTextW(mem, t.as_ptr(), -1, &mut r, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
             }
         });
+        APP.with_borrow(|a| winrust_common::client_frame::paint(hwnd, mem, cw, ch, a.font));
         match canvas.as_mut() {
             Some(c) => {
                 c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]); // no controls: the whole client
@@ -308,9 +325,8 @@ unsafe fn context_menu(hwnd: HWND, x: i32, y: i32) {
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         let client = || {
-            let mut rc: RECT = std::mem::zeroed();
-            GetClientRect(hwnd, &mut rc);
-            (rc.right as f64, rc.bottom as f64)
+            let rc = body(hwnd);
+            ((rc.right - rc.left) as f64, (rc.bottom - rc.top) as f64)
         };
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload();
@@ -322,6 +338,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let dpi = winrust_common::dpi::system();
                 let f = CreateFontW(-(18 * dpi / 96), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide(winrust_common::style::sans_face()).as_ptr());
                 APP.with_borrow_mut(|a| (a.dpi, a.font) = (dpi, f as isize));
+                winrust_common::client_frame::init(hwnd, dpi); // winrust-rt: the shared caption and its real buttons
                 DragAcceptFiles(hwnd, 1);
                 reglass(hwnd);
                 0
@@ -382,6 +399,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEWHEEL => {
                 let mut p = POINT { x: (lp & 0xFFFF) as i16 as i32, y: (lp >> 16) as i16 as i32 };
                 ScreenToClient(hwnd, &mut p);
+                let caption = winrust_common::client_frame::height(hwnd);
+                if p.y < caption { return 0; }
+                p.y -= caption; // view() and its offsets are relative to the body, not the whole client
                 let (cw, ch) = client();
                 let k = if (wp >> 16) as i16 > 0 { 1.15 } else { 1.0 / 1.15 };
                 APP.with_borrow_mut(|a| {
@@ -398,8 +418,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_LBUTTONDOWN => {
-                SetCapture(hwnd);
-                APP.with_borrow_mut(|a| a.drag = Some(((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32)));
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, (lp >> 16) as i16 as i32);
+                if y >= winrust_common::client_frame::height(hwnd) {
+                    SetCapture(hwnd);
+                    APP.with_borrow_mut(|a| a.drag = Some((x, y)));
+                }
                 0
             }
             WM_MOUSEMOVE => {
@@ -421,15 +444,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_LBUTTONDBLCLK => {
-                APP.with_borrow_mut(|a| (a.zoom, a.off) = (a.zoom.is_none().then_some(1.0), (0.0, 0.0)));
-                InvalidateRect(hwnd, null(), 0);
-                title(hwnd);
+                let y = (lp >> 16) as i16 as i32;
+                if y >= winrust_common::client_frame::height(hwnd) {
+                    APP.with_borrow_mut(|a| (a.zoom, a.off) = (a.zoom.is_none().then_some(1.0), (0.0, 0.0)));
+                    InvalidateRect(hwnd, null(), 0);
+                    title(hwnd);
+                }
                 0
             }
             WM_RBUTTONUP => {
-                let mut pt = POINT { x: 0, y: 0 };
-                GetCursorPos(&mut pt);
-                context_menu(hwnd, pt.x, pt.y);
+                if (lp >> 16) as i16 as i32 >= winrust_common::client_frame::height(hwnd) {
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    context_menu(hwnd, pt.x, pt.y);
+                }
                 0
             }
             WM_KEYDOWN => {
@@ -463,6 +491,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn body_excludes_the_caption_without_going_negative() {
+        let fields = |r: RECT| (r.left, r.top, r.right, r.bottom);
+        assert_eq!(fields(body_area(RECT { left: 0, top: 0, right: 1000, bottom: 700 }, 44)), (0, 44, 1000, 700));
+        assert_eq!(fields(body_area(RECT { left: 0, top: 0, right: 1000, bottom: 30 }, 44)), (0, 30, 1000, 30));
+    }
+}
+
 fn main() {
     winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
@@ -474,7 +514,6 @@ fn main() {
         let wc = WNDCLASSW { style: CS_DBLCLKS, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: null_mut(), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
-        winrust_common::frame::set(hwnd);
         if let Some(p) = std::env::args_os().nth(1) {
             open(hwnd, Path::new(&p));
         }
