@@ -146,6 +146,8 @@ const POW_R: i32 = -15; // Restart button next to the clock (#173)
 const POW_S: i32 = -16; // Shut down button
 const KEYB: i32 = -17; // touch keyboard button, in the same pill (#195)
 const TPAD: i32 = -19; // winrust-rt: the on-screen touchpad button, in the same pill (touchpad.rs)
+const BACK: i32 = -20; // independent touch-only Back button, immediately after Start
+const NOTES: i32 = -21; // Windows notification pane, immediately beside the clock
 // The right group: the language label, then one pill with the wifi, the volume and (on a laptop) the battery with its
 // percentage. layout() adds these up and paint() draws them at the same offsets, so the group is as wide as it draws.
 const SYS_LANG: i32 = 42; // the language label's slot
@@ -637,6 +639,7 @@ unsafe fn tip_text(h: i32) -> String {
         POW_S => t!("Завершение работы", "Shut down", ja: "シャットダウン", pt: "Desligar", zh: "关机").into(),
         KEYB => t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘").into(),
         TPAD => t!("Сенсорная панель", "Touchpad", ja: "タッチパッド", pt: "Touchpad", zh: "触摸板").into(),
+        BACK => t!("Назад", "Back", ja: "戻る", pt: "Voltar", zh: "后退").into(),
         0 => t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始").into(),
         TAPP => t!("Скрытые значки", "Hidden icons", ja: "隠しアイコン", pt: "Ícones ocultos", zh: "隐藏的图标").into(),
         GEAR => t!("Стиль", "Style", ja: "スタイル", pt: "Estilo", zh: "样式").into(),
@@ -1900,15 +1903,21 @@ fn lead_keys() -> &'static [i32] {
 }
 
 /// What sits in slot `i` of the row: `first` = Start before the lead buttons (#226), `corner` = Start is not in the row at all.
-fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool) -> i32 {
+/// The optional Back slot is inserted immediately after Start without becoming a pinned / running-button index.
+fn slot_key(i: i32, lead: &[i32], first: bool, corner: bool, back: bool) -> i32 {
     let n = lead.len() as i32;
     if corner {
         return if i < n { lead[i as usize] } else { i - n + 1 };
     }
-    match i - first as i32 {
+    let start = if first { 0 } else { n };
+    if back && i == start + 1 {
+        return BACK;
+    }
+    let old_i = if back && i > start + 1 { i - 1 } else { i };
+    match old_i - first as i32 {
         -1 => 0,
         k if k < n => lead[k as usize],
-        _ => i - n,
+        _ => old_i - n,
     }
 }
 
@@ -1917,6 +1926,7 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
     SelectObject(dc, f_glyph);
     let all = [
         (GEAR, (opt(Opt::NoGear) == 0).then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
+        (BACK, l.back_pos(), l.bw, "\u{E72B}"),
         (SEARCH, l.lead_pos(SEARCH), l.bw, "\u{E721}"),
         (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),
     ];
@@ -1941,11 +1951,13 @@ unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl F
 struct Layout {
     gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
     start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
+    back_x: i32,  // optional Back button: always the slot immediately after Start
     x0: i32,      // first slot of the main group: Search, Task View, then Start (unless start_left) and apps
     bw: i32,
     gap: i32,
     power: (i32, i32),
     apps: (i32, i32),
+    notes: (i32, i32), // the Windows notification button beside the clock
     sys: (i32, i32),
     lead: i32, // how many slots the row gives to search and Task View
     wid: (i32, i32), // the mods' widgets, between the tray icons and the system group
@@ -1963,8 +1975,18 @@ impl Layout {
 
     /// Where a lead button (search, Task View) starts; None when it is hidden.
     fn lead_pos(&self, key: i32) -> Option<i32> {
-        let first = opt(Opt::StartFirst) != 0 && !i18n::style::start_left();
-        lead_keys().iter().position(|&k| k == key).map(|i| self.x0 + (i as i32 + first as i32) * (self.bw + self.gap))
+        let sl = i18n::style::start_left();
+        let first = opt(Opt::StartFirst) != 0 && !sl;
+        let start = if first { 0 } else { lead_keys().len() };
+        lead_keys().iter().position(|&k| k == key).map(|i| {
+            let old = i + first as usize;
+            let slot = old + usize::from(!sl && i18n::touch::back_button() && old > start);
+            self.x0 + slot as i32 * (self.bw + self.gap)
+        })
+    }
+
+    fn back_pos(&self) -> Option<i32> {
+        i18n::touch::back_button().then_some(self.back_x)
     }
 }
 
@@ -2033,32 +2055,36 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
     let clock = (w - sc(6) - clock_w(), w - sc(6));
-    let power = (clock.0 - sc(4) - sc(32) * power_keys().len() as i32, clock.0 - sc(4));
+    let notes = (clock.0 - sc(4) - sc(32), clock.0 - sc(4));
+    let power = (notes.0 - sc(4) - sc(32) * power_keys().len() as i32, notes.0 - sc(4));
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
     let apps = (wid.0 - sc(24) * tray_count() as i32, wid.0);
     let margin = (w - apps.0) + sc(8); // keep the button group centered and clear of both sides
     let sl = i18n::style::start_left();
+    let back = i32::from(i18n::touch::back_button());
     let btns_len = BTNS.with_borrow(|b| b.len()) as i32;
-    let lead = lead_keys().len() as i32;
-    let total_n = btns_len + lead; // + the search and Task View slots
+    let base_lead = lead_keys().len() as i32;
+    let total_n = btns_len + base_lead + back; // Start, Back, search / Task View and the app buttons
     let bw = (((w - 2 * margin + gap) / total_n.max(1)) - gap).clamp(sc(16), sc(44 + [-6, 0, 8][i18n::style::bar_size() as usize % 3]));
-    let group_n = total_n - i32::from(sl);
-    // centered on search + (Start if not pinned left) + pins only: opening an unpinned window adds a button on the right instead of shifting left
-    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + lead + if sl { 0 } else { 1 }).min(group_n);
+    let group_n = total_n - i32::from(sl) - if sl { back } else { 0 }; // left-pinned Start and its Back sit outside this group
+    let lead = base_lead + if sl { 0 } else { back };
+    // centered on search + (Start and Back if not pinned left) + pins only: opening an unpinned window adds a button on the right
+    let fixed = (PINS.with_borrow(|p| p.len()) as i32 + base_lead + if sl { 0 } else { 1 + back }).min(group_n);
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = w - margin - (group_n * (bw + gap) - gap);
     let centered = (w - (fixed * (bw + gap) - gap)) / 2;
     let (start_left_x, gear_x) = if sl {
         let sx = sc(GEAR_X.0);
-        (sx, sx + bw + gap)
+        (sx, sx + (1 + back) * (bw + gap)) // Start, Back, then the gear: Back stays directly beside Start
     } else {
         (0, sc(GEAR_X.0))
     };
     let left_min = gear_x + if opt(Opt::NoGear) != 0 { 0 } else { sc(GEAR_X.1 + 6) };
     let x0 = if i18n::style::align_left() { 0 } else { centered }.min(right_limit).max(left_min); // clear of the gear (and Start if pinned left)
-    let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock }
+    let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { base_lead * (bw + gap) } };
+    let back_x = start_x + bw + gap;
+    Layout { lead, gear_x, start_x, back_x, x0, bw, gap, power, apps, notes, sys, wid, clock }
 }
 
 unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
@@ -2070,6 +2096,9 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if sl {
         if x < l.start_x + l.bw {
             return 0; // Start reaches all the way to the screen corner
+        }
+        if i18n::touch::back_button() && x >= l.back_x && x < l.back_x + l.bw {
+            return BACK; // outside the app row, directly between Start and the gear
         }
         if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
             return GEAR;
@@ -2099,7 +2128,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     }
     let n = BTNS.with_borrow(|b| b.len()) as i32 + l.lead - i32::from(sl);
     let (d, i) = (x - l.x0, (x - l.x0) / (l.bw + l.gap));
-    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl) }
+    if d < 0 || d % (l.bw + l.gap) >= l.bw || i >= n { NONE } else { slot_key(i, lead_keys(), opt(Opt::StartFirst) != 0, sl, i18n::touch::back_button()) }
 }
 
 // ---------- animation ----------
@@ -3063,6 +3092,69 @@ unsafe fn activate_app(aumid: &str) -> bool {
         .is_ok()
 }
 
+/// A visible, unowned app window for the Start launch maximizer. This deliberately does not use the taskbar's SKIP set:
+/// the watcher runs on its own thread and must never touch the UI thread's window state.
+unsafe fn launch_app_window(h: HWND) -> bool {
+    if IsWindowVisible(h) == 0 || !GetWindow(h, GW_OWNER).is_null() || GetWindowTextLengthW(h) == 0 {
+        return false;
+    }
+    let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+    if ex & WS_EX_TOOLWINDOW != 0 && ex & WS_EX_APPWINDOW == 0 {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    DwmGetWindowAttribute(h, 14, &mut cloaked as *mut _ as *mut _, 4); // DWMWA_CLOAKED
+    if cloaked != 0 {
+        return false;
+    }
+    let mut cls = [0u16; 48];
+    let n = GetClassNameW(h, cls.as_mut_ptr(), cls.len() as i32) as usize;
+    !matches!(String::from_utf16_lossy(&cls[..n]).as_str(), "topbar" | "topbar_fly" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW")
+}
+
+unsafe extern "system" fn collect_launch_windows(h: HWND, lp: LPARAM) -> i32 {
+    if launch_app_window(h) {
+        (*(lp as *mut Vec<usize>)).push(h as usize);
+    }
+    1
+}
+
+fn launch_windows() -> Vec<usize> {
+    let mut out = Vec::new();
+    unsafe { EnumWindows(Some(collect_launch_windows), &mut out as *mut _ as LPARAM) };
+    out
+}
+
+/// Start's independent "launch maximized" choice: preserve the normal-token launcher, then maximize the first genuinely
+/// new app window. A new window must be seen twice, which avoids maximizing a transient splash or an installer prompt.
+fn maximize_launched_window(before: Vec<usize>) {
+    let mut candidate = 0usize;
+    for _ in 0..160 {
+        let now = launch_windows().into_iter().find(|h| !before.contains(h)).unwrap_or(0);
+        if now != 0 && now == candidate {
+            unsafe {
+                let h = now as HWND;
+                if IsWindow(h) != 0 && IsZoomed(h) == 0 {
+                    ShowWindowAsync(h, SW_MAXIMIZE);
+                }
+            }
+            return;
+        }
+        candidate = now;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// Opens an app chosen in Start. The animation and this maximized-window choice are separate preferences.
+pub(crate) unsafe fn open_start_app(path: &[u16]) {
+    if !i18n::style::start_opt("launch-maximized") {
+        return open(path);
+    }
+    let before = launch_windows();
+    open(path);
+    std::thread::spawn(move || maximize_launched_window(before));
+}
+
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
 /// launcher), and everything started from it must not inherit that.
 unsafe fn open(path: &[u16]) {
@@ -3720,6 +3812,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
             });
         }
         SHOWDESK if left => winrust_common::desktop::toggle(),
+        BACK if left => keys(&[VK_BROWSER_BACK]),
         POW_R | POW_S if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
@@ -3808,8 +3901,10 @@ unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
     // along the bar: screen x for a bottom bar, screen y for a side bar
     (if vert() { 0 } else { bar_x_w().0 }) + match h {
         GEAR => l.gear_x + sc(GEAR_X.1 / 2),
+        BACK => l.back_x + l.bw / 2,
         SEARCH | TASKVIEW => l.lead_pos(h).unwrap_or(l.x0) + l.bw / 2,
         CLOCK => (l.clock.0 + l.clock.1) / 2,
+        NOTES => (l.notes.0 + l.notes.1) / 2,
         SHOWDESK => l.clock.1 + sc(3),
         POW_R | POW_S | KEYB | TPAD => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         LANG => l.sys.0 + sc(21),
@@ -4414,14 +4509,21 @@ mod tests {
 
     #[test]
     fn slots_follow_the_hidden_buttons_and_start() {
-        use super::{SEARCH, TASKVIEW, slot_key};
-        let row = |lead: &[i32], first, corner| (0..4).map(|i| slot_key(i, lead, first, corner)).collect::<Vec<_>>();
+        use super::{BACK, SEARCH, TASKVIEW, slot_key};
+        let row = |lead: &[i32], first, corner| (0..4).map(|i| slot_key(i, lead, first, corner, false)).collect::<Vec<_>>();
         assert_eq!(row(&[SEARCH, TASKVIEW], false, false), [SEARCH, TASKVIEW, 0, 1]);
         assert_eq!(row(&[SEARCH, TASKVIEW], true, false), [0, SEARCH, TASKVIEW, 1]);
         assert_eq!(row(&[SEARCH, TASKVIEW], true, true), [SEARCH, TASKVIEW, 1, 2]); // Start in the corner
         assert_eq!(row(&[TASKVIEW], false, false), [TASKVIEW, 0, 1, 2]);
         assert_eq!(row(&[], true, false), [0, 1, 2, 3]);
         assert_eq!(row(&[], false, true), [1, 2, 3, 4]);
+
+        let touch = |lead: &[i32], first| (0..5).map(|i| slot_key(i, lead, first, false, true)).collect::<Vec<_>>();
+        assert_eq!(touch(&[SEARCH, TASKVIEW], false), [SEARCH, TASKVIEW, 0, BACK, 1]);
+        assert_eq!(touch(&[SEARCH, TASKVIEW], true), [0, BACK, SEARCH, TASKVIEW, 1]);
+        assert_eq!(touch(&[], true), [0, BACK, 1, 2, 3]);
+        // With Start pinned left, Back has its own corner slot and does not enter the app row.
+        assert_eq!((0..4).map(|i| slot_key(i, &[SEARCH, TASKVIEW], false, true, true)).collect::<Vec<_>>(), [SEARCH, TASKVIEW, 1, 2]);
     }
 
     #[test]

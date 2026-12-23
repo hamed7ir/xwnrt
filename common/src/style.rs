@@ -291,7 +291,7 @@ pub fn set_start_tile_round(on: bool) {
 /// winrust-rt: the Start menu's smaller choices (Settings > Start; the topbar reads them as Start opens):
 /// %ProgramData%\WinRust\start-opts.txt, "key=0|1" lines. Keys: the Windows 10 rail's folders (rail-explorer,
 /// rail-settings, rail-documents, rail-downloads, rail-music, rail-pictures, rail-videos, rail-network, rail-personal),
-/// more-tiles, recently-added, most-used, recent-files. A key that is missing has its default.
+/// more-tiles, recently-added, most-used, recent-files, launch-animation, launch-maximized. A key that is missing has its default.
 fn start_opts_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-opts.txt"))
 }
@@ -307,7 +307,7 @@ pub fn start_opt_in(s: &str, key: &str, default: bool) -> bool {
 }
 
 /// The Start choices and their defaults (what a fresh Windows 10 / 11 shows).
-pub const START_OPTS: [(&str, bool); 13] = [
+pub const START_OPTS: [(&str, bool); 15] = [
     ("rail-explorer", false),
     ("rail-settings", true),
     ("rail-documents", true),
@@ -321,6 +321,8 @@ pub const START_OPTS: [(&str, bool); 13] = [
     ("recently-added", true),
     ("most-used", true),
     ("recent-files", true),
+    ("launch-animation", true),
+    ("launch-maximized", false),
 ];
 
 pub fn start_opt(key: &str) -> bool {
@@ -337,6 +339,51 @@ pub fn set_start_opt(key: &str, on: bool) {
 ", on as u8));
     let _ = std::fs::create_dir_all(f.parent().unwrap());
     let _ = std::fs::write(f, out);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// The Windows 8.1 Start screen's independently recolorable ornament, background and tile accent.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub struct Start81Personalization {
+    pub pattern: u8,
+    pub background: u32, // COLORREF, 0x00BBGGRR
+    pub accent: u32,     // COLORREF, deliberately independent of the desktop / taskbar accent
+    pub desktop: bool,   // use the desktop wallpaper / see-through background instead of the ornament set
+}
+
+impl Start81Personalization {
+    pub const DEFAULT: Self = Self { pattern: 1, background: 0x0030_2018, accent: 0x00D7_7800, desktop: false };
+}
+
+fn start81_personalization_file() -> Option<PathBuf> {
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start81-personalization.txt"))
+}
+
+fn start81_personalization_in(s: &str) -> Start81Personalization {
+    let mut p = Start81Personalization::DEFAULT;
+    for (key, value) in s.lines().filter_map(|l| l.split_once('=')) {
+        let value = value.trim();
+        match key.trim() {
+            "pattern" => p.pattern = value.parse::<u8>().ok().filter(|n| *n < 8).unwrap_or(p.pattern),
+            "background" => p.background = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.background),
+            "accent" => p.accent = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.accent),
+            "desktop" => p.desktop = value != "0",
+            _ => {}
+        }
+    }
+    p
+}
+
+pub fn start81_personalization() -> Start81Personalization {
+    start81_personalization_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(Start81Personalization::DEFAULT, |s| start81_personalization_in(&s))
+}
+
+pub fn set_start81_personalization(p: Start81Personalization) {
+    if let Some(f) = start81_personalization_file() {
+        let _ = std::fs::create_dir_all(f.parent().unwrap());
+        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(7), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
+        let _ = std::fs::write(f, text);
+    }
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
 
@@ -831,6 +878,32 @@ mod tests {
         let mut one = [u32::MAX; 7];
         one[0] = rgb(1, 2, 3);
         assert_eq!(parse_colors("bg=010203\nzz=1;text=GG"), one);
+    }
+
+    #[test]
+    fn start81_personalization_parses_independent_choices_and_rejects_bad_fields() {
+        assert_eq!(start81_personalization_in(""), Start81Personalization::DEFAULT);
+        let p = start81_personalization_in(" pattern = 6\r\nbackground=#123456\r\naccent=ABCDEF\ndesktop=1\nunknown=x\n");
+        assert_eq!(p, Start81Personalization { pattern: 6, background: 0x123456, accent: 0xABCDEF, desktop: true });
+        // One malformed field never resets the other, independently persisted choices.
+        let q = start81_personalization_in("pattern=8\nbackground=1000000\naccent=0088FF\ndesktop=0\n");
+        assert_eq!(q.pattern, Start81Personalization::DEFAULT.pattern);
+        assert_eq!(q.background, Start81Personalization::DEFAULT.background);
+        assert_eq!(q.accent, 0x0088FF);
+        assert!(!q.desktop);
+        assert_eq!(start81_personalization_in("accent=nope\n").background, Start81Personalization::DEFAULT.background);
+    }
+
+    #[test]
+    fn start_launch_preferences_are_independent_and_keep_their_defaults() {
+        let empty = "";
+        assert!(start_opt_in(empty, "launch-animation", true));
+        assert!(!start_opt_in(empty, "launch-maximized", false));
+        let both = "launch-animation=0\nlaunch-maximized=1\nrecent-files=0\n";
+        assert!(!start_opt_in(both, "launch-animation", true));
+        assert!(start_opt_in(both, "launch-maximized", false));
+        assert!(start_opt_in("launch-maximized=1\n", "launch-animation", true));
+        assert!(!start_opt_in("launch-animation=0\n", "launch-maximized", false));
     }
 
     #[test]

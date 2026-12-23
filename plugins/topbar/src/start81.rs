@@ -9,6 +9,10 @@
 use super::start::*;
 use super::*;
 use std::ffi::c_void;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    CompositingQualityHighQuality, GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipDrawImagePoints,
+    GdipSetCompositingQuality, GdipSetInterpolationMode, GpBitmap, InterpolationModeHighQualityBicubic, PointF,
+};
 
 const LM: i32 = 120; // left margin (8.1 has about this much)
 const CELL: i32 = 70;
@@ -24,9 +28,92 @@ const BTN: i32 = 44; // round header buttons
 const LIST_TOP: i32 = 164; // the Apps view's first row (under the sort buttons)
 const WHITE: u32 = 0x00FF_FFFF;
 
-/// Act::Model(n): the sort choice of the Apps view.
+/// Act::Model(n): the sort choice of the Apps view and the Start customization pane.
 const M_NAME: u16 = 1;
 const M_USED: u16 = 2;
+const M_PATTERN: u16 = 20; // + 0..7
+const M_BACKGROUND: u16 = 40; // + palette index
+const M_ACCENT: u16 = 60; // + palette index
+const M_DESKTOP_BG: u16 = 80;
+const M_PERSON_BACK: u16 = 81;
+
+const LAUNCH_MS: u64 = 460;
+
+/// A tile selected on the 8.1 home screen. The app and its painted rectangle are kept, not a list index that could change
+/// while the launch is in flight; the source bitmap is rendered once on the first animation frame.
+struct ItemLaunch {
+    app: (String, Vec<u16>),
+    action: Act,
+    rect: RECT,
+    size: TileSize,
+    began: u64,
+    bitmap: isize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct LaunchGeometry {
+    cx: f32,
+    cy: f32,
+    half_w: f32,
+    half_h: f32,
+    shear: f32,
+}
+
+/// Expansion towards the screen centre plus a signed horizontal projection: its sign change is the vertical-axis turn.
+fn launch_geometry(rect: RECT, screen_w: i32, screen_h: i32, t: f32) -> LaunchGeometry {
+    let t = t.clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - t).powi(3);
+    let (rw, rh) = ((rect.right - rect.left).max(1) as f32, (rect.bottom - rect.top).max(1) as f32);
+    let target = ((screen_w as f32 * 0.54 / rw).min(screen_h as f32 * 0.54 / rh)).clamp(1.35, 4.0);
+    let scale = 1.0 + (target - 1.0) * e;
+    let angle = t * std::f32::consts::PI;
+    LaunchGeometry {
+        cx: (rect.left + rect.right) as f32 / 2.0 * (1.0 - e) + screen_w as f32 / 2.0 * e,
+        cy: (rect.top + rect.bottom) as f32 / 2.0 * (1.0 - e) + screen_h as f32 / 2.0 * e,
+        half_w: rw * scale * angle.cos() / 2.0,
+        half_h: rh * scale * (1.0 + angle.sin().abs() * 0.04) / 2.0,
+        shear: rh * scale * angle.sin() * 0.075,
+    }
+}
+
+fn clear_item_launch() {
+    if let Some(launch) = LAUNCH.with_borrow_mut(|l| l.take())
+        && launch.bitmap > 0
+    {
+        unsafe { DeleteObject(launch.bitmap as _) };
+    }
+}
+
+pub(super) fn item_launching() -> bool {
+    LAUNCH.with_borrow(|l| l.is_some())
+}
+
+/// Starts the retained-tile launch; false for an invalid rectangle or a second click while one is already running.
+pub(super) fn animate_item(app: &(String, Vec<u16>), action: Act, rect: RECT) -> bool {
+    if item_launching() || rect.right <= rect.left || rect.bottom <= rect.top {
+        return false;
+    }
+    let size = tile_size(&Data::path_of(app));
+    LAUNCH.with_borrow_mut(|l| *l = Some(ItemLaunch { app: app.clone(), action, rect, size, began: unsafe { now_ms() }, bitmap: 0 }));
+    true
+}
+
+/// Takes the app only when its animation is over. The caller then closes Start after using the unchanged launch path.
+pub(super) fn take_finished_item() -> Option<(String, Vec<u16>)> {
+    let done = LAUNCH.with_borrow(|l| l.as_ref().is_some_and(|launch| unsafe { now_ms() }.saturating_sub(launch.began) >= LAUNCH_MS));
+    if !done {
+        return None;
+    }
+    let launch = LAUNCH.with_borrow_mut(|l| l.take())?;
+    if launch.bitmap > 0 {
+        unsafe { DeleteObject(launch.bitmap as _) };
+    }
+    Some(launch.app)
+}
+
+fn is_launch_action(action: Act) -> bool {
+    LAUNCH.with_borrow(|l| l.as_ref().is_some_and(|launch| launch.action == action))
+}
 
 /// Hover animation keys: at or above 1_000_000, the range fly clears each time a panel opens (no stale glow).
 const HK: i32 = 1_500_000_000;
@@ -40,7 +127,7 @@ thread_local! {
     static CHECK: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // when the tile sizes were last compared
     static APPS_MODE: Cell<bool> = const { Cell::new(false) }; // the last paint showed the Apps view or results (key())
     static SWITCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // the Apps view's short slide-in
-    static DESKTOP_BG: Cell<isize> = const { Cell::new(0) }; // the desktop's thumbnail when Start opened
+    static DESKTOP_BG: Cell<(isize, i32, i32)> = const { Cell::new((0, 0, 0)) }; // bitmap and its actual pixel size when Start opened
     static DESKTOP_MIGRATED: Cell<bool> = const { Cell::new(false) }; // old file-based hide flag migrated to the pin list
     static SEE_THROUGH: Cell<Option<bool>> = const { Cell::new(None) }; // cached see-through setting
     static SEE_BMP: Cell<(i32, i32, isize, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // screen_w, screen_h, bitmap, cap_w, cap_h
@@ -48,6 +135,43 @@ thread_local! {
     static BG_KEY: Cell<Option<(u64, u64)>> = const { Cell::new(None) };
     static SEE_COMPOSED: Cell<(i32, i32, u32, isize)> = const { Cell::new((0, 0, 0, 0)) };
     static SEE_RETRY: Cell<u64> = const { Cell::new(0) };
+    static LAUNCH: RefCell<Option<ItemLaunch>> = const { RefCell::new(None) };
+    static PERSON: Cell<i18n::style::Start81Personalization> = const { Cell::new(i18n::style::Start81Personalization::DEFAULT) };
+    static PERSONALIZING: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn personalizing() -> bool {
+    PERSONALIZING.get()
+}
+
+pub(super) fn personalize() {
+    clear_item_launch();
+    set_power_open(false);
+    PERSONALIZING.set(true);
+    PERSON.set(i18n::style::start81_personalization());
+    BG_KEY.set(None);
+}
+
+pub(super) fn escape() -> bool {
+    PERSONALIZING.replace(false)
+}
+
+pub(super) fn accent() -> u32 {
+    PERSON.get().accent
+}
+
+pub(super) fn personalization_background() -> u32 {
+    PERSON.get().background
+}
+
+fn update_personalization(update: impl FnOnce(&mut i18n::style::Start81Personalization)) {
+    let mut p = PERSON.get();
+    update(&mut p);
+    PERSON.set(p);
+    i18n::style::set_start81_personalization(p);
+    BG_KEY.set(None);
+    drop_see_composed();
+    BUSY.set(true);
 }
 
 #[allow(dead_code)]
@@ -153,25 +277,28 @@ pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
     false
 }
 
-unsafe fn capture_desktop() -> isize {
+unsafe fn capture_desktop() -> (isize, i32, i32) {
     if PREVIEW_SCREEN.load(Relaxed) != 0 {
-        return 0; // server renders must never capture the live desktop
+        return (0, 0, 0); // server renders must never capture the live desktop
     }
     let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     if w <= 0 || h <= 0 {
-        return 0;
+        return (0, 0, 0);
     }
+    // Keep the monitor's own aspect ratio and enough pixels for a large tile at 150% DPI. The tile crops this later.
+    let th = 540;
+    let tw = ((w as i64 * th as i64 + h as i64 / 2) / h as i64).clamp(1, 7680) as i32;
     let scr = GetDC(null_mut());
     let mem = CreateCompatibleDC(scr);
-    let bmp = CreateCompatibleBitmap(scr, 480, 270);
+    let bmp = CreateCompatibleBitmap(scr, tw, th);
     let old = SelectObject(mem, bmp);
     SetStretchBltMode(mem, HALFTONE);
     SetBrushOrgEx(mem, 0, 0, null_mut());
-    let ok = StretchBlt(mem, 0, 0, 480, 270, scr, 0, 0, w, h, SRCCOPY | 0x4000_0000);
+    let ok = StretchBlt(mem, 0, 0, tw, th, scr, 0, 0, w, h, SRCCOPY | 0x4000_0000);
     SelectObject(mem, old);
     DeleteDC(mem);
     ReleaseDC(null_mut(), scr);
-    if ok != 0 { bmp as isize } else { DeleteObject(bmp as _); 0 }
+    if ok != 0 { (bmp as isize, tw, th) } else { DeleteObject(bmp as _); (0, 0, 0) }
 }
 
 /// Captures the whole desktop to a 32-bpp DIB at quarter size, blurs it, and returns the bitmap handle.
@@ -217,15 +344,31 @@ unsafe fn capture_see_through(w: i32, h: i32) -> Option<(isize, i32, i32, u64)> 
     Some((bmp as isize, sw, sh, hash))
 }
 
+/// The centred source rectangle for a cover (not contain) preview: crop the long axis, never letterbox or distort it.
+fn cover_crop(sw: i32, sh: i32, dw: i32, dh: i32) -> (i32, i32, i32, i32) {
+    if sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 {
+        return (0, 0, sw.max(0), sh.max(0));
+    }
+    if sw as i64 * dh as i64 > dw as i64 * sh as i64 {
+        let cw = ((sh as i64 * dw as i64 + dh as i64 / 2) / dh as i64).clamp(1, sw as i64) as i32;
+        ((sw - cw) / 2, 0, cw, sh)
+    } else {
+        let ch = ((sw as i64 * dh as i64 + dw as i64 / 2) / dw as i64).clamp(1, sh as i64) as i32;
+        (0, (sh - ch) / 2, sw, ch)
+    }
+}
+
 unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
-    fill_a(dc, rc, pal().accent, 220, tile_rad());
-    let bmp = DESKTOP_BG.get();
-    if bmp != 0 {
+    fill_a(dc, rc, accent(), 220, tile_rad());
+    let (bmp, sw, sh) = DESKTOP_BG.get();
+    if bmp != 0 && sw > 0 && sh > 0 {
         let src = CreateCompatibleDC(dc);
         let old = SelectObject(src, bmp as _);
         SetStretchBltMode(dc, HALFTONE);
         SetBrushOrgEx(dc, 0, 0, null_mut());
-        StretchBlt(dc, rc.left + 1, rc.top + 1, rc.right - rc.left - 2, rc.bottom - rc.top - 2, src, 0, 0, 480, 270, SRCCOPY);
+        let (dw, dh) = ((rc.right - rc.left - 2).max(1), (rc.bottom - rc.top - 2).max(1));
+        let (sx, sy, cw, ch) = cover_crop(sw, sh, dw, dh);
+        StretchBlt(dc, rc.left + 1, rc.top + 1, dw, dh, src, sx, sy, cw, ch, SRCCOPY);
         SelectObject(src, old);
         DeleteDC(src);
     } else {
@@ -249,10 +392,9 @@ pub(super) unsafe fn desktop_tile_lift(dc: HDC, f: &Fonts, rc: RECT) {
     desktop_tile_body(dc, f, rc);
 }
 
-/// The solid background: a dark mix of the theme background and the accent (also the veil over the wallpaper).
+/// The Start background and wallpaper veil come from Start's own persisted color, not the taskbar accent.
 fn bg_color() -> u32 {
-    let k = mix(pal().bg, pal().accent, 0.40);
-    mix(k, 0, if style().light() { 0.62 } else { 0.30 })
+    PERSON.get().background
 }
 
 /// Pushes `a` at `rc` where it shows on screen (a tile scrolled half out is clickable in its visible half).
@@ -263,11 +405,172 @@ fn push_clipped(v: &mut Vec<(RECT, Act)>, rc: RECT, area: RECT, a: Act) {
     }
 }
 
+/// The reference 8.1 transition: Start's surroundings fade into its background while the selected tile remains, grows
+/// towards the middle and turns around its vertical axis. Reduced motion never enters this path (start::request_item).
+unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
+    LAUNCH.with_borrow_mut(|slot| {
+        let Some(launch) = slot.as_mut() else { return };
+        let elapsed = now_ms().saturating_sub(launch.began);
+        let t = (elapsed as f32 / LAUNCH_MS as f32).clamp(0.0, 1.0);
+        if t < 1.0 {
+            BUSY.set(true);
+        }
+        let (tw, th) = (launch.rect.right - launch.rect.left, launch.rect.bottom - launch.rect.top);
+        if launch.bitmap == 0 {
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, tw, th);
+            if mem.is_null() || bmp.is_null() {
+                if !mem.is_null() { DeleteDC(mem); }
+                if !bmp.is_null() { DeleteObject(bmp as _); }
+                launch.bitmap = -1;
+            } else {
+                let old = SelectObject(mem, bmp);
+                let local_rect = RECT { left: 0, top: 0, right: tw, bottom: th };
+                fill(mem, local_rect, bg_color(), 0);
+                let local = Ctx { w: tw, h: th, view: View::Home, focus: usize::MAX, power: false, user: false, over: None, confirm: -1, note: String::new() };
+                tile(mem, &local, f, launch.action, None, local_rect, &launch.app, launch.size);
+                let _ = take_glass_tiles(); // local coordinates must not leak into the full-screen glass list
+                SelectObject(mem, old);
+                DeleteDC(mem);
+                launch.bitmap = bmp as isize;
+            }
+        }
+        let veil = (1.0 - (1.0 - t).powi(2)) * 228.0;
+        fill_a(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), veil as u8, 0);
+        if launch.bitmap <= 0 {
+            return;
+        }
+        let g = launch_geometry(launch.rect, cx.w, cx.h, t);
+        let points = [
+            PointF { X: g.cx - g.half_w, Y: g.cy - g.half_h + g.shear },
+            PointF { X: g.cx + g.half_w, Y: g.cy - g.half_h - g.shear },
+            PointF { X: g.cx - g.half_w, Y: g.cy + g.half_h + g.shear },
+        ];
+        let mut graphics: *mut GpGraphics = null_mut();
+        let mut image: *mut GpBitmap = null_mut();
+        if GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null()
+            && GdipCreateBitmapFromHBITMAP(launch.bitmap as _, null_mut(), &mut image) == 0 && !image.is_null()
+        {
+            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+            GdipSetCompositingQuality(graphics, CompositingQualityHighQuality);
+            GdipDrawImagePoints(graphics, image as _, points.as_ptr(), 3);
+        }
+        if !image.is_null() { GdipDisposeImage(image as _); }
+        if !graphics.is_null() { GdipDeleteGraphics(graphics); }
+    });
+}
+
+/// The selectable Start ornaments are procedural, so their background and accent can be recolored independently and no
+/// bitmap assets are tied to one palette. The same routine paints the full screen and the customization thumbnails.
+unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u8, background: u32, accent: u32) {
+    if pattern == 0 || area.right <= area.left || area.bottom <= area.top {
+        return;
+    }
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    let color = mix(background, accent, 0.34);
+    let pen = CreatePen(PS_SOLID, sc(2).max(1), color);
+    let old_pen = SelectObject(dc, pen as _);
+    let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    let h = area.bottom - area.top;
+    let step = sc(96).max(24);
+    let line = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        MoveToEx(dc, x0, y0, null_mut());
+        LineTo(dc, x1, y1);
+    };
+    match pattern {
+        1 | 6 => {
+            let mut x = area.left - h;
+            while x < area.right + h {
+                line(x, area.bottom, x + h, area.top);
+                if pattern == 6 { line(x, area.top, x + h, area.bottom); }
+                x += step;
+            }
+        }
+        2 => {
+            let mut y = area.top - step / 2;
+            while y < area.bottom + step {
+                let mut x = area.left - step / 2;
+                while x < area.right + step {
+                    let r = step * 3 / 8;
+                    Ellipse(dc, x - r, y - r, x + r, y + r);
+                    Ellipse(dc, x - r / 2, y - r / 2, x + r / 2, y + r / 2);
+                    x += step * 2;
+                }
+                y += step * 2;
+            }
+        }
+        3 => {
+            let mut y = area.top;
+            let mut row = 0;
+            while y < area.bottom + step {
+                let mut x = area.left - step + (row % 2) * step / 2;
+                while x < area.right + step {
+                    line(x, y - step / 3, x + step / 3, y);
+                    LineTo(dc, x, y + step / 3);
+                    LineTo(dc, x - step / 3, y);
+                    LineTo(dc, x, y - step / 3);
+                    x += step;
+                }
+                y += step * 2 / 3;
+                row += 1;
+            }
+        }
+        4 => {
+            SelectObject(dc, old_brush);
+            let brush = CreateSolidBrush(color);
+            let dot = sc(5).max(2);
+            let mut y = area.top + step / 2;
+            while y < area.bottom {
+                let mut x = area.left + step / 2;
+                while x < area.right {
+                    let r = RECT { left: x - dot, top: y - dot, right: x + dot, bottom: y + dot };
+                    FillRect(dc, &r, brush);
+                    x += step;
+                }
+                y += step;
+            }
+            SelectObject(dc, old_pen);
+            DeleteObject(brush as _);
+        }
+        5 => {
+            let mut y = area.top + step / 2;
+            while y < area.bottom + step {
+                let mut x = area.left;
+                MoveToEx(dc, x, y, null_mut());
+                while x < area.right + 8 {
+                    let yy = y + ((((x - area.left) / 12) as f32 * 0.42).sin() * sc(12) as f32) as i32;
+                    LineTo(dc, x, yy);
+                    x += 8;
+                }
+                y += step * 2 / 3;
+            }
+        }
+        7 => {
+            let mut y = area.top;
+            while y < area.bottom + step {
+                let mut x = area.left;
+                while x < area.right + step {
+                    line(x, y, x + step / 3, y + step / 3);
+                    LineTo(dc, x + step * 2 / 3, y);
+                    x += step;
+                }
+                y += step * 2 / 3;
+            }
+        }
+        _ => {}
+    }
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen as _);
+    RestoreDC(dc, saved);
+}
+
 fn background_key() -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{:?}", winrust_common::wallpaper::stamp()).hash(&mut h);
-    (i18n::glass::strength(), i18n::glass::effective() as u8).hash(&mut h);
+    (i18n::glass::strength(), i18n::glass::effective() as u8, PERSON.get()).hash(&mut h);
     h.finish()
 }
 
@@ -280,9 +583,11 @@ fn drop_see_composed() {
 /// under a veil) and copied each paint; a solid fill when the tiles are not glass or there is no picture wallpaper.
 unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
     let _profile = start_profile::span(start_profile::Phase::Background81);
-    if tile_glass() {
-        // see-through: capture the actual desktop (with any open apps) and blur it
-        if see_through() {
+    let p = PERSON.get();
+    let live_desktop = see_through();
+    if p.desktop || live_desktop {
+        // Desktop mode uses the wallpaper; the independent see-through option captures the actual desktop and apps.
+        if live_desktop {
             let mut see = SEE_BMP.get();
             let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
             let retry = see.2 < 0 && now_ms().saturating_sub(SEE_RETRY.get()) >= 2000;
@@ -375,6 +680,9 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
         }
     }
     fill(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bgc, 0);
+    if !p.desktop && !live_desktop {
+        paint_ornament(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, p.pattern, p.background, p.accent);
+    }
 }
 
 /// A white highlight that fades in over `rc` while `a` is hovered (the animation key is stable while the area scrolls).
@@ -415,13 +723,13 @@ unsafe fn round_btn(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, key: i32, rc: RECT, gl
 unsafe fn pill(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, a: Act, key: i32, label: &str, chosen: bool) {
     let rad = if tile_rad() > 0 { rc.bottom - rc.top } else { 0 };
     if chosen {
-        fill(dc, rc, pal().accent, rad);
+        fill(dc, rc, accent(), rad);
     } else {
         fill_a(dc, rc, WHITE, 30, rad);
         lit(dc, cx, a, key, rc, rad);
     }
     SelectObject(dc, f.txt);
-    text(dc, label, rc, if chosen { ink_on(pal().accent) } else { WHITE }, DT_CENTER);
+    text(dc, label, rc, if chosen { ink_on(accent()) } else { WHITE }, DT_CENTER);
 }
 
 /// Are the cells (c, r) .. (c + w, r + h) free? Columns past the end of `occ` are empty.
@@ -589,6 +897,115 @@ unsafe fn fring(dc: HDC, cx: &Ctx, fi: usize, rc: RECT) {
         }
         DeleteObject(b as _);
     }
+}
+
+const PERSON_COLORS: [u32; 16] = [
+    rgb(24, 32, 48), rgb(28, 28, 28), rgb(48, 32, 24), rgb(20, 52, 44),
+    rgb(44, 24, 52), rgb(58, 28, 32), rgb(28, 48, 64), rgb(60, 60, 60),
+    rgb(0, 120, 215), rgb(0, 153, 136), rgb(46, 125, 50), rgb(185, 130, 20),
+    rgb(210, 70, 40), rgb(180, 50, 90), rgb(110, 70, 180), rgb(200, 200, 200),
+];
+
+/// Applies one pane command to a value, with no persistence or drawing. Keeping this separate makes the independent
+/// background / accent choices directly testable.
+fn personalization_choice(mut p: i18n::style::Start81Personalization, n: u16) -> Option<i18n::style::Start81Personalization> {
+    match n {
+        n if (M_PATTERN..=M_PATTERN + 7).contains(&n) => p.pattern = (n - M_PATTERN) as u8,
+        n if (M_BACKGROUND..=M_BACKGROUND + 15).contains(&n) => p.background = PERSON_COLORS[(n - M_BACKGROUND) as usize],
+        n if (M_ACCENT..=M_ACCENT + 15).contains(&n) => p.accent = PERSON_COLORS[(n - M_ACCENT) as usize],
+        M_DESKTOP_BG => p.desktop = !p.desktop,
+        _ => return None,
+    }
+    Some(p)
+}
+
+/// Windows 8.1's context-sensitive Settings pane. It covers the hits of the Start beneath it, but leaves that Start
+/// visible; every selection applies immediately and is persisted by act().
+unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>) {
+    hits.clear();
+    focus.clear();
+    hits.push((RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, Act::Nop));
+    let p = PERSON.get();
+    let panel_w = sc(420).min(cx.w);
+    let panel = RECT { left: cx.w - panel_w, top: 0, right: cx.w, bottom: cx.h };
+    if panel.left > 0 {
+        fill_a(dc, RECT { left: 0, top: 0, right: panel.left, bottom: cx.h }, 0, 72, 0);
+    }
+    fill(dc, panel, mix(p.background, 0, 0.16), 0);
+    fill(dc, RECT { left: panel.left, top: 0, right: panel.left + 1, bottom: cx.h }, mix(p.background, WHITE, 0.16), 0);
+
+    let margin = sc(22);
+    let inner = RECT { left: panel.left + margin, top: 0, right: panel.right - margin, bottom: cx.h };
+    let back = RECT { left: inner.left, top: sc(20), right: inner.left + sc(40), bottom: sc(60) };
+    lit(dc, cx, Act::Model(M_PERSON_BACK), HK + 500, back, 0);
+    SelectObject(dc, f.get(22, 400, true));
+    text(dc, "\u{E76B}", back, WHITE, DT_CENTER);
+    hits.push((back, Act::Model(M_PERSON_BACK)));
+    focus.push(Act::Model(M_PERSON_BACK));
+    SelectObject(dc, f.get(28, 300, false));
+    text(dc, t!("Персонализация", "Personalize", ja: "個人設定", pt: "Personalizar", zh: "个性化"), RECT { left: back.right + sc(12), top: sc(20), right: inner.right, bottom: sc(62) }, WHITE, DT_LEFT);
+    SelectObject(dc, f.get(16, 400, false));
+    text(dc, t!("Начальный экран", "Start screen", ja: "スタート画面", pt: "Tela Inicial", zh: "“开始”屏幕"), RECT { left: inner.left, top: sc(76), right: inner.right, bottom: sc(108) }, mix(WHITE, p.background, 0.18), DT_LEFT);
+
+    let mut add = |rect: RECT, action: Act| {
+        hits.push((rect, action));
+        focus.push(action);
+    };
+    let mut y = sc(122);
+    let gap = sc(8);
+    let thumb_w = ((inner.right - inner.left) - gap * 3) / 4;
+    let thumb_h = sc(66);
+    for i in 0..8u16 {
+        let (col, row) = (i as i32 % 4, i as i32 / 4);
+        let mut rect = RECT { left: inner.left + col * (thumb_w + gap), top: y + row * (thumb_h + gap), right: 0, bottom: 0 };
+        rect.right = rect.left + thumb_w;
+        rect.bottom = rect.top + thumb_h;
+        fill(dc, rect, p.background, 0);
+        paint_ornament(dc, rect, i as u8, p.background, p.accent);
+        if p.pattern == i as u8 {
+            stroke_a(dc, rect, WHITE, 255, 0, (sc(3) as f32).max(2.0));
+        } else {
+            lit(dc, cx, Act::Model(M_PATTERN + i), HK + 510 + i as i32, rect, 0);
+        }
+        SelectObject(dc, f.get(11, 400, false));
+        text(dc, if i == 0 { t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无") } else { match i { 1 => "Lines", 2 => "Rings", 3 => "Diamonds", 4 => "Dots", 5 => "Waves", 6 => "Weave", _ => "Corners" } }, RECT { left: rect.left + sc(5), top: rect.bottom - sc(20), right: rect.right - sc(4), bottom: rect.bottom - sc(3) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+        add(rect, Act::Model(M_PATTERN + i));
+    }
+    y += 2 * (thumb_h + gap) + sc(16);
+
+    for (label, base, selected) in [
+        (t!("Цвет фона", "Background color", ja: "背景色", pt: "Cor do plano de fundo", zh: "背景颜色"), M_BACKGROUND, p.background),
+        (t!("Цвет плиток и орнамента", "Accent color", ja: "アクセント カラー", pt: "Cor de destaque", zh: "强调色"), M_ACCENT, p.accent),
+    ] {
+        SelectObject(dc, f.get(15, 400, false));
+        text(dc, label, RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(26) }, WHITE, DT_LEFT);
+        y += sc(32);
+        let sw = ((inner.right - inner.left) - sc(6) * 7) / 8;
+        for i in 0..16u16 {
+            let (col, row) = (i as i32 % 8, i as i32 / 8);
+            let mut rect = RECT { left: inner.left + col * (sw + sc(6)), top: y + row * (sw + sc(6)), right: 0, bottom: 0 };
+            rect.right = rect.left + sw;
+            rect.bottom = rect.top + sw;
+            fill(dc, rect, PERSON_COLORS[i as usize], 0);
+            if selected == PERSON_COLORS[i as usize] {
+                stroke_a(dc, rect, WHITE, 255, 0, (sc(2) as f32).max(1.5));
+            } else {
+                lit(dc, cx, Act::Model(base + i), HK + 550 + base as i32 + i as i32, rect, 0);
+            }
+            add(rect, Act::Model(base + i));
+        }
+        y += 2 * sw + sc(6) + sc(20);
+    }
+
+    let toggle = RECT { left: inner.left, top: y, right: inner.right, bottom: (y + sc(48)).min(cx.h - sc(12)) };
+    lit(dc, cx, Act::Model(M_DESKTOP_BG), HK + 700, toggle, 0);
+    let check = RECT { left: toggle.left, top: toggle.top + sc(8), right: toggle.left + sc(30), bottom: toggle.top + sc(38) };
+    fill(dc, check, if p.desktop { p.accent } else { mix(p.background, WHITE, 0.16) }, 0);
+    SelectObject(dc, f.get(17, 400, true));
+    if p.desktop { text(dc, "\u{E73E}", check, ink_on(p.accent), DT_CENTER); }
+    SelectObject(dc, f.get(14, 400, false));
+    text(dc, t!("Показывать фон рабочего стола", "Show my desktop background", ja: "デスクトップの背景を表示", pt: "Mostrar tela de fundo da área de trabalho", zh: "显示桌面背景"), RECT { left: check.right + sc(12), top: toggle.top, right: toggle.right, bottom: toggle.bottom }, WHITE, DT_LEFT | DT_WORDBREAK);
+    add(toggle, Act::Model(M_DESKTOP_BG));
 }
 
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
@@ -802,6 +1219,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         }
         for (k, p) in lay.placed.iter().enumerate() {
             let rc = RECT { left: p.x - scroll, top: p.y, right: p.x - scroll + p.w, bottom: p.y + p.h };
+            if is_launch_action(p.a) {
+                continue; // paint_item_launch retains and transforms this tile above the fading surroundings
+            }
             if cx.focus == k {
                 keep_in_view(cx, k, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
             }
@@ -861,15 +1281,15 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if searching {
         let sb = RECT { left: (pw.left - sc(16) - sc(360)).max(w / 3), top: bt, right: pw.left - sc(16), bottom: bt + ad };
         let kb = search_box(dc, cx, f, sb, d, t_search(), sc(4));
-        v.push((sb, Act::Keyboard));
+        v.push((sb, Act::SearchField));
         v.push((kb, Act::Keyboard));
     } else {
         let sb = RECT { left: pw.left - sc(16) - ad, top: bt, right: pw.left - sc(16), bottom: bt + ad };
-        round_btn(dc, cx, f, Act::Keyboard, HK + 3, sb, "\u{E721}");
+        round_btn(dc, cx, f, Act::SearchField, HK + 3, sb, "\u{E721}");
         rings.push(sb);
         fring(dc, cx, focus.len(), sb);
-        focus.push(Act::Keyboard);
-        v.push((sb, Act::Keyboard));
+        focus.push(Act::SearchField);
+        v.push((sb, Act::SearchField));
     }
 
     // ---- the bottom bar: the round arrow, the status line
@@ -900,11 +1320,19 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         LAY.with_borrow(|lay| paint_alphabet(dc, cx, f, RECT { top: sc(HEAD), bottom: foot_top, ..screen_rc },
             lay.heads.iter().map(|head| head.2), &mut v, &mut focus))
     } else { 1 };
+    paint_item_launch(dc, cx, f);
+    if personalizing() {
+        paint_customization(dc, cx, f, &mut v, &mut focus);
+        return (v, focus, 4);
+    }
     (v, focus, cols)
 }
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
 pub(super) fn begin() {
+    clear_item_launch();
+    PERSONALIZING.set(false);
+    PERSON.set(i18n::style::start81_personalization());
     BG_KEY.set(None);
     drop_see_composed();
     let e = BG.replace((0, 0, 0, 0, 0));
@@ -913,8 +1341,8 @@ pub(super) fn begin() {
     }
     let desktop = DESKTOP_BG.get();
     DESKTOP_BG.set(unsafe { capture_desktop() });
-    if desktop != 0 {
-        unsafe { DeleteObject(desktop as _) };
+    if desktop.0 != 0 {
+        unsafe { DeleteObject(desktop.0 as _) };
     }
     let see = SEE_BMP.get();
     if see.2 > 0 {
@@ -932,12 +1360,13 @@ pub(super) fn begin() {
 
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
 pub(super) fn end() {
+    clear_item_launch();
+    PERSONALIZING.set(false);
     BG_KEY.set(None);
     drop_see_composed();
-    let desktop = DESKTOP_BG.get();
-    DESKTOP_BG.set(0);
-    if desktop != 0 {
-        unsafe { DeleteObject(desktop as _) };
+    let desktop = DESKTOP_BG.replace((0, 0, 0));
+    if desktop.0 != 0 {
+        unsafe { DeleteObject(desktop.0 as _) };
     }
     let e = BG.replace((0, 0, 0, 0, 0));
     if e.4 > 0 {
@@ -958,6 +1387,9 @@ pub(super) fn end() {
 /// buttons after the tiles). Tiles: left / right to the nearest tile of the next column over, up / down inside the
 /// column. The Apps view and results: left / right to the nearest row of the next column; up / down go on in list order.
 pub(super) fn key(vk: u32, i: usize) -> Option<usize> {
+    if personalizing() {
+        return None; // the pane is a four-column grid handled by Start's ordinary focus navigation
+    }
     let dir = match vk {
         0x25 => (-1, 0),
         0x27 => (1, 0),
@@ -1004,6 +1436,14 @@ pub(super) fn key(vk: u32, i: usize) -> Option<usize> {
 
 /// This model's own action (Act::Model(n)): the Apps view's sort choice; false = the panel stays.
 pub(super) unsafe fn act(n: u16) -> bool {
+    if n == M_PERSON_BACK {
+        PERSONALIZING.set(false);
+        return false;
+    }
+    if let Some(next) = personalization_choice(PERSON.get(), n) {
+        update_personalization(|p| *p = next);
+        return false;
+    }
     match n {
         M_NAME | M_USED => {
             SORT.set(if n == M_USED { 1 } else { 0 });
@@ -1024,7 +1464,65 @@ pub(super) unsafe fn act(n: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::AppsLay;
+    use super::{AppsLay, M_ACCENT, M_BACKGROUND, M_DESKTOP_BG, M_PATTERN, PERSON_COLORS, cover_crop, launch_geometry, personalization_choice};
+    use windows_sys::Win32::Foundation::RECT;
+
+    #[test]
+    fn personalization_choices_keep_background_accent_and_pattern_independent() {
+        let first = winrust_common::style::Start81Personalization::DEFAULT;
+        let back = personalization_choice(first, M_BACKGROUND + 3).unwrap();
+        assert_eq!(back.background, PERSON_COLORS[3]);
+        assert_eq!((back.accent, back.pattern, back.desktop), (first.accent, first.pattern, first.desktop));
+        let accent = personalization_choice(back, M_ACCENT + 11).unwrap();
+        assert_eq!(accent.background, back.background);
+        assert_eq!(accent.accent, PERSON_COLORS[11]);
+        let pattern = personalization_choice(accent, M_PATTERN + 7).unwrap();
+        assert_eq!((pattern.pattern, pattern.background, pattern.accent), (7, accent.background, accent.accent));
+        let desktop = personalization_choice(pattern, M_DESKTOP_BG).unwrap();
+        assert!(desktop.desktop);
+        assert_eq!((desktop.background, desktop.accent, desktop.pattern), (pattern.background, pattern.accent, pattern.pattern));
+        assert!(personalization_choice(desktop, 9999).is_none());
+    }
+
+    #[test]
+    fn desktop_preview_cover_crops_without_black_bars_or_distortion() {
+        // A square tile trims the left and right of a 16:9 desktop; a wide tile trims its top and bottom.
+        assert_eq!(cover_crop(960, 540, 150, 150), (210, 0, 540, 540));
+        let wide = cover_crop(960, 540, 310, 150);
+        assert_eq!((wide.0, wide.2), (0, 960));
+        assert!(wide.1 > 0 && wide.3 < 540);
+        assert!((wide.2 as f32 / wide.3 as f32 - 310.0 / 150.0).abs() < 0.01);
+        assert_eq!(cover_crop(960, 540, 310, 310), (210, 0, 540, 540));
+        assert_eq!(cover_crop(960, 540, 960, 540), (0, 0, 960, 540));
+    }
+
+    #[test]
+    fn launch_expands_moves_to_center_and_turns_on_vertical_axis() {
+        let rect = RECT { left: 100, top: 200, right: 250, bottom: 350 };
+        let first = launch_geometry(rect, 1280, 720, 0.0);
+        assert_eq!((first.cx, first.cy, first.half_w, first.half_h, first.shear), (175.0, 275.0, 75.0, 75.0, 0.0));
+        let middle = launch_geometry(rect, 1280, 720, 0.5);
+        assert!(middle.half_w.abs() < 0.001, "the vertical turn is edge-on halfway through");
+        assert!(middle.half_h > first.half_h, "the tile expands while it turns");
+        assert!(middle.cx > first.cx && middle.cy > first.cy);
+        let last = launch_geometry(rect, 1280, 720, 1.0);
+        assert_eq!((last.cx, last.cy), (640.0, 360.0));
+        assert!(last.half_w < 0.0, "the second half shows the turned face");
+        assert!(last.half_h > first.half_h);
+    }
+
+    #[test]
+    fn launch_time_is_clamped_before_geometry_is_used() {
+        let rect = RECT { left: 0, top: 0, right: 150, bottom: 150 };
+        let before = launch_geometry(rect, 1280, 720, -4.0);
+        let first = launch_geometry(rect, 1280, 720, 0.0);
+        let after = launch_geometry(rect, 1280, 720, 8.0);
+        let last = launch_geometry(rect, 1280, 720, 1.0);
+        assert_eq!(before.cx, first.cx);
+        assert_eq!(before.half_w, first.half_w);
+        assert_eq!(after.cx, last.cx);
+        assert_eq!(after.half_w, last.half_w);
+    }
 
     #[test]
     fn alphabet_jump_uses_heading_column_even_below_first_row() {

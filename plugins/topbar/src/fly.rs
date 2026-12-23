@@ -394,6 +394,19 @@ pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
+pub(crate) fn settings_opens_start(start_open: bool, model: i18n::style::StartMenu) -> bool {
+    start_open && model == i18n::style::StartMenu::Win81
+}
+
+/// The Settings charm's Start-specific destination. False tells its host to open WinRust Settings instead.
+pub(crate) unsafe fn personalize_start() -> bool {
+    if !settings_opens_start(is_open(Kind::Start), start::model()) {
+        return false;
+    }
+    start::personalize();
+    true
+}
+
 pub fn any_open() -> bool {
     FLY.get().is_some()
 }
@@ -1543,6 +1556,9 @@ unsafe fn wifi_radio_wlan(on: bool) {
 }
 
 unsafe fn run_act(a: Act, rect: RECT, x: i32) {
+    if start::item_launching() {
+        return; // the short 8.1 launch owns the screen until the app is started
+    }
     match a {
         Act::VolSlide | Act::BrightSlide => {
             DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
@@ -1681,10 +1697,13 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         // winrust-rt: the Start models (start.rs)
-        Act::Item(l, i) => {
-            if start::open_item(l, i) {
-                close();
+        Act::Item(l, i) => match start::request_item(l, i, rect) {
+            start::ItemOpen::Opened => close(),
+            start::ItemOpen::Animating => {
+                BUSY.set(true);
+                SetTimer(FH.get(), 2, 16, None);
             }
+            start::ItemOpen::Missing => {}
         }
         Act::AllApps => start::switch_view(start::View::AllApps),
         Act::Desktop => {
@@ -2404,6 +2423,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
 /// winrust-rt: the right-click menu of a Start entry (also a finger held on it); true = the panel closed or another
 /// menu took over (nothing more to paint).
 unsafe fn start_context(hw: HWND, a: Act, x: i32, y: i32) -> bool {
+    if start::item_launching() {
+        return true; // no context menu may interrupt the retained-tile launch
+    }
     match a {
         Act::Item(l, i) => {
             if start::item_menu(hw, l, i, x, y) {
@@ -2539,6 +2561,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER if wp == 2 => {
+            if k == Kind::Start && start::finish_animated_item() {
+                close();
+                return 0;
+            }
             InvalidateRect(hw, null(), 0);
         }
         WM_TIMER => {
@@ -2817,6 +2843,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                     return 0;
                 }
+            } else if k == Kind::Start && start::personalizing() && c != 13 {
+                // The 8.1 customization pane has no search field: ordinary keys must not expose Start's results below it.
             } else if k == Kind::Start {
                 if c == 13 {
                     // winrust-rt: Enter runs the model's focused entry (the best result while typing)
@@ -2889,7 +2917,31 @@ mod tile_glide_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
+    use super::{flip_layout, score, settings_opens_start, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
+
+    #[test]
+    fn settings_customizes_only_an_open_windows81_start() {
+        use winrust_common::style::StartMenu;
+        assert!(settings_opens_start(true, StartMenu::Win81));
+        assert!(!settings_opens_start(false, StartMenu::Win81));
+        for model in [StartMenu::Win11, StartMenu::Win10, StartMenu::Win7] {
+            assert!(!settings_opens_start(true, model));
+        }
+    }
+
+    #[test]
+    fn start_touch_accepts_current_input_and_the_legacy_fallback() {
+        use super::start_touch_source;
+        use windows_sys::Win32::UI::Input::{IMDT_KEYBOARD, IMDT_MOUSE, IMDT_PEN, IMDT_TOUCH, IMDT_UNAVAILABLE};
+        assert!(start_touch_source(true, IMDT_TOUCH, 0));
+        assert!(start_touch_source(true, IMDT_PEN, 0));
+        assert!(!start_touch_source(true, IMDT_MOUSE, 0));
+        assert!(!start_touch_source(true, IMDT_KEYBOARD, 0));
+        assert!(!start_touch_source(false, IMDT_UNAVAILABLE, 0));
+        assert!(start_touch_source(false, IMDT_UNAVAILABLE, 0xFF51_5701));
+        assert!(start_touch_source(true, IMDT_MOUSE, 0xFF51_5701), "the fallback also covers synthetic touch");
+        assert!(!start_touch_source(false, IMDT_UNAVAILABLE, 0x0051_5701));
+    }
 
     #[test]
     fn layout_flip_both_ways() {

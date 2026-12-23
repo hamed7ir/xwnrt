@@ -163,7 +163,10 @@ unsafe fn act(i: i32) {
             super::close_all(None);
             (host.devices)();
         }
-        4 => super::open(super::Pane::Action),
+        4 => {
+            super::close_all(None);
+            (host.settings)();
+        }
         _ => {}
     }
 }

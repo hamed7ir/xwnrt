@@ -10,6 +10,7 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
             start: || unsafe { _ = PostMessageW(BAR.load(Relaxed) as HWND, WIN_START, 0, 0) },
             snip: share_menu,
             devices: devices_menu,
+            settings: settings_charm,
             bring: bring_window,
             open: |p| unsafe { open(&wide(p)) },
             net: || match status::net() {
@@ -45,6 +46,19 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
 
 unsafe fn bring_window(w: HWND) {
     bring(w);
+}
+
+/// Settings is contextual in Windows 8.1: with that Start open, personalize its own background and tiles. In every other
+/// context open WinRust Settings, never substitute the notification Action Center for the Settings charm.
+fn settings_charm() {
+    unsafe {
+        if fly::personalize_start() {
+            return;
+        }
+        fly::close();
+        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
+        open(&wide(&format!(r"{pf}\rust-settings\rust-settings.exe")));
+    }
 }
 
 /// Where the charm menus open: near the right edge, where the charms were.

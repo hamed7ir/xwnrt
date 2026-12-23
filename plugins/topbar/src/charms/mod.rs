@@ -8,7 +8,8 @@
 //!   strip of open apps on the left (every app window, desktop and Store apps, with their live previews). The mouse in a
 //!   free corner on the left shows the strip too.
 //! - The search charm: a pane on the right that asks WinRust's search (apps first, then files).
-//! - The action center: a pane on the right with the notifications by app and quick actions (the Settings charm).
+//! - The action center: a pane on the right with notifications and quick actions; Settings routes to Settings or an
+//!   open Windows 8.1 Start screen's own customization pane.
 //! Everything runs on the bar's thread (its windows, the touch input, the timers only while something moves); the mouse
 //! corners are watched by a small hook thread. What the charms need of the bar comes through `Host` (charms_host.rs),
 //! so this folder knows nothing else of it. The choice: %ProgramData%\WinRust\charms.txt ("on=0|1", "edges=0|1",
@@ -67,6 +68,8 @@ pub struct Host {
     pub snip: fn(),
     /// winrust-rt: the Devices charm (project modes, Bluetooth, printers).
     pub devices: fn(),
+    /// Settings: the open 8.1 Start's customization pane, otherwise WinRust Settings.
+    pub settings: fn(),
     /// Switches to a window (restores it when minimized).
     pub bring: unsafe fn(HWND),
     /// Opens a path, app, shortcut or URI with the user's normal rights.

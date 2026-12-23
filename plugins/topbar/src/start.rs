@@ -118,6 +118,25 @@ pub(super) fn model() -> StartMenu {
     MODEL.get()
 }
 
+/// The Settings charm customizes Start itself only while the full-screen 8.1 model is open. Other Start models (and a
+/// closed Start) go to WinRust Settings; this keeps the charm's context-sensitive behavior explicit and testable.
+pub(super) fn personalizing() -> bool {
+    MODEL.get() == StartMenu::Win81 && super::start81::personalizing()
+}
+
+pub(super) unsafe fn personalize() {
+    if MODEL.get() != StartMenu::Win81 {
+        return;
+    }
+    QUERY.with_borrow_mut(|q| q.clear());
+    set_view(View::Home);
+    super::start81::personalize();
+    if !super::FH.get().is_null() {
+        force_fg(super::FH.get());
+        InvalidateRect(super::FH.get(), null(), 0);
+    }
+}
+
 pub(super) fn set_view(v: View) {
     VIEW.set(v);
     VIEW_AT.set(unsafe { now_ms() });
@@ -917,6 +936,16 @@ pub(super) fn take_glass_tiles() -> Vec<(RECT, u32, u8)> {
     GLASS_TILES.take()
 }
 
+/// The 8.1 screen owns its accent and background independently of the taskbar theme. The other Start models retain the
+/// shared palette; the cached personalization lives in start81, so painting a grid never rereads its file per tile.
+fn tile_accent() -> u32 {
+    if model() == StartMenu::Win81 { super::start81::accent() } else { pal().accent }
+}
+
+fn tile_background() -> u32 {
+    if model() == StartMenu::Win81 { super::start81::personalization_background() } else { pal().bg }
+}
+
 /// A tile: the accent colour (see-through over the blur with glass tiles, with a fine light edge), then what the tile
 /// shows: the live face of the app (livetile.rs: Windows' tile notifications, the feed folder, the calendar and clock
 /// faces) or the icon in the middle (bigger on large tiles) and the name at the bottom left (not on small tiles); the
@@ -926,20 +955,21 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
     let rad = tile_rad();
     let look = super::livetile::lookup(app);
     let live = look.shows(app, size);
+    let (accent, background) = (tile_accent(), tile_background());
     let base = if tile_glass() {
         // one glass strength for every tile (strong enough for text over a bright wallpaper)
         let alpha = GLASS_TILE_ALPHA;
-        fill_a(dc, rc, pal().accent, alpha, rad);
+        fill_a(dc, rc, accent, alpha, rad);
         stroke_a(dc, rc, pal().text, 46, rad, 1.0);
         GLASS_TILES.with_borrow_mut(|g| {
             if g.len() >= 512 {
                 g.clear(); // (nobody drains it: the core does not use per-pixel glass here)
             }
-            g.push((rc, pal().accent, alpha));
+            g.push((rc, accent, alpha));
         });
-        mix(pal().bg, pal().accent, alpha as f32 / 255.0) // about what shows: for the text colour
+        mix(background, accent, alpha as f32 / 255.0) // about what shows: for the text colour
     } else {
-        let base = mix(pal().accent, pal().bg, 0.18);
+        let base = mix(accent, background, 0.18);
         fill(dc, rc, base, rad);
         base
     };
@@ -994,7 +1024,7 @@ pub(super) fn user_name() -> String {
 }
 
 /// The search field: magnifier, what is typed (or the placeholder) with a caret, and the touch keyboard button at its right
-/// end. Returns the keyboard button's rect (push it as Act::Keyboard).
+/// end. Returns the small manual keyboard button's rect; the surrounding field is Act::SearchField.
 pub(super) unsafe fn search_box(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, d: &Data, placeholder: &str, rad: i32) -> RECT {
     surface(dc, rc, card(), rad);
     let h = rc.bottom - rc.top;
@@ -1345,7 +1375,7 @@ pub(super) fn end() {
 /// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
 /// under the pointer, else the first one.
 pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
-    if delta == 0 || alphabet_open() { return; }
+    if delta == 0 || alphabet_open() || personalizing() { return; }
     if MODEL.get() == StartMenu::Win81 && !horizontal && QUERY.with_borrow(|q| q.is_empty()) {
         if !POWER.get() && !USERM.get() && !pressing() {
             change_view(wheel_view(VIEW.get(), delta));
@@ -1404,7 +1434,10 @@ pub(super) fn escape() -> bool {
         CONFIRM.set(-1); // an armed Restart / Shut down is disarmed
         return true;
     }
-    if close_alphabet() || (MODEL.get() == StartMenu::Win10 && super::start10::escape()) {
+    if close_alphabet()
+        || (MODEL.get() == StartMenu::Win10 && super::start10::escape())
+        || (MODEL.get() == StartMenu::Win81 && super::start81::escape())
+    {
         return true;
     }
     if VIEW.get() == View::AllApps && QUERY.with_borrow(|q| q.is_empty()) {
@@ -1927,9 +1960,7 @@ fn rename_begin(gi: usize) {
         gids_store(&g, &titles); // the model's own groups become the user's
     }
     RENAME.set(Some((gi, titles.get(gi).cloned().unwrap_or_default())));
-    if unsafe { GetSystemMetrics(SM_CONVERTIBLESLATEMODE) } == 0 {
-        touch_keyboard(); // a tablet without its keyboard
-    }
+    winrust_common::touch::field_focus();
 }
 
 fn rename_end(keep: bool) {
@@ -2148,17 +2179,46 @@ unsafe fn drawn() -> Rc<Data> {
 
 unsafe fn open_app(app: &(String, Vec<u16>)) {
     if Data::path_of(app).starts_with("shell:") {
-        bump_name(&app.0); // open() counts only .lnk files
+        bump_name(&app.0); // open_start_app() counts only .lnk files
     }
-    open(&app.1);
+    crate::open_start_app(&app.1);
 }
 
-/// Opens the app `i` of `list` as the last paint drew it; false = no such app.
-pub(super) unsafe fn open_item(list: u8, i: usize) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum ItemOpen {
+    Missing,
+    Opened,
+    Animating,
+}
+
+/// Opens the app `i` of `list` as the last paint drew it. Only a home-screen tile in the 8.1 model can defer that same
+/// launch for its expand / vertical-turn animation; search results and Apps rows always open immediately.
+pub(super) unsafe fn request_item(list: u8, i: usize, rect: RECT) -> ItemOpen {
     let d = drawn();
-    let Some(app) = d.item(list, i).cloned() else { return false };
+    let Some(app) = d.item(list, i).cloned() else { return ItemOpen::Missing };
+    if model() == StartMenu::Win81
+        && VIEW.get() == View::Home
+        && d.query.is_empty()
+        && matches!(list, LIST_PINNED | LIST_USED)
+        && start_opt("launch-animation")
+        && !i18n::style::reduce_motion()
+        && super::start81::animate_item(&app, Act::Item(list, i), rect)
+    {
+        return ItemOpen::Animating;
+    }
+    open_app(&app);
+    ItemOpen::Opened
+}
+
+/// True once the 8.1 animation has completed and its app has been handed to the ordinary Start launcher.
+pub(super) unsafe fn finish_animated_item() -> bool {
+    let Some(app) = super::start81::take_finished_item() else { return false };
     open_app(&app);
     true
+}
+
+pub(super) fn item_launching() -> bool {
+    model() == StartMenu::Win81 && super::start81::item_launching()
 }
 
 /// Right-click menu of a Start app: open, open as administrator, file location, pin / unpin, and for a pinned app in the
@@ -2281,6 +2341,42 @@ mod tests {
         open_alphabet();
         assert!(escape());
         assert!(!alphabet_open());
+    }
+
+    fn held_release(model: StartMenu, action: Act) -> Option<Released> {
+        MODEL.set(model);
+        VIEW.set(View::Home);
+        QUERY.with_borrow_mut(|query| query.clear());
+        ALPHABET.set(None);
+        AREAS.with_borrow_mut(|areas| areas.clear());
+        RECTS.set(vec![(RECT { left: 10, top: 10, right: 110, bottom: 110 }, action)]);
+        CLIENT.set((800, 600));
+        PRESS.set(None);
+        LIFT.set(None);
+        press(40, 40, true);
+        assert!(hold());
+        release(40, 40)
+    }
+
+    #[test]
+    fn touch_hold_opens_every_app_list_menu() {
+        for list in [LIST_ALL, LIST_PINNED, LIST_USED, LIST_RESULTS, LIST_ADDED] {
+            let action = Act::Item(list, 0);
+            match held_release(StartMenu::Win11, action) {
+                Some(Released::Menu(Act::Item(got, 0))) => assert_eq!(got, list),
+                _ => panic!("list {list} did not turn a stationary touch hold into its menu"),
+            }
+        }
+    }
+
+    #[test]
+    fn touch_hold_and_release_opens_an_unmoved_pinned_tile_menu() {
+        for model in [StartMenu::Win10, StartMenu::Win81] {
+            match held_release(model, Act::Item(LIST_PINNED, 0)) {
+                Some(Released::Menu(Act::Item(LIST_PINNED, 0))) => {}
+                _ => panic!("{model:?}: an unmoved pinned tile did not open its menu"),
+            }
+        }
     }
 
     #[test]

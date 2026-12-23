@@ -106,6 +106,8 @@ enum Op {
     StartTileGlass, // winrust-rt: see-through Start tiles (Windows 10 / 8.1 models)
     StartTileRound, // winrust-rt: rounded Start tiles (Windows 10 / 8.1 models)
     Start81SeeThrough, // winrust-rt: 8.1 Start shows the live desktop behind the tiles
+    StartLaunchAnimation, // winrust-rt: selected 8.1 tile expands and turns before the app opens
+    StartLaunchMaximized, // winrust-rt: apps launched from Start open maximized, independently of the animation
     Charms,        // winrust-rt: the charms on / off
     CharmsEdges,   // winrust-rt: swipes in from the screen edges open them
     CharmsCorners, // winrust-rt: the mouse in the free corners opens them
@@ -114,6 +116,8 @@ enum Op {
     QuickReorder,
     ConfirmBluetoothPin,
     TrayRestore,
+    TouchBack,     // independent touch-only Back button beside Start
+    TouchAllFields, // field invocation even with an attached keyboard
     NativeDesktop,
     // winrust-rt: the glass of every WinRust window (common glass.rs)
     Glass,      // which glass
@@ -160,6 +164,14 @@ fn start81_see_through_on() -> Option<bool> {
     Some(winrust_common::style::start81_see_through())
 }
 
+fn start_launch_animation_on() -> Option<bool> {
+    Some(winrust_common::style::start_opt("launch-animation"))
+}
+
+fn start_launch_maximized_on() -> Option<bool> {
+    Some(winrust_common::style::start_opt("launch-maximized"))
+}
+
 fn fast_edge_prev_on() -> Option<bool> {
     Some(winrust_common::style::fast_edge_prev())
 }
@@ -167,6 +179,8 @@ fn reduce_motion_on() -> Option<bool> { Some(winrust_common::style::reduce_motio
 fn quick_reorder_on() -> Option<bool> { Some(winrust_common::style::quick_reorder()) }
 fn confirm_bluetooth_pin_on() -> Option<bool> { Some(winrust_common::style::confirm_bluetooth_pin()) }
 fn tray_restore_on() -> Option<bool> { Some(winrust_common::style::tray_restore()) }
+fn touch_back_on() -> Option<bool> { Some(winrust_common::touch::back_button()) }
+fn touch_all_fields_on() -> Option<bool> { Some(winrust_common::touch::all_fields()) }
 fn native_desktop_on() -> Option<bool> { Some(winrust_common::style::native_desktop()) }
 
 /// winrust-rt: the glass rows (Hamed: "the app should allow users to choose between the available blurs ... maybe
@@ -951,6 +965,8 @@ fn pages() -> Vec<Page> {
                 Row::Switch(t!("Стеклянные плитки «Пуска» (Windows 10 и 8.1)", "Glass Start tiles (Windows 10 and 8.1)", ja: "ガラスのスタート タイル (Windows 10 と 8.1)", pt: "Blocos de vidro no Iniciar (Windows 10 e 8.1)", zh: "玻璃“开始”磁贴（Windows 10 和 8.1）").into(), start_tile_glass_on, Op::StartTileGlass), // winrust-rt
                 Row::Switch(t!("Скруглённые плитки «Пуска»", "Rounded Start tiles", ja: "角の丸いスタート タイル", pt: "Blocos arredondados no Iniciar", zh: "圆角“开始”磁贴").into(), start_tile_round_on, Op::StartTileRound), // winrust-rt
                 Row::Switch(t!("Рабочий стол за плитками Windows 8.1", "Desktop behind Windows 8.1 tiles", ja: "Windows 8.1 タイルの背後にデスクトップ", pt: "Área de trabalho atrás dos blocos do Windows 8.1", zh: "Windows 8.1 磁贴后方显示桌面").into(), start81_see_through_on, Op::Start81SeeThrough), // winrust-rt
+                Row::Switch(t!("Анимация запуска плитки Windows 8.1", "Windows 8.1 tile launch animation", ja: "Windows 8.1 タイルの起動アニメーション", pt: "Animação de abertura do bloco do Windows 8.1", zh: "Windows 8.1 磁贴启动动画").into(), start_launch_animation_on, Op::StartLaunchAnimation),
+                Row::Switch(t!("Открывать приложения из «Пуска» развёрнутыми", "Launch Start apps maximized", ja: "スタートから起動したアプリを最大化", pt: "Abrir aplicativos do Iniciar maximizados", zh: "最大化启动“开始”菜单中的应用").into(), start_launch_maximized_on, Op::StartLaunchMaximized),
                 Row::Switch(t!("Чудо-кнопки (как в Windows 8.1)", "Charms (like Windows 8.1)", ja: "チャーム (Windows 8.1 風)", pt: "Botões (como no Windows 8.1)", zh: "超级按钮（如同 Windows 8.1）").into(), charms_on, Op::Charms), // winrust-rt
                 Row::Switch(t!("Открывать чудо-кнопки жестом от края экрана", "Swipe in from the screen edges", ja: "画面の端からスワイプ", pt: "Deslizar a partir das bordas da tela", zh: "从屏幕边缘轻扫").into(), charms_edges_on, Op::CharmsEdges), // winrust-rt
                 Row::Switch(t!("Открывать чудо-кнопки мышью в углах экрана", "Mouse in the screen corners", ja: "画面の隅にマウスを移動", pt: "Mouse nos cantos da tela", zh: "将鼠标移到屏幕角落").into(), charms_corners_on, Op::CharmsCorners), // winrust-rt
@@ -959,6 +975,8 @@ fn pages() -> Vec<Page> {
                 Row::Switch(t!("Перетаскивать плитки быстрых настроек", "Reorder quick-settings tiles by dragging", ja: "クイック設定のタイルをドラッグで並べ替える", pt: "Reordenar blocos das configurações rápidas", zh: "拖动重新排列快速设置磁贴").into(), quick_reorder_on, Op::QuickReorder),
                 Row::Switch(t!("Подтверждать код Bluetooth", "Confirm Bluetooth pairing codes", ja: "Bluetooth のコードを確認", pt: "Confirmar códigos Bluetooth", zh: "确认 Bluetooth 配对代码").into(), confirm_bluetooth_pin_on, Op::ConfirmBluetoothPin),
                 Row::Switch(t!("Кнопка закреплённого приложения открывает его из трея", "Pinned buttons restore apps hidden in the tray", ja: "ピン留めボタンでトレイのアプリを復元", pt: "Botões fixados restauram apps na bandeja", zh: "固定按钮恢复隐藏在托盘中的应用").into(), tray_restore_on, Op::TrayRestore),
+                Row::Switch(t!("Кнопка «Назад» на панели задач (сенсорный режим)", "Taskbar Back button (touch-only mode)", ja: "タスク バーの戻るボタン (タッチ専用モード)", pt: "Botão Voltar na barra de tarefas (modo somente toque)", zh: "任务栏“后退”按钮（纯触摸模式）").into(), touch_back_on, Op::TouchBack),
+                Row::Switch(t!("Сенсорная клавиатура во всех текстовых полях (даже с подключённой клавиатурой)", "Touch keyboard in all text fields (even with a keyboard attached)", ja: "すべてのテキスト フィールドでタッチ キーボードを表示 (キーボード接続時も)", pt: "Teclado virtual em todos os campos de texto (mesmo com teclado conectado)", zh: "在所有文本字段中显示触摸键盘（即使连接了键盘）").into(), touch_all_fields_on, Op::TouchAllFields),
                 Row::Switch(t!("Рабочий стол Windows и быстрый запуск Store (после входа)", "Windows desktop and faster Store apps (next sign-in)", ja: "Windows デスクトップと Store の高速起動 (次回サインイン)", pt: "Área de trabalho do Windows e apps Store mais rápidos (próxima entrada)", zh: "Windows 桌面和更快的应用商店启动（下次登录）").into(), native_desktop_on, Op::NativeDesktop),
                 head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
@@ -1714,6 +1732,8 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::StartTileGlass => winrust_common::style::set_start_tile_glass(!winrust_common::style::start_tile_glass()), // winrust-rt
         Op::StartTileRound => winrust_common::style::set_start_tile_round(!winrust_common::style::start_tile_round()), // winrust-rt
         Op::Start81SeeThrough => winrust_common::style::set_start81_see_through(!winrust_common::style::start81_see_through()), // winrust-rt
+        Op::StartLaunchAnimation => winrust_common::style::set_start_opt("launch-animation", !winrust_common::style::start_opt("launch-animation")),
+        Op::StartLaunchMaximized => winrust_common::style::set_start_opt("launch-maximized", !winrust_common::style::start_opt("launch-maximized")),
         Op::Charms | Op::CharmsEdges | Op::CharmsCorners => {
             // winrust-rt: the charms' switches (charms.txt)
             let (on, edges, corners) = winrust_common::style::charms();
@@ -1729,6 +1749,8 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::QuickReorder => winrust_common::style::set_quick_reorder(!winrust_common::style::quick_reorder()),
         Op::ConfirmBluetoothPin => winrust_common::style::set_confirm_bluetooth_pin(!winrust_common::style::confirm_bluetooth_pin()),
         Op::TrayRestore => winrust_common::style::set_tray_restore(!winrust_common::style::tray_restore()),
+        Op::TouchBack => winrust_common::touch::set_back_button(!winrust_common::touch::back_button()),
+        Op::TouchAllFields => winrust_common::touch::set_all_fields(!winrust_common::touch::all_fields()),
         Op::NativeDesktop => winrust_common::style::set_native_desktop(!winrust_common::style::native_desktop()),
         Op::GlassPart(i) => {
             if let Some(&p) = winrust_common::glass::PARTS.get(i as usize) {
@@ -1934,6 +1956,9 @@ static EDIT_PROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// The field's own procedure, which keeps Enter and Esc (a single-line edit only beeps at them) for the window.
 unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_SETFOCUS {
+            winrust_common::touch::field_focus();
+        }
         match msg {
             WM_KEYDOWN if wp == VK_RETURN as usize || wp == VK_ESCAPE as usize => {
                 PostMessageW(GetParent(h), WM_EDIT_KEY, wp, 0); // posted: the field is destroyed there
