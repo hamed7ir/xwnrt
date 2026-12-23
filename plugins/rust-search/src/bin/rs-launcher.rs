@@ -2088,6 +2088,7 @@ fn search_host_guard() {
 }
 
 fn main() {
+    winrust_common::pgo::init(); // winrust-rt: periodic PGO profile flush on instrumented builds
     winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
     winrust_common::glass::set_app(winrust_common::glass::Part::Search); // winrust-rt: the card's and the mod store's glass switch
     if std::env::args().nth(1).as_deref() == Some("--check") {

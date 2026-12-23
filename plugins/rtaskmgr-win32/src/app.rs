@@ -180,6 +180,9 @@ impl App {
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
         let s = g.s;
         let px = |v: f64| (v * s).round() as i32;
+        // winrust-rt: the custom caption (common\client_frame) occupies the top of the client area
+        let cap = self.win.handle.hwnd().map_or(0, |h| winrust_common::client_frame::height(h as _));
+        let h = (h - cap).max(0);
         let nav_w = px(if ui.nav_open { NAV_W_OPEN } else { NAV_W });
         let nav = R::new(0, 0, nav_w, h);
         let nav_toggle = R::new(0, px(6.0), px(NAV_W), px(6.0 + 44.0));
@@ -251,6 +254,27 @@ impl App {
             _ => {}
         }
         let _ = d;
+        let mut lay = lay;
+        if cap > 0 {
+            // everything moves below the custom caption; the client rect stays the full window (toasts cover it)
+            let sh = |r: &mut R| { r.t += cap; r.b += cap; };
+            sh(&mut lay.nav);
+            sh(&mut lay.nav_toggle);
+            for r in &mut lay.nav_items { sh(r); }
+            sh(&mut lay.band);
+            sh(&mut lay.title);
+            sh(&mut lay.search);
+            for b in &mut lay.buttons { sh(&mut b.0); }
+            sh(&mut lay.body);
+            sh(&mut lay.header);
+            sh(&mut lay.rows_area);
+            sh(&mut lay.vbar);
+            sh(&mut lay.perf_list);
+            for r in &mut lay.perf_items { sh(r); }
+            sh(&mut lay.perf_main);
+            for c in &mut lay.setting_cards { sh(&mut c.0); }
+            lay.client = R::new(0, 0, w, h + cap);
+        }
         lay
     }
 
@@ -330,6 +354,8 @@ impl App {
                 self.draw_band(&g, &ui, &d, &lay);
                 self.draw_nav(&g, &ui, &lay);
                 self.draw_overlay(&g, &ui, lay.client);
+                // winrust-rt: the custom caption over it all (native frame swallowed by the subclass)
+                winrust_common::client_frame::paint(hwnd as _, mem as _, w, h, self.fonts.get(Font::Ui) as _);
                 match canvas.as_mut() {
                     Some(c) => {
                         // the search box is a real edit control (GDI draws it without alpha): the one solid rect

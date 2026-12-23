@@ -196,6 +196,11 @@ fn main() {
         .title(t!("Диспетчер задач", "Task Manager", ja: "タスク マネージャー", pt: "Gerenciador de Tarefas", zh: "任务管理器"))
         .build(&mut win)
         .unwrap();
+    // winrust-rt: the settings-style caption (common\client_frame): the subclass swallows the native
+    // frame and the app paints its own (icon, title, min/max/close) at the top of the client area
+    if let Some(h) = win.handle.hwnd() {
+        unsafe { winrust_common::client_frame::init(h as _, (96.0 * scale).round().max(1.0) as i32) };
+    }
     let mut search = nwg::TextInput::default();
     nwg::TextInput::builder()
         .parent(&win)

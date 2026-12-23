@@ -188,7 +188,8 @@ unsafe fn render(hwnd: HWND, dc: HDC) {
         let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
         APP.with_borrow_mut(|a| {
             let k = a.dpi as f64 / 96.0;
-            let (top, bot) = ((44.0 * k) as i32, (30.0 * k) as i32);
+            let cap = winrust_common::client_frame::height(hwnd); // winrust-rt: the custom caption's strip
+            let (top, bot) = ((44.0 * k) as i32 + cap, (30.0 * k) as i32);
             let fill = |r: &RECT, c: u32| {
                 let b = CreateSolidBrush(c);
                 FillRect(mem, r, b);
@@ -241,9 +242,11 @@ unsafe fn render(hwnd: HWND, dc: HDC) {
                     None => t!("Щелчок: открыть папку / показать файл    Ctrl+щелчок: открыть в проводнике    ПКМ, Backspace: вверх    Tab: диск    F5: обновить", "Click: open folder / show file    Ctrl+click: reveal in Explorer    Right click, Backspace: up    Tab: drive    F5: rescan", ja: "クリック: フォルダーを開く / ファイルを表示    Ctrl+クリック: エクスプローラーで開く    右クリック、Backspace: 上へ    Tab: ドライブ    F5: 再スキャン", pt: "Clique: abrir pasta / mostrar arquivo    Ctrl+clique: abrir no Explorer    Botão direito, Backspace: subir    Tab: unidade    F5: examinar", zh: "单击：打开文件夹 / 定位文件    Ctrl+单击：在资源管理器中定位    右键、Backspace：上一层    Tab：磁盘    F5：重新扫描").into(),
                 };
             }
-            text(&head, RECT { left: (12.0 * k) as i32, top: 0, right: w - 12, bottom: top }, pal.accent, one);
+            text(&head, RECT { left: (12.0 * k) as i32, top: cap, right: w - 12, bottom: top }, pal.accent, one);
             text(&foot, RECT { left: (12.0 * k) as i32, top: h - bot, right: w - 12, bottom: h }, pal.dim, one);
         });
+        // winrust-rt: the custom caption over it all (native frame swallowed by the subclass)
+        APP.with_borrow(|a| winrust_common::client_frame::paint(hwnd, mem, w, h, a.font));
         match canvas.as_mut() {
             Some(c) => {
                 c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]); // no controls: the whole client
@@ -478,6 +481,7 @@ fn main() {
         RegisterClassW(&wc);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         title_bar(hwnd);
+        winrust_common::client_frame::init(hwnd, winrust_common::dpi::system()); // winrust-rt: the settings-style caption
         reglass(hwnd);
         rescan(hwnd, drive);
         let mut m: MSG = std::mem::zeroed();
