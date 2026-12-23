@@ -87,7 +87,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     // search field (the touch keyboard button inside it)
     let sb = RECT { left: sc(M), top: sc(M), right: w - sc(M), bottom: sc(M + 40) };
     let kb = search_box(dc, cx, f, sb, d, t_search(), sc(20));
-    v.push((sb, Act::Keyboard));
+    v.push((sb, Act::SearchField));
     v.push((kb, Act::Keyboard));
 
     let foot_top = h - sc(FOOT);

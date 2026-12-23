@@ -244,6 +244,9 @@ fn at(x: i32, y: i32, n: usize) -> i32 {
 
 /// The box's keys: arrows move through the results, Enter opens, Esc closes the pane.
 unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: usize, _: usize) -> LRESULT {
+    if m == WM_SETFOCUS {
+        winrust_common::touch::field_focus();
+    }
     if m == WM_KEYDOWN {
         let k = wp as u16;
         let n = with(|s| s.results.len()) as i32;

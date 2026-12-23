@@ -130,7 +130,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     }
     let sb = RECT { left: left.left + sc(8), top: left.bottom - sc(8 + SEARCH_H), right: left.right - sc(8), bottom: left.bottom - sc(8) };
     let kb = search_box(dc, cx, f, sb, d, t_search(), sc(6));
-    v.push((sb, Act::Keyboard));
+    v.push((sb, Act::SearchField));
     v.push((kb, Act::Keyboard));
 
     let foot = RECT { left: left.left + sc(4), top: strip_top - sc(FOOT_ROW), right: left.right - sc(4), bottom: strip_top };

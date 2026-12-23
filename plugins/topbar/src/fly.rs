@@ -48,11 +48,13 @@ enum Act {
     CalPrev,
     CalNext,
     CalToday,
-    Note(u32), // dismiss this notification
+    Note(u32), // dismiss this notification's cross
+    NoteOpen(u32), // activate this notification's source app, leaving the notification in Windows
     NoteClear,
     Power(u8),  // 0 lock, 1 sleep, 2 restart, 3 shut down
     Media(u8),  // quick settings' player: 0 previous, 1 play / pause, 2 next
-    Keyboard,   // the on-screen keyboard button in the Start search field
+    Keyboard,   // the small on-screen keyboard icon: a manual show/hide toggle
+    SearchField, // the Start search text area: automatic show-only field invocation
     // winrust-rt: the Start models (start.rs)
     Item(u8, usize), // an app: list (start::LIST_*), index in it
     AllApps,         // every app, A to Z
@@ -76,89 +78,9 @@ fn rise(k: Kind) -> i32 {
     if k == Kind::Start && start::fullscreen() { 0 } else { sc(14) }
 }
 
-/// The touch keyboard (TabTip), else the classic on-screen keyboard. Windows opens it by itself only for the Explorer shell.
-/// winrust-rt: since Windows 10 1607 a TabTip that already runs (it usually does on tablets) ignores a second start, so
-/// the button asks the running one to show or hide itself (ITipInvocation::Toggle, the call Explorer's own button makes);
-/// only when none runs is TabTip started. On its own thread: the call goes to another process.
+/// The manual keyboard icon: a real show/hide toggle. Text fields use `winrust_common::touch::field_focus` instead.
 pub fn touch_keyboard() {
-    std::thread::spawn(|| unsafe {
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if !tip_toggle() {
-            let tip = std::env::var_os("CommonProgramFiles").map(|p| std::path::PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
-            match tip.filter(|p| p.is_file()) {
-                Some(exe) => {
-                    let _ = std::process::Command::new(exe).spawn();
-                    // a fresh TabTip shows the keyboard by itself; on builds where it starts hidden, toggle it once it is up
-                    // (only where its window tells hidden from shown, so a shown keyboard is never toggled away)
-                    let mut up = false;
-                    for _ in 0..30 {
-                        std::thread::sleep(std::time::Duration::from_millis(100));
-                        if tip_visible() == Some(true) {
-                            break;
-                        }
-                        if tip_running() {
-                            up = true;
-                            break;
-                        }
-                    }
-                    if up {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        if tip_visible() == Some(false) {
-                            tip_toggle();
-                        }
-                    }
-                }
-                None => {
-                    let _ = std::process::Command::new("osk.exe").spawn();
-                }
-            }
-        }
-        CoUninitialize();
-    });
-}
-
-const CLSID_UIHOST_NO_LAUNCH: windows::core::GUID = windows::core::GUID::from_u128(0x4ce576fa_83dc_4f88_951c_9d0782b4e376);
-const IID_ITIP_INVOCATION: windows::core::GUID = windows::core::GUID::from_u128(0x37c994e7_432b_4834_a2f7_dce1f13b834b);
-
-/// TabTip's keyboard object, only when TabTip already runs ("no launch"): an ITipInvocation pointer (caller releases).
-unsafe fn tip_object() -> Option<*mut core::ffi::c_void> {
-    use windows::Win32::System::Com::{CLSCTX_INPROC_HANDLER, CLSCTX_LOCAL_SERVER, CoCreateInstance};
-    use windows::core::{IUnknown, Interface};
-    let unk: IUnknown = CoCreateInstance(&CLSID_UIHOST_NO_LAUNCH, None, CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER).ok()?;
-    let mut tip = null_mut();
-    (unk.query(&IID_ITIP_INVOCATION, &mut tip).is_ok() && !tip.is_null()).then_some(tip)
-}
-
-/// Raw vtable: ITipInvocation = IUnknown's 3 slots, then Toggle(HWND).
-unsafe fn tip_toggle() -> bool {
-    let Some(tip) = tip_object() else { return false };
-    let vt = *(tip as *const *const usize);
-    let toggle: unsafe extern "system" fn(*mut core::ffi::c_void, *mut core::ffi::c_void) -> i32 = std::mem::transmute(*vt.add(3));
-    let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 = std::mem::transmute(*vt.add(2));
-    let hr = toggle(tip, windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow());
-    release(tip);
-    hr >= 0
-}
-
-unsafe fn tip_running() -> bool {
-    let Some(tip) = tip_object() else { return false };
-    let vt = *(tip as *const *const usize);
-    let release: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 = std::mem::transmute(*vt.add(2));
-    release(tip);
-    true
-}
-
-/// Whether the keyboard shows, from TabTip's window up to Windows 10 1703; None where that window is missing
-/// (TabTip not up yet, or a later build that draws the keyboard elsewhere).
-unsafe fn tip_visible() -> Option<bool> {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_STYLE, GetWindowLongW, WS_DISABLED, WS_VISIBLE};
-    let h = FindWindowW(wide("IPTip_Main_Window").as_ptr(), null());
-    if h.is_null() {
-        return None;
-    }
-    let s = GetWindowLongW(h, GWL_STYLE) as u32;
-    Some(s & WS_VISIBLE != 0 && s & WS_DISABLED == 0)
+    winrust_common::touch::toggle();
 }
 
 struct Net {
@@ -1702,6 +1624,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             close();
         }
         Act::Keyboard => touch_keyboard(), // the panel stays open: the keys go to its search field
+        Act::SearchField => winrust_common::touch::field_focus(),
         Act::CalPrev | Act::CalNext => {
             let (mut y, mut m) = CAL.get();
             m += if a == Act::CalNext { 1 } else { -1 };
@@ -1730,6 +1653,7 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                 NETS.with_borrow(|l| wifi_join(&l[i], ""));
             } else if matches!(auth, 4 | 7 | 8 | 9) {
                 PASS.set(Some((i, String::new())));
+                winrust_common::touch::field_focus();
             } else {
                 open(&wide("ms-settings:network-wifi"));
                 close();
@@ -2703,8 +2627,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_LBUTTONDOWN if k == Kind::Start => {
-            // winrust-rt: Start acts when the button comes up; until then the press may become a drag that scrolls
-            let touch = GetMessageExtraInfo() as usize & 0xFFFF_FF00 == 0xFF51_5700; // made from touch or pen input
+            // winrust-rt: Start acts when the button comes up; until then the press may become a drag that scrolls.
+            // GetCurrentInputMessageSource is authoritative on current Windows; the extra-info signature also covers
+            // older builds and synthetic touch input. Requiring both left real touch presses looking like mouse input.
+            let touch = start_touch_input();
             start::press(x, y, touch);
             SetCapture(hw);
             if touch {
@@ -2930,6 +2856,22 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         _ => return DefWindowProcW(hw, msg, wp, lp),
     }
     0
+}
+
+/// Start's press classification: Windows' current input-source API first, with the legacy touch/pen signature as a
+/// fallback. Keeping the calculation separate also covers synthetic input in the regression tests.
+fn start_touch_source(have_source: bool, device_type: i32, extra_info: usize) -> bool {
+    use windows_sys::Win32::UI::Input::{IMDT_PEN, IMDT_TOUCH};
+    (have_source && matches!(device_type, IMDT_TOUCH | IMDT_PEN)) || (extra_info as u32 & 0xFFFF_FF00) == 0xFF51_5700
+}
+
+fn start_touch_input() -> bool {
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE};
+    unsafe {
+        let mut source = INPUT_MESSAGE_SOURCE::default();
+        let have = GetCurrentInputMessageSource(&mut source) != 0;
+        start_touch_source(have, source.deviceType, GetMessageExtraInfo() as usize)
+    }
 }
 
 #[cfg(test)]

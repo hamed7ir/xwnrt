@@ -385,7 +385,7 @@ unsafe fn search_page(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT,
     let r = (cx.w - sc(PAD)).min(l + sc(680));
     let sb = rc(l, sc(12), r, sc(12 + 44));
     let kb = search_box(dc, cx, f, sb, d, t_search(), 0);
-    v.push((sb, Act::Keyboard));
+    v.push((sb, Act::SearchField));
     v.push((kb, Act::Keyboard));
     let area = rc(sc(RAIL), sb.bottom + sc(8), cx.w, cx.h - sc(STRIP));
     let scroll = scroll_area(0, area, false);
@@ -490,7 +490,7 @@ unsafe fn rail(dc: HDC, cx: &Ctx, f: &Fonts, v: &mut Vec<(RECT, Act)>, focus: &m
     let rh = sc(RAIL).min((cx.h - sc(8)) / 7);
     let row = |i: i32| rc(0, i * rh, w, (i + 1) * rh);
     rail_btn(dc, cx, f, v, None, row(0), Act::Model(A_RAIL), "\u{E700}", t_start(), base, open);
-    rail_btn(dc, cx, f, v, None, row(1), Act::Keyboard, "\u{E721}", t_search_btn(), base, open);
+    rail_btn(dc, cx, f, v, None, row(1), Act::SearchField, "\u{E721}", t_search_btn(), base, open);
     let from = |n: i32| rc(0, cx.h - n * rh, w, cx.h - (n - 1) * rh); // n-th button from the bottom (1 = the last)
     let name = user_name();
     fk(focus, Act::User); rail_btn(dc, cx, f, v, Some(focus.len() - 1), from(5), Act::User, "", &name, base, open);

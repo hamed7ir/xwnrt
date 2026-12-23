@@ -346,7 +346,9 @@ fn main() {
             WM_LBUTTONDOWN => {
                 let (x, y) = xy(l);
                 a.on_lbutton_down(hwnd, x, y);
-                Some(0)
+                // nwg's raw handler runs before client_frame's subclass. Let caption-button presses
+                // continue to that subclass so it records the press and its release can activate it.
+                if y < winrust_common::client_frame::height(hwnd as _) { None } else { Some(0) }
             }
             WM_LBUTTONUP => {
                 a.on_lbutton_up();
@@ -368,6 +370,11 @@ fn main() {
             WM_TIMER if w == 77 => {
                 a.on_tip_timer(hwnd);
                 Some(0)
+            }
+            WM_COMMAND if (w >> 16) as u32 == 0x0100 && Some(l as _) == a.search.handle.hwnd() => {
+                // EN_SETFOCUS from the native search edit; keep normal NWG dispatch for the control.
+                winrust_common::touch::field_focus();
+                None
             }
             WM_CTLCOLOREDIT => unsafe {
                 // поле поиска: цвета как у плашки в шапке

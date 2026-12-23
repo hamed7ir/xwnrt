@@ -36,6 +36,7 @@ pub mod search;
 pub mod settings;
 pub mod style;
 pub mod trace;
+pub mod touch;
 pub mod svc;
 pub mod uwp;
 pub mod virtual_desktops;
