@@ -1,5 +1,7 @@
 # winrust-next
 
+![winrust-rt poster](https://github.com/hamed7ir/vlc-rt/raw/main/branding/poster-3.0.24.png)
+
 this is our arm32 fork of [WinRust](https://github.com/Lemxy/WinRust), synced with upstream **0.8.2**. our first beta is **0.0.8.2**. we made it because we want a real windows-style shell on old arm tablets like the surface 2 and other windows rt 8.1 / windows 10 arm32 devices. upstream is x64 only and their updater would put x64 binaries on arm machines, so we took the source and built it for arm32 ourselves.
 
 this repo is **arm32 only** for now. x64, x86 and arm64 will come in next releases when we have time and machines to test.
@@ -34,6 +36,13 @@ this repo is **arm32 only** for now. x64, x86 and arm64 will come in next releas
 5. turn the picker on with `picker-on.cmd` if you want programs to use our file dialogs.
 
 if the screen ends up without a taskbar, press ctrl+alt+del, run `explorer.exe` from task manager, then run `WinRust.exe` and press **remove winrust**.
+
+to uninstall, close winrust and any open or save dialogs, then run
+`uninstall.cmd` as administrator from the extracted kit. It switches back
+to the stock file dialogs, removes the installed components and moves
+your settings to `%ProgramData%\winrust-old`. If you enabled the optional
+[edge gesture policy](docs/native-desktop.md#edge-gestures), restore it
+separately with the same helper and backup you used to set it.
 
 ## how to build
 

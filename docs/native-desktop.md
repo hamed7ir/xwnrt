@@ -1,18 +1,26 @@
-# Native desktop compatibility mode
+# Native desktop mode
 
-`rs-shell --overlay` can keep the Windows Explorer desktop while running the
-WinRust taskbar and tools. This is an opt-in alternative for wallpaper engines
-and desktop organisers that need Explorer's desktop window hierarchy.
+`rs-shell --overlay` keeps the Windows Explorer desktop while running the
+WinRust taskbar and tools. WinRust Next enables this by default so Store apps
+keep their normal Windows host and closing one does not switch desktops.
+Wallpaper engines and desktop organisers can also use Explorer's desktop window
+hierarchy.
 
 Setting `ReplaceExplorer=0` alone still starts the WinRust desktop over Explorer.
-The new `NativeDesktop` setting suppresses both its initial launch and its
-watchdog restart, and prevents the overlay from ending Explorer or starting the
-replacement shell runtime. Desktop icons and context menus belong to Windows in
-this mode. WinRust's file manager and other installed tools remain available.
+`NativeDesktop=1` suppresses both its initial launch and its watchdog restart,
+and prevents the overlay and Store launcher from ending Explorer. Desktop
+backgrounds and icons use WinRust's themed context menus, with Explorer's own
+commands running inside them. The desktop hook closes menus on outside clicks,
+right-clicking selects the target icon, and command completion does not force a
+refresh. An explicit Refresh row refreshes Explorer's desktop view. Folder and
+drive associations open WinRust Explorer, including its This PC page, and the
+other installed tools remain available.
 
-## Enable
+## Change the desktop model
 
-With a build containing this change installed, run as the desktop user:
+Use **Windows desktop and faster Store apps (next sign-in)** in Bar settings >
+Windows and monitors or WinRust Settings > Personalization, then sign out and
+back in. The setting can also be changed as the desktop user:
 
 ```powershell
 New-Item 'HKCU:\Software\rs-shell' -Force | Out-Null
@@ -26,14 +34,28 @@ running desktop between shells. The overlay still uses its existing logon task.
 saved preference. The normal desktop is kept alive if Explorer exits; the
 WinRust taskbar remains supervised by the overlay as before.
 
-## Disable
+To use the custom WinRust desktop instead, turn off the settings switch above or
+set `NativeDesktop` to `0`, then sign out and back in. The existing
+`ReplaceExplorer` preference applies again. `rs-shell --dry-run` prints the
+selected desktop policy.
 
-```powershell
-Remove-ItemProperty 'HKCU:\Software\rs-shell' -Name NativeDesktop -ErrorAction SilentlyContinue
-```
+## Edge gestures
 
-Save your work and sign out and back in again. The existing `ReplaceExplorer`
-preference applies again. `rs-shell --dry-run` prints the selected desktop policy.
+WinRust sets the per-window `PKEY_EdgeGesture_DisableTouchWhenFullscreen` property
+on discovered app windows to ask Windows not to consume their edge gestures while
+they are active. WinRust continues to read the digitizer through raw input for its
+left app switcher and right charms. This does not change a machine registry policy.
+Kit 49 briefly used `EdgeUI/AllowEdgeSwipe`; newer installers only restore that
+experiment's saved baseline and never apply the policy again.
+
+On Windows build 15035, the kit's optional `test-edge-policy-15035.cmd` turns
+off native swipe UI on all screen edges. Run it as administrator, choose **1**,
+then reboot. WinRust receives new touches in a narrow strip on each side of the
+primary display, so they open the switcher or Charms without dragging the app
+or desktop beneath. The Surface 2 test confirmed that Task View no longer
+flashes and virtual desktop switching still works. The setting does not
+disable the virtual desktop service. To restore the previous policy, use the
+same helper with its original backup, choose **2**, and reboot.
 
 ## Validation and limits
 
