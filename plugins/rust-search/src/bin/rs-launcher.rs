@@ -105,6 +105,7 @@ const RADIUS: i32 = 14;
 const T_DEBOUNCE: usize = 1;
 const T_ANIM: usize = 2;
 const T_CARET: usize = 3;
+const T_REFOCUS: usize = 5; // the on-screen keyboard took the activation: look again (4 is mods_rt::T_MODS)
 
 const F_INPUT: usize = 0;
 const F_NAME: usize = 1;
@@ -146,6 +147,7 @@ struct St {
     programs: Vec<String>,  // what Run can start by name (PATH, App Paths): read when Run mode opens
     mods: Vec<winrust_common::mods::Mod>, // the user's mods, re-read on every open
     mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
+    refocus: u32,           // how often the card looked at a keyboard that took its activation
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
 }
 thread_local!(static ST: RefCell<St> = RefCell::new(St::default()));
@@ -299,11 +301,14 @@ unsafe fn show(h: HWND, run: bool) {
     winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     SetTimer(h, T_CARET, 530, None);
     start_anim(h);
-    winrust_common::touch::field_focus(); // the custom input is active as soon as the card opens
+    // winrust-rt: opening the card does not ask for the on-screen keyboard. It takes the activation when it appears and
+    // the card, which closed on deactivation, was gone before a key could be typed (Kit 70); a tap in the input does
+    // (WM_LBUTTONUP, `input_hit`).
 }
 
 unsafe fn hide(h: HWND) {
     st(|s| s.ta = 0.0);
+    KillTimer(h, T_REFOCUS); // winrust-rt: a keyboard that was still being looked at
     start_anim(h);
 }
 
@@ -921,7 +926,15 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_ACTIVATE => {
             if (wp & 0xffff) as u32 == WA_INACTIVE && st(|s| s.ta > 0.0 && !s.busy && !matches!(s.purge, Some(Purge::Scanning(_) | Purge::Working(_)))) {
-                hide(h);
+                // winrust-rt: the on-screen keyboard takes the activation when it appears (a tap in the input asks for
+                // it): that is not a click outside, so the card stays and takes the keys back once the keyboard has
+                // settled (timer T_REFOCUS decides; a real click elsewhere still hides it).
+                if winrust_common::touch::keyboard_took_activation(lp) {
+                    st(|s| s.refocus = 0);
+                    SetTimer(h, T_REFOCUS, winrust_common::touch::REFOCUS_MS, None);
+                } else {
+                    hide(h);
+                }
             }
             0
         }
@@ -936,6 +949,27 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 T_CARET => {
                     st(|s| s.caret = !s.caret);
                     InvalidateRect(h, null(), 0);
+                }
+                T_REFOCUS => {
+                    use winrust_common::touch::{REFOCUS_MS, Refocus, refocus_step};
+                    KillTimer(h, T_REFOCUS);
+                    if st(|s| s.ta <= 0.0) {
+                        return 0; // closed while the keyboard settled
+                    }
+                    let fg = GetForegroundWindow();
+                    let keyboard = winrust_common::touch::is_keyboard_window(fg);
+                    let busy = winrust_common::touch::field_busy();
+                    match refocus_step(fg == h, keyboard, busy, st(|s| s.refocus)) {
+                        Refocus::Settled => {}
+                        Refocus::Again => {
+                            if keyboard && !busy {
+                                winrust_common::fg::force(h); // the keyboard has settled in front: the card takes the keys back
+                            }
+                            st(|s| s.refocus += 1);
+                            SetTimer(h, T_REFOCUS, REFOCUS_MS, None);
+                        }
+                        Refocus::Close => hide(h),
+                    }
                 }
                 _ => {}
             }

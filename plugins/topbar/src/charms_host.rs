@@ -1,5 +1,5 @@
 //! winrust-rt: what the charms (charms/) use of the bar: Start, the snip, switching to a window, opening things, the
-//! network state, the notifications and the quick actions. The charms know the bar only through this.
+//! network state and the notifications. The charms know the bar only through this.
 use super::*;
 
 /// Sets the charms up on the bar's thread (after the bar's window exists).
@@ -24,23 +24,6 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
             notes_open: notif::open,
             notes_dismiss: notif::dismiss,
             notes_clear: notif::clear,
-            quick: |t| match t {
-                charms::Tile::Wifi => Some(matches!(status::net(), Link::Wifi(_) | Link::NoInternet(_))),
-                charms::Tile::Bluetooth => quick::bluetooth(),
-                charms::Tile::Airplane => quick::airplane(),
-                charms::Tile::Saver => Some(quick::energy_saver()),
-                charms::Tile::Night => quick::night_light(),
-                charms::Tile::Hotspot => quick::hotspot(),
-            },
-            quick_set: |t, on| match t {
-                charms::Tile::Wifi => quick::set_wifi(on, || {}),
-                charms::Tile::Bluetooth => quick::set(false, on),
-                charms::Tile::Airplane => quick::set(true, on),
-                charms::Tile::Saver => quick::set_energy_saver(on),
-                charms::Tile::Night => _ = quick::set_night_light(on),
-                charms::Tile::Hotspot => quick::set_hotspot(on),
-            },
-            quick_refresh: quick::refresh,
         },
     );
 }

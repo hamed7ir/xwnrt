@@ -211,7 +211,7 @@ fn explorer_is_configured_shell() -> bool {
 /// has appeared within 10 s (it is not coming) and after `max` in any case. True when Explorer is the shell.
 pub fn wait_for_explorer(max: Duration) -> bool {
     let up = || explorer_shell() && explorer_tray();
-    if up() || (crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1) && !crate::style::native_desktop()) || !explorer_is_configured_shell() {
+    if up() || (crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1) && !crate::style::native_desktop() && !crate::style::warm_shell()) || !explorer_is_configured_shell() {
         return up();
     }
     let t = std::time::Instant::now();

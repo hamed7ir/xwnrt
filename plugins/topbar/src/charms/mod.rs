@@ -8,7 +8,7 @@
 //!   strip of open apps on the left (every app window, desktop and Store apps, with their live previews). The mouse in a
 //!   free corner on the left shows the strip too.
 //! - The search charm: a pane on the right that asks WinRust's search (apps first, then files).
-//! - The action center: a pane on the right with notifications and quick actions; Settings routes to Settings or an
+//! - The action center: a pane on the right with notifications; Settings routes to Settings or an
 //!   open Windows 8.1 Start screen's own customization pane.
 //! Everything runs on the bar's thread (its windows, the touch input, the timers only while something moves); the mouse
 //! corners are watched by a small hook thread. What the charms need of the bar comes through `Host` (charms_host.rs),
@@ -49,17 +49,6 @@ pub struct Note {
     pub text: String,
 }
 
-/// The quick actions with a state of their own.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Tile {
-    Wifi,
-    Bluetooth,
-    Airplane,
-    Saver,
-    Night,
-    Hotspot,
-}
-
 /// What the charms use of the bar (charms_host.rs fills it in; a test harness passes stand-ins).
 pub struct Host {
     /// Opens or closes Start (the Start charm).
@@ -81,10 +70,6 @@ pub struct Host {
     pub notes_open: fn(u32) -> bool,
     pub notes_dismiss: fn(u32),
     pub notes_clear: fn(),
-    /// A quick action's state (None: not on this device).
-    pub quick: fn(Tile) -> Option<bool>,
-    pub quick_set: fn(Tile, bool),
-    pub quick_refresh: fn(),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();

@@ -15,11 +15,68 @@ pub(crate) use {explorer::*, journal::*, search::*, session::*, taskmgr::*, tool
 pub(crate) fn out(prog: &str, args: &[&str]) -> Result<String, String> {
     // reg.exe: HKCU means the signed-in user's, not the elevated account's (see session.rs)
     let owned: Vec<String> = if prog == "reg" { i18n::reg::user_args(args) } else { args.iter().map(|a| a.to_string()).collect() };
-    let o = Command::new(prog).args(&owned).creation_flags(0x0800_0000).output().map_err(|e| format!("{prog}: {e}"))?;
-    if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+    let mut cmd = Command::new(prog);
+    cmd.args(&owned).creation_flags(0x0800_0000).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().map_err(|e| format!("{prog}: {e}"))?;
+    // Drain stdout and stderr on threads while polling try_wait: a full pipe buffer then never stalls the child, and a
+    // hung schtasks / sc / reg never holds the install at "Installing..." forever (#kit77 step 4).
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let (tx_o, rx_o) = std::sync::mpsc::channel();
+    let (tx_e, rx_e) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut so, &mut v); let _ = tx_o.send(v); });
+    std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut se, &mut v); let _ = tx_e.send(v); });
+    let long = owned.iter().any(|a| a == "--install" || a == "--uninstall");
+    let limit_secs: u64 = if long { 180 } else { 90 };
+    let t0 = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if t0.elapsed().as_secs() < limit_secs => std::thread::sleep(std::time::Duration::from_millis(50)),
+            Ok(None) => break Err(format!("timed out after {limit_secs} s")),
+            Err(e) => break Err(format!("wait failed: {e}")),
+        }
+    };
+    if let Ok(status) = status {
+        let stdout = rx_o.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+        let stderr = rx_e.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_default();
+        if status.success() {
+            Ok(String::from_utf8_lossy(&stdout).into_owned())
+        } else {
+            Err(format!("{prog} {} (exit {:?}): {}{}", owned.join(" "), status.code(), String::from_utf8_lossy(&stdout).trim(), String::from_utf8_lossy(&stderr).trim()))
+        }
     } else {
-        Err(format!("{prog} {}: {}{}", owned.join(" "), String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim()))
+        let reason = status.unwrap_err();
+        let _ = child.kill();
+        let _ = child.wait();
+        log(&format!("TIMEOUT/failed child: {prog} {} ({reason})", owned.join(" ")));
+        Err(format!("{prog} {}: {reason}", owned.join(" ")))
+    }
+}
+
+static INSTALLER_MUTEX: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// One WinRust installer at a time across the whole session. Two overlapping runs (e.g. a second fresh-install.cmd
+/// started while the first WinRust.exe was still installing) uninstalled/rolled back under each other in kit 77: the
+/// journal folder disappeared mid-install and one run's `rs.exe --uninstall` taskkilled the other run's `rs.exe --install`.
+fn installer_guard() -> Result<(), String> {
+    if INSTALLER_MUTEX.get().is_some() {
+        return Ok(());
+    }
+    unsafe {
+        use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, CloseHandle, GetLastError}, System::Threading::CreateMutexW};
+        let name: Vec<u16> = "Local\\WinRust-Installer-Mutex".encode_utf16().chain([0]).collect();
+        let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+        if h.is_null() {
+            return Ok(());
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            CloseHandle(h);
+            return Err(t!("другой установщик WinRust уже выполняется — дождитесь его окончания", "another WinRust installer or uninstall is already running — let it finish and close it, then try again", ja: "別の WinRust インストーラーが実行中です。終了するまで待ってから再試行してください", pt: "outro instalador do WinRust já está em execução — aguarde ele terminar e tente novamente", zh: "另一个 WinRust 安装程序正在运行 — 请等它结束后再试").into());
+        }
+        // The handle stays open for the rest of this process's life, so the name exists until this process exits.
+        let _ = INSTALLER_MUTEX.set(h as isize);
+        Ok(())
     }
 }
 
@@ -140,6 +197,7 @@ pub(crate) fn need_admin() -> Result<(), String> {
 // Shared by the window and the command line, so both do exactly the same thing.
 pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
     need_admin()?;
+    installer_guard()?;
     let p = &PLUGINS[i];
     let (inst, uninst) = p.actions.ok_or(t!("установка недоступна", "installation is not available", ja: "インストールは利用できません", pt: "a instalação não está disponível", zh: "安装不可用"))?;
     init().inspect_err(|e| log(&tf!("{}: ОШИБКА {e}", "{}: ERROR {e}", ja: "{}: エラー {e}", pt: "{}: ERRO {e}", zh: "{}：错误 {e}", p.name)))?; // before anything is written: no user, no install
@@ -170,6 +228,7 @@ pub(crate) fn install_plugin(i: usize) -> Result<String, String> {
 
 pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
     need_admin()?;
+    installer_guard()?;
     let p = &PLUGINS[i];
     let (_, uninst) = p.actions.ok_or(t!("удаление недоступно", "uninstall is not available", ja: "アンインストールは利用できません", pt: "a desinstalação não está disponível", zh: "卸载不可用"))?;
     WARN.lock().unwrap().clear();
@@ -184,6 +243,7 @@ pub(crate) fn uninstall_plugin(i: usize) -> Result<String, String> {
 
 pub(crate) fn rollback() -> Result<String, String> {
     need_admin()?;
+    installer_guard()?;
     WARN.lock().unwrap().clear();
     init_soft();
     // reverse install order: rust-explorer (which switched Explorer off) goes before topbar, else the session is left with no panel and no shell

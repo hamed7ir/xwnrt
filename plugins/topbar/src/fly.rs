@@ -14,6 +14,8 @@ mod start11;
 mod start7;
 #[path = "start81.rs"]
 mod start81;
+#[path = "start81dll.rs"]
+mod start81dll;
 #[path = "start_profile.rs"]
 mod start_profile;
 #[path = "livetile.rs"]
@@ -32,7 +34,7 @@ pub enum Kind {
     Menu, // right-click menu of the bar
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Act {
     VolSlide,
     BrightSlide,
@@ -147,6 +149,7 @@ thread_local! {
     static FLY: Cell<Option<Kind>> = const { Cell::new(None) };
     static FH: Cell<HWND> = const { Cell::new(null_mut()) };
     static DEACT: Cell<(Option<Kind>, u64)> = const { Cell::new((None, 0)) }; // panel closed by losing focus, and when
+    static KBTRIES: Cell<u32> = const { Cell::new(0) }; // winrust-rt: how often the panel looked at a keyboard that took its activation
     static CAL: Cell<(i32, i32)> = const { Cell::new((2026, 1)) };
     static NETS: RefCell<Vec<Net>> = const { RefCell::new(Vec::new()) };
     static CONN: RefCell<Option<Conn>> = const { RefCell::new(None) };
@@ -1307,6 +1310,7 @@ pub fn close() {
         GFADE.set(PFADE.get());
         KillTimer(h, 1);
         KillTimer(h, 2);
+        KillTimer(h, 9); // winrust-rt: a keyboard that was still being looked at
         SetTimer(h, 3, 15, None);
     }
 }
@@ -1376,8 +1380,16 @@ pub fn preview_state(args: &[String]) {
     if args.iter().any(|a| a == "--personalize") {
         unsafe { start::personalize() };
     }
-    if let Some(n) = val("--act").and_then(|s| s.parse::<u16>().ok()) {
-        unsafe { start::model_act(n) };
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--act" && i + 1 < args.len() {
+            if let Ok(n) = args[i + 1].parse::<u16>() {
+                unsafe { start::model_act(n) };
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
     }
     if let Some(q) = val("--query") {
         QUERY.set(q);
@@ -1395,6 +1407,10 @@ pub fn preview_state(args: &[String]) {
 /// toggle() for a click on the panel's own bar button. The click can deactivate the panel first (closing it), and a
 /// plain toggle then opened it again with its animation (#140): a panel of this kind closed that way just now stays closed.
 pub fn toggle_click(k: Kind) {
+    if k == Kind::Start && i18n::style::start_as_desktop() {
+        toggle_start_desktop();
+        return;
+    }
     let (dk, t) = DEACT.replace((None, 0));
     if dk == Some(k) && unsafe { now_ms() }.saturating_sub(t) < 400 {
         return;
@@ -1435,6 +1451,10 @@ pub(crate) fn move_to_bar(k: Kind, bar: RECT, top: bool) {
 }
 
 pub fn toggle(k: Kind) {
+    if k == Kind::Start && i18n::style::start_as_desktop() {
+        toggle_start_desktop();
+        return;
+    }
     // The panel counts as open only while its window is alive: Alt+F4 (or anything else destroying the window behind our
     // back) leaves the state saying "open", and then every Win press would only "close" a dead window and never open a new
     // one — the button looks dead until the bar restarts.
@@ -1879,7 +1899,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     BUSY.set(false);
     // winrust-rt: see-through glass: drawn per pixel (glass.rs Canvas), so text and icons stay solid over the blur
     let mut canvas = if i18n::glass::is_per_pixel(hw) { i18n::glass::Canvas::new(wdc, cr.right, cr.bottom) } else { None };
-    // winrust-rt: without per-pixel glass the panel paints into the memory DC of its last paint (same window and size)
+    // winrust-rt: without per-pixel glass the panel paints into the memory DC of its last paint (same window and size).
+    // Only that already complete bitmap can serve a dirty paint; a new memory DC / per-pixel canvas is uninitialized.
+    let cache_ready = canvas.is_none() && MEM.with_borrow(|m| m.as_ref().is_some_and(|m| m.0 == hw && m.1 == cr.right && m.2 == cr.bottom));
     let dc = match &canvas {
         Some(c) => c.dc,
         None => match MEM.with_borrow(|m| m.as_ref().filter(|m| m.0 == hw && m.1 == cr.right && m.2 == cr.bottom).map(|m| m.3)) {
@@ -1897,6 +1919,19 @@ unsafe fn paint(hw: HWND, k: Kind) {
                 d
             }
         },
+    };
+    let dirty_full_start = cache_ready && k == Kind::Start && start::fullscreen() && ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top;
+    if k == Kind::Start && start::fullscreen() && !dirty_full_start {
+        SelectClipRgn(wdc, null_mut()); // BeginPaint may carry the partial request even though this pass paints the first full frame
+    }
+    let dirty_clip = if dirty_full_start {
+        // Hover invalidates only the old/new entry. This DC and bitmap live beyond WM_PAINT: the clip must not leak into
+        // the next paint, or every later frame is intersected with an older hover/content rectangle.
+        let saved = SaveDC(dc);
+        IntersectClipRect(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+        saved
+    } else {
+        0
     };
     let prad = panel_rad(k); // winrust-rt: the Start models have their own corners
     // winrust-rt: the background layer, copied from the last paint while nothing it depends on changed. The full-screen
@@ -2405,6 +2440,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
         }
     }
 
+    if dirty_full_start {
+        RestoreDC(dc, dirty_clip);
+    }
     let present = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Present)).flatten();
     match canvas.as_mut() {
         Some(c) => {
@@ -2413,7 +2451,8 @@ unsafe fn paint(hw: HWND, k: Kind) {
             i18n::glass::present(wdc, c, fade);
         }
         None => {
-            BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY);
+            let out = if dirty_full_start { ps.rcPaint } else { cr };
+            BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, dc, out.left, out.top, SRCCOPY);
         }
     }
     SelectObject(dc, of);
@@ -2427,6 +2466,318 @@ unsafe fn paint(hw: HWND, k: Kind) {
         KillTimer(hw, 2);
     }
     EndPaint(hw, &ps);
+}
+
+// ---------- 8.1 Start as the desktop (opt-in) ----------
+
+thread_local! {
+    static SD_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
+    static SD_VISIBLE: Cell<bool> = const { Cell::new(false) };
+    static SD_CLASS: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Window HWND of the Start-as-desktop window (null when off); `start` uses it to target icon-worker notifications.
+fn start_desktop_hwnd() -> HWND {
+    SD_HWND.get()
+}
+
+/// Keeps the fullscreen 8.1 Start-as-desktop window in sync with `style::start_as_desktop()`.
+/// Idempotent: `set_start_as_desktop` also broadcasts `style::msg()`, which lands here again.
+pub fn sync_start_desktop() {
+    let want = i18n::style::start_as_desktop();
+    if !want {
+        let h = SD_HWND.replace(null_mut());
+        SD_VISIBLE.set(false);
+        if !h.is_null() {
+            unsafe { if IsWindow(h) != 0 { DestroyWindow(h); } };
+        }
+        if FLY.get().is_none() && FH.get().is_null() {
+            start::end();
+        }
+        return;
+    }
+    if FLY.get().is_some() {
+        close_now(); // a popup Start flyout and the Start desktop must not share Start's model at once
+    }
+    if i18n::style::start_menu() != i18n::style::StartMenu::Win81 {
+        i18n::style::set_start_menu(i18n::style::StartMenu::Win81);
+    }
+    let mut h = SD_HWND.get();
+    if h.is_null() || unsafe { IsWindow(h) } == 0 {
+        unsafe {
+            if !SD_CLASS.get() {
+                SD_CLASS.set(true);
+                let hi: HINSTANCE = GetModuleHandleW(null_mut());
+                let class = wide("topbar_startdesk");
+                let wc = WNDCLASSW { lpfnWndProc: Some(sd_proc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };
+                RegisterClassW(&wc);
+            }
+            start::begin();
+            let s = start::screen();
+            start::set_screen(Some(s));
+            let hi: HINSTANCE = GetModuleHandleW(null_mut());
+            let cls = wide("topbar_startdesk");
+            let title = wide("8.1 Start Desktop");
+            h = CreateWindowExW(WS_EX_TOOLWINDOW, cls.as_ptr(), title.as_ptr(), WS_POPUP, s.left, s.top, s.right - s.left, s.bottom - s.top, null_mut(), null_mut(), hi, std::ptr::null());
+            if h.is_null() {
+                start::end();
+                return;
+            }
+            SD_HWND.set(h);
+            pinned_load();
+            std::thread::spawn(move || load_apps(sc(30)));
+            SetTimer(h, 1, 1000, None);
+        }
+    }
+    SD_VISIBLE.set(true);
+    unsafe { sd_place(h); InvalidateRect(h, null(), 0) };
+}
+
+/// The Start button with Start-as-desktop on: hides the Start desktop to reveal the icon desktop, or brings it back.
+fn toggle_start_desktop() {
+    if !i18n::style::start_as_desktop() {
+        return;
+    }
+    let h = SD_HWND.get();
+    if h.is_null() || unsafe { IsWindow(h) } == 0 || !SD_VISIBLE.get() {
+        sync_start_desktop();
+        return;
+    }
+    unsafe { ShowWindow(h, SW_HIDE) };
+    SD_VISIBLE.set(false);
+}
+
+/// Sits over `rs-desktop` in Z-order (and above Explorer's desktop windows) but non-topmost: app windows open on top of it
+/// and the topmost topbar stays above it. `rs-desktop` underneath keeps owning the shell desktop role.
+unsafe fn sd_place(hw: HWND) {
+    let s = start::screen();
+    start::set_screen(Some(s));
+    let pm = wide("Progman");
+    let rs = wide("rs-desktop");
+    let desk_hwnd = FindWindowW(pm.as_ptr(), rs.as_ptr());
+    let insert_after = if !desk_hwnd.is_null() {
+        let mut above = GetWindow(desk_hwnd, GW_HWNDPREV);
+        let mut n = 0;
+        while !above.is_null() && above == hw && n < 32 {
+            above = GetWindow(above, GW_HWNDPREV);
+            n += 1;
+        }
+        if above.is_null() { HWND_TOP } else { above }
+    } else {
+        HWND_TOP
+    };
+    SetWindowPos(hw, insert_after, s.left, s.top, s.right - s.left, s.bottom - s.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    if SD_VISIBLE.get() {
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+    }
+}
+
+unsafe fn sd_paint(hw: HWND) {
+    let mut ps: PAINTSTRUCT = zeroed();
+    let wdc = BeginPaint(hw, &mut ps);
+    let mut cr: RECT = zeroed();
+    GetClientRect(hw, &mut cr);
+    let (w, h) = (cr.right.max(1), cr.bottom.max(1));
+    let mem = CreateCompatibleDC(wdc);
+    let bmp = CreateCompatibleBitmap(wdc, w, h);
+    let ob = SelectObject(mem, bmp as _);
+    SetBkMode(mem, TRANSPARENT as i32);
+    BUSY.set(false);
+    let [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, _f_gs, f_label] = paint_fonts();
+    let of = SelectObject(mem, f_txt);
+    {
+        let fonts = start::Fonts::new(f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_label);
+        start::paint(mem, cr, &fonts);
+        SelectObject(mem, f_txt); // put a base font back before Fonts drops its own
+    }
+    SelectObject(mem, of);
+    BitBlt(wdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, ob);
+    DeleteObject(bmp as _);
+    DeleteDC(mem);
+    EndPaint(hw, &ps);
+    if BUSY.get() {
+        SetTimer(hw, 2, 16, None);
+    } else {
+        KillTimer(hw, 2);
+    }
+}
+
+unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
+    match msg {
+        WM_PAINT => { sd_paint(hw); return 0; }
+        WM_ERASEBKGND => return 1,
+        WM_CLOSE => { ShowWindow(hw, SW_HIDE); SD_VISIBLE.set(false); return 0; }
+        WM_DESTROY => {
+            for t in [1, 2, 7, 8] { KillTimer(hw, t); }
+            if SD_HWND.get() == hw { SD_HWND.set(null_mut()); SD_VISIBLE.set(false); }
+            return 0;
+        }
+        WM_DISPLAYCHANGE => {
+            if i18n::style::start_as_desktop() { sd_place(hw); InvalidateRect(hw, null(), 0); }
+            return 0;
+        }
+        WM_POINTERACTIVATE => return PA_NOACTIVATE as LRESULT,
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_INFO};
+            let id = (wp & 0xFFFF) as u32;
+            let mut pi = POINTER_INFO::default();
+            if GetPointerInfo(id, &mut pi) == 0 { return 0; }
+            if pi.pointerType != PT_TOUCH { return DefWindowProcW(hw, msg, wp, lp); }
+            let cancelled = pi.pointerFlags & POINTER_FLAG_CANCELED != 0;
+            let mut pt = pi.ptPixelLocation;
+            ScreenToClient(hw, &mut pt);
+            match touch_pointer_step(msg, START_TOUCH_ID.get(), id, cancelled) {
+                TouchStep::Press => start_pointer_press(hw, pt.x, pt.y, id, pi.pointerFlags),
+                TouchStep::Drag => {
+                    if start::pressing() && start::drag(pt.x, pt.y) { InvalidateRect(hw, null(), 0); }
+                }
+                TouchStep::Release => {
+                    start_pointer_release_dispatch(hw, pt.x, pt.y, id);
+                    InvalidateRect(hw, null(), 0);
+                }
+                TouchStep::Cancel => {
+                    start_touch_cancel(hw, "pointer-canceled");
+                    InvalidateRect(hw, null(), 0);
+                }
+                TouchStep::ClaimOnly | TouchStep::PassToDefault => {}
+            }
+            return 0;
+        }
+        WM_CANCELMODE => { start_touch_cancel(hw, "WM_CANCELMODE"); InvalidateRect(hw, null(), 0); return 0; }
+        0x02CC /* WM_TABLET_QUERYSYSTEMGESTURESTATUS */ => return 1, // TABLET_DISABLE_PRESSANDHOLD
+        WM_CAPTURECHANGED => {
+            if START_TOUCH_ID.get().is_none() {
+                KillTimer(hw, 7);
+                start::cancel_press();
+                InvalidateRect(hw, null(), 0);
+            }
+            return 0;
+        }
+        WM_TIMER if wp == 7 => {
+            KillTimer(hw, 7);
+            if start::hold() { InvalidateRect(hw, null(), 0); }
+            return 0;
+        }
+        WM_TIMER if wp == 8 => {
+            KillTimer(hw, 8);
+            ICON_REDRAW.set(false);
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_TIMER if wp == 2 => {
+            // Unlike the popup Start, the Start desktop never closes after a tile's launch animation.
+            start::finish_animated_item();
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_TIMER => {
+            if start::tick() { InvalidateRect(hw, null(), 0); }
+            return 0;
+        }
+        WM_START_ICONS => {
+            if !ICON_REDRAW.get() && SetTimer(hw, 8, 32, None) != 0 { ICON_REDRAW.set(true); }
+            return 0;
+        }
+        WM_MOUSEWHEEL => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(hw, &mut pt);
+            start::wheel_at((wp >> 16) as i16 as i32, false, pt.x, pt.y);
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_MOUSEHWHEEL => {
+            let mut pt = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            ScreenToClient(hw, &mut pt);
+            start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y);
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_KEYDOWN => {
+            if start::key(wp as u32) { InvalidateRect(hw, null(), 0); }
+            return 0;
+        }
+        WM_CHAR => {
+            let c = wp as u32;
+            if start::rename_char(c) {
+            } else if c == 27 {
+                // Esc on the Start desktop backs out of search / all-apps / power choices, never hiding the desktop itself
+                if start::escape() {
+                } else if QUERY.with_borrow(|q| !q.is_empty()) {
+                    QUERY.set(String::new());
+                    SCROLL.set(0);
+                    SEL.set(0);
+                    start::query_changed();
+                }
+            } else if !start::personalizing() {
+                if c == 13 {
+                    if let Some(a) = start::focused() {
+                        run_act(a, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0);
+                    }
+                } else {
+                    let before = QUERY.with_borrow(|q| q.clone());
+                    QUERY.with_borrow_mut(|q| {
+                        let all = SELALL.replace(false);
+                        if c == 1 {
+                            SELALL.set(!q.is_empty());
+                        } else if c == 127 {
+                            if all { q.clear() } else { let t = q.trim_end().len(); q.truncate(q[..t].rfind(' ').map_or(0, |i| i + 1)); }
+                        } else if c == 8 {
+                            if all { q.clear() } else { q.pop(); }
+                        } else if let Some(ch) = char::from_u32(c).filter(|_| c >= 32) {
+                            if all { q.clear(); }
+                            q.push(ch);
+                        }
+                    });
+                    if QUERY.with_borrow(|q| *q != before) {
+                        SCROLL.set(0);
+                        SEL.set(0);
+                        start::query_changed();
+                    }
+                }
+            }
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_MOUSEMOVE => {
+            if start::pressing() {
+                if wp & 0x0001 == 0 {
+                    start::cancel_press();
+                } else if start::drag(x, y) {
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
+            let o = start::hit(x, y).map(|a| a.1);
+            if OVER.replace(o) != o { InvalidateRect(hw, null(), 0); }
+            return 0;
+        }
+        WM_LBUTTONDOWN => {
+            if START_TOUCH_ID.get().is_some() { return 0; }
+            let touch = start_touch_input();
+            start::press(x, y, touch);
+            SetCapture(hw);
+            SetTimer(hw, 7, start::HOLD_MS as u32, None);
+            return 0;
+        }
+        WM_LBUTTONUP => {
+            if START_TOUCH_ID.get().is_some() { return 0; }
+            KillTimer(hw, 7);
+            let hit = start::release(x, y);
+            ReleaseCapture();
+            match hit {
+                Some(start::Released::Click(rc, a)) => run_act(a, rc, x),
+                Some(start::Released::Menu(a)) => { start_context(hw, a, x, y); }
+                None => {}
+            }
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        _ => {}
+    }
+    DefWindowProcW(hw, msg, wp, lp)
 }
 
 // ---------- window proc ----------
@@ -2478,6 +2829,126 @@ unsafe fn start_fit(hw: HWND) {
     i18n::glass::live_pin(hw, RECT { left: x, top: y, right: x + w, bottom: y + h }); // what is behind its new place
 }
 
+thread_local! {
+    static START_TOUCH_ID: Cell<Option<u32>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum TouchStep {
+    PassToDefault,
+    ClaimOnly,
+    Press,
+    Drag,
+    Release,
+    Cancel,
+}
+
+/// Pure routing for Start's `WM_POINTER*` messages. Kit 73 device `start-input.log` showed Windows delaying
+/// touch-promoted `WM_LBUTTONDOWN` by 1078-2250 ms for holds (`extra=0xFF515785`) and synthesizing it after
+/// `WM_POINTERUP` for taps (`extra=0xFF515784/786`), so Start's hold timer armed far too late. Claiming `PT_TOUCH`
+/// pointer messages (handling them and returning 0 without `DefWindowProcW`) suppresses that promotion.
+fn touch_pointer_step(msg: u32, active: Option<u32>, id: u32, cancelled: bool) -> TouchStep {
+    match msg {
+        WM_POINTERDOWN => {
+            if cancelled || active.is_some() { TouchStep::ClaimOnly } else { TouchStep::Press }
+        }
+        WM_POINTERUPDATE => {
+            if cancelled && active == Some(id) { TouchStep::Cancel } else if active == Some(id) { TouchStep::Drag } else { TouchStep::ClaimOnly }
+        }
+        WM_POINTERUP => {
+            if active == Some(id) { TouchStep::Release } else { TouchStep::ClaimOnly }
+        }
+        WM_POINTERCAPTURECHANGED => {
+            if active == Some(id) { TouchStep::Cancel } else { TouchStep::ClaimOnly }
+        }
+        _ => TouchStep::PassToDefault,
+    }
+}
+
+unsafe fn start_pointer_press(hw: HWND, x: i32, y: i32, id: u32, flags: u32) {
+    START_TOUCH_ID.set(Some(id));
+    start::press(x, y, true);
+    // Touch keeps implicit pointer capture for the contact's window, so no SetCapture is needed (and its
+    // WM_CAPTURECHANGED would cancel the press). Timer 7 runs hold(): tile lift or context menu on release.
+    let timer = SetTimer(hw, 7, start::HOLD_MS as u32, None);
+    start::input_trace(&format!("pointer-press id={id} at=({x},{y}) flags=0x{flags:X} timer7={timer}"));
+}
+
+unsafe fn start_pointer_release_dispatch(hw: HWND, x: i32, y: i32, id: u32) {
+    START_TOUCH_ID.set(None);
+    KillTimer(hw, 7);
+    let hit = start::release(x, y);
+    start::input_trace(&format!("pointer-release id={id} at=({x},{y}) released={}", hit.is_some()));
+    match hit {
+        Some(start::Released::Click(rc, a)) => {
+            start::input_trace(&format!("dispatch click action={a:?}"));
+            run_act(a, rc, x);
+        }
+        Some(start::Released::Menu(a)) => {
+            start::input_trace(&format!("dispatch menu action={a:?}"));
+            start_context(hw, a, x, y);
+        }
+        None => {}
+    }
+    if FLY.get().is_some() {
+        InvalidateRect(hw, null(), 0);
+    }
+}
+
+unsafe fn start_touch_cancel(hw: HWND, reason: &str) {
+    START_TOUCH_ID.set(None);
+    KillTimer(hw, 7);
+    start::cancel_press();
+    start::input_trace(&format!("pointer-cancel ({reason})"));
+    if FLY.get().is_some() {
+        InvalidateRect(hw, null(), 0);
+    }
+}
+
+/// Raw Start input evidence, captured before the state machine handles the message. In particular this distinguishes a
+/// missing timer/capture from an unrecognised touch source on RT: synthetic mouse messages, pointer messages and tablet
+/// gestures are all visible with their original IDs and Windows' own source/signature for that exact message.
+// Finger that currently owns Start's touch press/hold/drag/release. Secondary fingers are claimed too so Windows
+// never synthesizes a mouse click from any finger touching Start.
+unsafe fn raw_start_input(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, x: i32, y: i32) {
+    let pressing = start::pressing();
+    let name = match msg {
+        WM_ACTIVATE => "activate",
+        WM_SETFOCUS => "set-focus",
+        WM_KILLFOCUS => "kill-focus",
+        WM_CAPTURECHANGED => "capture-changed",
+        WM_LBUTTONDOWN => "left-down",
+        WM_LBUTTONUP => "left-up",
+        WM_RBUTTONDOWN => "right-down",
+        WM_RBUTTONUP => "right-up",
+        WM_CONTEXTMENU => "context-menu",
+        WM_MOUSEMOVE if pressing => "mouse-move",
+        WM_TIMER if wp == 7 => "timer-7",
+        WM_GESTURE | WM_GESTURENOTIFY => "gesture",
+        0x0240 => "touch",
+        0x0245 if pressing => "pointer-update",
+        0x0246 => "pointer-down",
+        0x0247 => "pointer-up",
+        0x0249 => "pointer-enter",
+        0x024A => "pointer-leave",
+        0x024B => "pointer-activate",
+        0x024C => "pointer-capture-changed",
+        0x02C0..=0x02DF => "tablet",
+        _ => return,
+    };
+    use windows_sys::Win32::UI::Input::{GetCurrentInputMessageSource, INPUT_MESSAGE_SOURCE};
+    let mut source = INPUT_MESSAGE_SOURCE::default();
+    let have = GetCurrentInputMessageSource(&mut source) != 0;
+    let extra = GetMessageExtraInfo() as usize;
+    let touch = start_touch_source(have, source.deviceType, extra);
+    let capture = GetCapture();
+    let foreground = GetForegroundWindow();
+    start::input_trace(&format!(
+        "raw {name} msg=0x{msg:04X} wp=0x{wp:X} lp=0x{lp:X} x={x} y={y} msgtime={} source-have={have} device={} origin={} extra=0x{:08X} touch={touch} capture={capture:p} self={hw:p} foreground={foreground:p} left-async={} pressing={pressing}",
+        GetMessageTime(), source.deviceType, source.originId, extra as u32, GetAsyncKeyState(VK_LBUTTON as i32),
+    ));
+}
+
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
@@ -2504,6 +2975,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
+    if k == Kind::Start {
+        raw_start_input(hw, msg, wp, lp, x, y);
+    }
     match msg {
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
@@ -2513,6 +2987,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             if k == Kind::Start && super::charms::open_pane().is_some() {
                 return 0;
             }
+            // winrust-rt: the on-screen keyboard takes the activation when it appears (a tap in a text field asks for
+            // it): that is not a click outside, so the panel stays and takes the keys back once the keyboard has
+            // settled (timer 9 decides; a real click elsewhere still closes it). Kit 70: the search field's keyboard
+            // closed Start, and with it the search, before a key could be typed.
+            if winrust_common::touch::keyboard_took_activation(lp) {
+                KBTRIES.set(0);
+                SetTimer(hw, 9, winrust_common::touch::REFOCUS_MS, None);
+                return 0;
+            }
             // A file drag that began elsewhere (desktop icon, folder window) deactivates this panel with the button still
             // down: keep Start open so the drop can land on it, and close once the button is up (timer 6).
             if k == Kind::Start && GetAsyncKeyState(VK_LBUTTON as i32) < 0 {
@@ -2520,6 +3003,28 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             } else {
                 DEACT.set((Some(k), now_ms()));
                 close();
+            }
+        }
+        WM_TIMER if wp == 9 => {
+            // winrust-rt: the on-screen keyboard took the activation (see WM_ACTIVATE)
+            use winrust_common::touch::{REFOCUS_MS, Refocus, refocus_step};
+            KillTimer(hw, 9);
+            let fg = GetForegroundWindow();
+            let keyboard = winrust_common::touch::is_keyboard_window(fg);
+            let busy = winrust_common::touch::field_busy();
+            match refocus_step(fg == hw, keyboard, busy, KBTRIES.get()) {
+                Refocus::Settled => {}
+                Refocus::Again => {
+                    if keyboard && !busy {
+                        winrust_common::fg::force(hw); // the keyboard has settled in front: the panel takes the keys back
+                    }
+                    KBTRIES.set(KBTRIES.get() + 1);
+                    SetTimer(hw, 9, REFOCUS_MS, None);
+                }
+                Refocus::Close => {
+                    DEACT.set((Some(k), now_ms()));
+                    close();
+                }
             }
         }
         WM_TIMER if wp == 6 => {
@@ -2535,11 +3040,43 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             MPAN.set(None);
             DRAG.set(0);
             TILE_GRAB.set(None);
-            if k == Kind::Start {
+            if k == Kind::Start && START_TOUCH_ID.get().is_none() {
                 KillTimer(hw, 7);
-                start::cancel_press(); // winrust-rt: a lost capture ends the press
+                start::cancel_press(); // winrust-rt: a lost capture ends the press (mouse; touch uses pointer messages)
                 InvalidateRect(hw, null(), 0);
             }
+        }
+        WM_POINTERACTIVATE if k == Kind::Start => return PA_NOACTIVATE as LRESULT,
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED if k == Kind::Start => {
+            use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_INFO};
+            let id = (wp & 0xFFFF) as u32;
+            let mut pi = POINTER_INFO::default();
+            if GetPointerInfo(id, &mut pi) == 0 {
+                return 0; // unknown pointer: still claim rather than hand touch promotion a partial sequence
+            }
+            if pi.pointerType != PT_TOUCH {
+                return DefWindowProcW(hw, msg, wp, lp); // mouse / pen keep their normal message paths
+            }
+            let cancelled = pi.pointerFlags & POINTER_FLAG_CANCELED != 0;
+            let mut pt = pi.ptPixelLocation;
+            ScreenToClient(hw, &mut pt);
+            match touch_pointer_step(msg, START_TOUCH_ID.get(), id, cancelled) {
+                TouchStep::Press => start_pointer_press(hw, pt.x, pt.y, id, pi.pointerFlags),
+                TouchStep::Drag => {
+                    if start::pressing() && start::drag(pt.x, pt.y) {
+                        start_fit(hw);
+                        InvalidateRect(hw, null(), 0);
+                    }
+                }
+                TouchStep::Release => start_pointer_release_dispatch(hw, pt.x, pt.y, id),
+                TouchStep::Cancel => start_touch_cancel(hw, "pointer-canceled"),
+                TouchStep::ClaimOnly | TouchStep::PassToDefault => {}
+            }
+            return 0; // claim PT_TOUCH: DefWindowProcW is never called, so no promoted mouse button messages
+        }
+        WM_CANCELMODE if k == Kind::Start => {
+            start_touch_cancel(hw, "WM_CANCELMODE");
+            return 0;
         }
         // winrust-rt: Start times a finger's hold itself (a held tile lifts and can be moved; anything else opens its
         // menu when the finger goes up), so Windows must not wait for its own press-and-hold: the press comes at once
@@ -2659,29 +3196,52 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
             let o = act_at(k, x, y).map(|a| a.1);
-            if OVER.replace(o) != o || DRAG.get() != 0 {
-                InvalidateRect(hw, null(), 0);
+            let old = OVER.replace(o);
+            if old != o || DRAG.get() != 0 {
+                if k == Kind::Start && start::fullscreen() && DRAG.get() == 0 {
+                    for action in [old, o].into_iter().flatten() {
+                        if let Some((mut rect, _)) = start::hit_rects().into_iter().find(|(_, a)| *a == action) {
+                            let pad = sc(4); // include the hover / keyboard stroke outside the hit rectangle
+                            rect = RECT { left: rect.left - pad, top: rect.top - pad, right: rect.right + pad, bottom: rect.bottom + pad };
+                            InvalidateRect(hw, &rect, 0);
+                        }
+                    }
+                } else {
+                    InvalidateRect(hw, null(), 0);
+                }
             }
         }
         WM_LBUTTONDOWN if k == Kind::Start => {
-            // winrust-rt: Start acts when the button comes up; until then the press may become a drag that scrolls.
-            // GetCurrentInputMessageSource is authoritative on current Windows; the extra-info signature also covers
-            // older builds and synthetic touch input. Requiring both left real touch presses looking like mouse input.
+            if START_TOUCH_ID.get().is_some() {
+                return 0; // a finger press is already handled via WM_POINTER*; never press twice
+            }
+            // Start acts on release. Arm our hold timer for every press, not only when the input-source APIs recognize
+            // touch: some RT 8.1 touch drivers synthesize an ordinary left-button message. Since Start disables the
+            // shell's own press-and-hold gesture below, gating this timer on that classification left no hold path at all.
+            // A long left-mouse press gets the same useful menu / lift behavior; ordinary clicks and drags are unchanged.
             let touch = start_touch_input();
             start::press(x, y, touch);
-            SetCapture(hw);
-            if touch {
-                SetTimer(hw, 7, 450, None); // start::hold
-            }
+            let previous = SetCapture(hw);
+            let timer = SetTimer(hw, 7, start::HOLD_MS as u32, None); // start::hold
+            start::input_trace(&format!("capture-arm previous={previous:p} now={:p} timer7={timer}", GetCapture()));
         }
         WM_LBUTTONUP if k == Kind::Start => {
+            if START_TOUCH_ID.get().is_some() {
+                return 0;
+            }
             // winrust-rt: the press first - ReleaseCapture sends WM_CAPTURECHANGED at once, which ends a press
-            KillTimer(hw, 7);
+            let killed = KillTimer(hw, 7);
+            start::input_trace(&format!("timer7-kill result={killed}"));
             let hit = start::release(x, y);
-            ReleaseCapture();
+            let released = ReleaseCapture();
+            start::input_trace(&format!("capture-release result={released} now={:p}", GetCapture()));
             match hit {
-                Some(start::Released::Click(rc, a)) => run_act(a, rc, x),
+                Some(start::Released::Click(rc, a)) => {
+                    start::input_trace(&format!("dispatch click action={a:?}"));
+                    run_act(a, rc, x);
+                }
                 Some(start::Released::Menu(a)) => {
+                    start::input_trace(&format!("dispatch menu action={a:?}"));
                     if start_context(hw, a, x, y) {
                         return 0;
                     }
@@ -2938,6 +3498,26 @@ mod tests {
         for model in [StartMenu::Win11, StartMenu::Win10, StartMenu::Win7] {
             assert!(!settings_opens_start(true, model));
         }
+    }
+
+    #[test]
+    fn start_touch_pointer_router_claims_touch_and_routes_one_contact() {
+        use super::{touch_pointer_step, TouchStep};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE};
+        // First finger press -> Press; its updates -> Drag; its up -> Release; later up -> ClaimOnly (no double release).
+        assert_eq!(touch_pointer_step(WM_POINTERDOWN, None, 11, false), TouchStep::Press);
+        assert_eq!(touch_pointer_step(WM_POINTERDOWN, Some(11), 11, true), TouchStep::ClaimOnly);
+        assert_eq!(touch_pointer_step(WM_POINTERDOWN, Some(11), 22, false), TouchStep::ClaimOnly, "second finger never starts a second press");
+        assert_eq!(touch_pointer_step(WM_POINTERUPDATE, Some(11), 11, false), TouchStep::Drag);
+        assert_eq!(touch_pointer_step(WM_POINTERUPDATE, Some(11), 22, false), TouchStep::ClaimOnly);
+        assert_eq!(touch_pointer_step(WM_POINTERUP, Some(11), 11, false), TouchStep::Release);
+        assert_eq!(touch_pointer_step(WM_POINTERUP, None, 11, false), TouchStep::ClaimOnly);
+        assert_eq!(touch_pointer_step(WM_POINTERUP, Some(11), 22, false), TouchStep::ClaimOnly);
+        // OS cancellation and capture loss cancel only the owning contact; other ids are merely claimed.
+        assert_eq!(touch_pointer_step(WM_POINTERUPDATE, Some(11), 11, true), TouchStep::Cancel);
+        assert_eq!(touch_pointer_step(WM_POINTERCAPTURECHANGED, Some(11), 11, false), TouchStep::Cancel);
+        assert_eq!(touch_pointer_step(WM_POINTERCAPTURECHANGED, Some(11), 22, false), TouchStep::ClaimOnly);
+        assert_eq!(touch_pointer_step(WM_CANCELMODE, Some(11), 0, false), TouchStep::PassToDefault, "WM_CANCELMODE is handled by its own arm");
     }
 
     #[test]

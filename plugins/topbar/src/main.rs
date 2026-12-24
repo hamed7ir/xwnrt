@@ -53,7 +53,7 @@ use windows_sys::Win32::{
         Dwm::DwmGetWindowAttribute,
         Gdi::*,
         GdiPlus::{
-            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipFillPath, GdipSetPixelOffsetMode,
+            FillModeAlternate, GdipAddPathArc, GdipAddPathLine, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDrawPath, GdipFillPath, GdipSetPixelOffsetMode,
             GdipSetSmoothingMode, GdiplusStartup, GdiplusStartupInput, GpBrush, GpGraphics, GpPath, GpSolidFill, PixelOffsetModeHalf, SmoothingModeAntiAlias,
             GdipCreatePen1, GdipDeletePen, GdipDrawArc, GdipDrawLine, GdipFillEllipse, GdipSetPenEndCap, GdipSetPenStartCap, GpPen, LineCapRound, UnitPixel,
         },
@@ -219,8 +219,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab }
-pub(crate) const OPTS: [(Opt, &str); 13] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab, SearchCharm }
+pub(crate) const OPTS: [(Opt, &str); 14] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -234,12 +234,14 @@ pub(crate) const OPTS: [(Opt, &str); 13] = [
     (Opt::Touchpad, "topbar-touchpad.txt"), // winrust-rt: 0 = default (on for touch tablets), 1 = on, 2 = off
     (Opt::StockTaskView, "topbar-stock-taskview.txt"),
     (Opt::StockAltTab, "topbar-stock-alttab.txt"),
+    (Opt::SearchCharm, "topbar-search-charm.txt"), // winrust-rt: the Search button opens the Charm search pane
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
 fn opt_default(o: Opt) -> u32 {
     match o {
         Opt::StartFirst => 1, // Start is centered and before Search / Task View by default
+        Opt::SearchCharm => 1, // winrust-rt: the Search button opens the Charm search pane by default (asked for)
         _ => 0,
     }
 }
@@ -930,7 +932,7 @@ unsafe fn set_state(hwnd: HWND, state: usize) {
 /// winrust-rt: the bar takes the task manager window role (minimized windows hide properly, HSHELL_GETMINRECT) when no
 /// Explorer taskbar is there and the role is free or left on a dead window.
 unsafe fn take_taskman(hwnd: HWND) {
-    if i18n::style::native_desktop() { return; }
+    if i18n::style::native_desktop() || i18n::style::warm_shell() { return; }
     let t = winrust_common::uwp::taskman();
     if find_other("Shell_TrayWnd").is_null() && t != hwnd && (t.is_null() || IsWindow(t) == 0) {
         let ok = winrust_common::uwp::set_taskman(hwnd);
@@ -1363,7 +1365,17 @@ unsafe fn win_icon(w: HWND) -> HICON {
         }
         return own(w);
     }
-    let ic = EXE_ICONS.with_borrow_mut(|m| *m.entry(exe.clone()).or_insert_with(|| item_icon(&exe, icon_px())));
+    let cached = EXE_ICONS.with_borrow(|m| m.get(&exe).copied().filter(|h| !h.is_null()));
+    let ic = match cached {
+        Some(ic) => ic,
+        None => {
+            let fresh = item_icon(&exe, icon_px());
+            if !fresh.is_null() {
+                EXE_ICONS.with_borrow_mut(|m| { m.insert(exe.clone(), fresh); });
+            }
+            fresh
+        }
+    };
     if ic.is_null() { own(w) } else { ic }
 }
 
@@ -1372,28 +1384,74 @@ fn is_host(exe: &str) -> bool {
     HOSTS.iter().any(|h| exe.rsplit('\\').next() == Some(*h))
 }
 
-/// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
-unsafe fn store_icon(frame: HWND) -> HICON {
+thread_local! {
+    /// Last-known-good AppsFolder id per ApplicationFrameHost frame HWND. While a UWP app starts, suspends or its
+    /// CoreWindow briefly disappears, frame->CoreWindow/AUMID lookup fails for a moment; without this the taskbar button
+    /// fell back to the generic icon on one pass and back to the app icon on the next ("icons go null and back").
+    static FRAME_AUMID: RefCell<HashMap<HWND, String>> = RefCell::new(HashMap::new());
+}
+
+unsafe fn frame_aumid(frame: HWND) -> Option<String> {
     use windows_sys::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
     let core = FindWindowExW(frame, null_mut(), wide("Windows.UI.Core.CoreWindow").as_ptr(), null());
     if core.is_null() {
-        return null_mut();
+        return None;
     }
     let mut pid = 0u32;
     GetWindowThreadProcessId(core, &mut pid);
+    if pid == 0 {
+        return None;
+    }
     let p = OpenProcess(windows_sys::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
     if p.is_null() {
-        return null_mut();
+        return None;
     }
     let mut buf = [0u16; 256];
     let mut len = buf.len() as u32;
     let ok = GetApplicationUserModelId(p, &mut len, buf.as_mut_ptr()) == 0;
     CloseHandle(p);
     if !ok {
-        return null_mut();
+        return None;
     }
     let id = format!(r"shell:AppsFolder\{}", wstr_of(&buf));
-    EXE_ICONS.with_borrow_mut(|m| *m.entry(id.clone()).or_insert_with(|| item_icon(&id, icon_px())))
+    FRAME_AUMID.with_borrow_mut(|m| {
+        m.insert(frame, id.clone());
+        if m.len() > 24 {
+            m.retain(|f, _| IsWindow(*f) != 0);
+        }
+    });
+    Some(id)
+}
+
+/// Icon of the Store app behind an ApplicationFrameHost window (cached by app id), null if it cannot be found.
+/// Never caches a null HICON: a failed icon load earlier would otherwise stick for the whole session.
+unsafe fn store_icon(frame: HWND) -> HICON {
+    let id = match frame_aumid(frame) {
+        Some(id) => id,
+        None => {
+            let cached = FRAME_AUMID.with_borrow_mut(|m| {
+                if m.len() > 24 {
+                    m.retain(|f, _| IsWindow(*f) != 0);
+                }
+                m.get(&frame).cloned()
+            });
+            match cached {
+                Some(id) if IsWindow(frame) != 0 => id,
+                _ => return null_mut(),
+            }
+        }
+    };
+    let cached = EXE_ICONS.with_borrow(|m| m.get(&id).copied().filter(|h| !h.is_null()));
+    if let Some(ic) = cached {
+        return ic;
+    }
+    let fresh = item_icon(&id, icon_px());
+    if !fresh.is_null() {
+        EXE_ICONS.with_borrow_mut(|m| {
+            m.insert(id, fresh);
+        });
+    }
+    fresh
 }
 
 /// "c:\program files\windowsapps\claude_5.1.0.0_x64__pzs8\app\claude.exe" -> ("claude_pzs8", "app\claude.exe"):
@@ -1896,17 +1954,66 @@ unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl 
     }
 }
 
-/// The Windows notification button and its live unread count, immediately beside the clock.
-unsafe fn paint_notes(dc: HDC, rc: RECT, hot: i32, f_glyph: HFONT, f_small: HFONT) {
+fn notification_caption(count: usize) -> Option<String> {
+    (count > 0).then(|| if count > 99 { "99+".into() } else { count.to_string() })
+}
+
+/// The notification bell beside the clock: outline-only for the empty state, solid with an unread-number badge otherwise.
+/// Drawing it avoids substituting an unrelated message glyph on Windows versions whose MDL2 glyph set differs.
+unsafe fn paint_notes(dc: HDC, rc: RECT, hot: i32, _f_glyph: HFONT, f_small: HFONT) {
     glow(dc, NOTES, hot == NOTES || charms::open_pane() == Some(charms::Pane::Action), rc, pal().bg, pal().hover, sc(8));
-    SelectObject(dc, f_glyph);
-    text(dc, "\u{E7EA}", rc, pal().text, DT_CENTER);
     let count = notif::count();
-    if count > 0 {
-        let badge = RECT { left: rc.right - sc(19), top: rc.bottom - sc(15), right: rc.right - sc(2), bottom: rc.bottom - sc(2) };
-        fill(dc, badge, pal().accent, sc(5));
-        SelectObject(dc, f_small);
-        text(dc, &count.min(99).to_string(), badge, winrust_common::style::on_accent(), DT_CENTER | DT_NOPREFIX);
+    let caption = notification_caption(count);
+    let s = sc(100) as f32 / 100.0;
+    // The count goes into the top right corner, so the bell steps left and down: the badge may touch the corner of the
+    // dome, but it must never hide the crown (the cell is 32 px wide and a two-digit badge takes 19 of them). "99+"
+    // takes 25: the bell then also gives up a tenth of its size and sits lower, so its dome still shows under the pill.
+    let (dx, dy, kb) = match &caption {
+        None => (0.0, -1.0, 1.0),
+        Some(c) if c.len() > 2 => (-6.0, 5.5, 0.9),
+        Some(_) => (-6.0, 4.0, 1.0),
+    };
+    // Match the 16 px tray/glyph assets optically (the original vector was about 22 px tall). The hit cell and badge
+    // geometry stay unchanged, so this is only a visual correction.
+    let k = s * kb * 0.78;
+    let cx = (rc.left + rc.right) as f32 / 2.0 + dx * s;
+    let cy = (rc.top + rc.bottom) as f32 / 2.0 + dy * s;
+    let color = if count == 0 { mix(pal().dim, pal().text, 0.35) } else { pal().text };
+    let argb = 0xFF00_0000 | (color & 255) << 16 | (color & 0xFF00) | (color >> 16 & 255);
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) == 0 && !g.is_null() {
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut path: *mut GpPath = null_mut();
+        GdipCreatePath(FillModeAlternate, &mut path);
+        GdipAddPathArc(path, cx - 7.0 * k, cy - 10.0 * k, 14.0 * k, 14.0 * k, 180.0, 180.0);
+        GdipAddPathLine(path, cx + 7.0 * k, cy - 3.0 * k, cx + 9.0 * k, cy + 5.0 * k);
+        GdipAddPathLine(path, cx + 9.0 * k, cy + 5.0 * k, cx - 9.0 * k, cy + 5.0 * k);
+        GdipClosePathFigure(path);
+        let mut pen: *mut GpPen = null_mut();
+        GdipCreatePen1(argb, 1.6 * k, UnitPixel, &mut pen);
+        GdipSetPenStartCap(pen, LineCapRound);
+        GdipSetPenEndCap(pen, LineCapRound);
+        GdipDrawLine(g, pen, cx, cy - 10.0 * k, cx, cy - 12.0 * k);
+        if count == 0 {
+            GdipDrawPath(g, pen, path);
+            GdipDrawArc(g, pen, cx - 3.0 * k, cy + 3.0 * k, 6.0 * k, 6.0 * k, 0.0, 180.0);
+        } else {
+            let mut brush: *mut GpSolidFill = null_mut();
+            GdipCreateSolidFill(argb, &mut brush);
+            GdipFillPath(g, brush as *mut GpBrush, path);
+            GdipFillEllipse(g, brush as *mut GpBrush, cx - 2.0 * k, cy + 6.0 * k, 4.0 * k, 4.0 * k);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+        GdipDeletePen(pen);
+        GdipDeletePath(path);
+        GdipDeleteGraphics(g);
+    }
+    if let Some(caption) = caption {
+        let (tw, _) = text_size(dc, f_small, &caption); // also selects the small font the count is drawn in
+        let h = sc(13);
+        let badge = RECT { left: rc.right - tw - sc(6), top: rc.top, right: rc.right - sc(1), bottom: rc.top + h };
+        fill(dc, badge, pal().accent, h); // a pill: as round as it is tall
+        text(dc, &caption, badge, winrust_common::style::on_accent(), DT_CENTER | DT_NOPREFIX);
     }
 }
 
@@ -2567,6 +2674,7 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
 }
 
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
+    SetBkMode(dc, TRANSPARENT as i32); // never paint the DC's opaque background box behind a label (the unread badge showed a white "12")
     SetTextColor(dc, c);
     let w = wide(s);
     DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
@@ -2760,7 +2868,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     }
     text(dc, &lang_name(), cell(l.sys.0, sc(SYS_LANG)), pal().text, DT_CENTER);
     let y0 = l.sys.0 + sc(SYS_LANG);
-    net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(17), f_glyph);
+    net_icon(dc, cx, y0 + sc(SYS_WIFI) / 2, icon_sc(16), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
@@ -3010,7 +3118,7 @@ unsafe fn paint(hwnd: HWND) {
     }
     let x = tb.left + sc(SYS_LANG);
     text(dc, &lang_name(), cell(tb.left, sc(SYS_LANG)), pal().text, DT_CENTER);
-    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(17), f_glyph);
+    net_icon(dc, x + sc(SYS_WIFI) / 2, mid, icon_sc(16), f_glyph);
     SelectObject(dc, f_glyph);
     let (vol, muted) = VOL.get();
     let vg = if muted || vol == 0 { "\u{E74F}" } else if vol < 34 { "\u{E993}" } else if vol < 67 { "\u{E994}" } else { "\u{E995}" };
@@ -3800,6 +3908,9 @@ unsafe fn tile_windows() {
 
 unsafe fn click(h: i32, left: bool, mid: bool) {
     match h {
+        // winrust-rt: by default the Search button opens the Charm search pane (the one the right-edge swipe opens);
+        // the option turns that off and the button goes back to the search card (rs-launcher, Alt+Space)
+        SEARCH if left && opt(Opt::SearchCharm) != 0 => charms::open(charms::Pane::Search),
         SEARCH if left => {
             // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
             let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
@@ -4049,11 +4160,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     force_fg(w); // Win+Space switches the window in front: put the app back there first
                 }
                 keys(&[VK_LWIN, VK_SPACE]); // the app ignored the request: the system switcher always works (with explorer)
+                SetTimer(hwnd, 4, 500, None); // the synthetic switch completes after this message returns
             }
             InvalidateRect(hwnd, null(), 0); // the label shows the new language right away
         }
         WM_TIMER if wp == 4 => {
             InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
+        }
+        WM_INPUTLANGCHANGE => {
+            // Win+Space may target the bar's own input thread (Start / a flyout). Repaint both bars immediately; the
+            // ordinary signature poll covers layout changes in external application threads as well.
+            SIG.set((0, 0));
+            InvalidateRect(hwnd, null(), 0);
+            second::invalidate();
         }
         WM_TIMER if wp == 5 => bar_step(hwnd),
         WIN_START => fly::toggle(fly::Kind::Start),
@@ -4217,12 +4337,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 place(hwnd);
             }
         }
-        WM_DISPLAYCHANGE => place(hwnd),
+        WM_DISPLAYCHANGE => { place(hwnd); fly::sync_start_desktop(); }
         WM_SETTINGCHANGE if wp == SPI_SETWORKAREA as usize => {
             if work_area_drifted() && may_fix_drift() { place(hwnd); }
         }
         // winrust-rt: the glass was changed (Settings > Personalization, or this bar's gear): take it now
         m if m == i18n::style::msg() => {
+            fly::sync_start_desktop();
             settings::apply_opacity(hwnd);
             second::reglass();
             InvalidateRect(hwnd, null(), 0);
@@ -4397,6 +4518,7 @@ fn main() {
         announce(); // apps already running re-add their icons to us
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         BAR.store(hwnd as isize, Relaxed);
+        fly::sync_start_desktop(); // opt-in 8.1 Start screen as desktop (no-op when off)
         charms_host::start(hi); // winrust-rt: the charms (edge swipes, mouse corners) on this thread
         hist::init(hwnd);
         bar_anim(hwnd); // the bar slides in (it starts hidden above the screen)
@@ -4462,6 +4584,54 @@ mod tests {
         let ok: Vec<bool> = (0..5).map(|i| { let (n, ok) = super::drift_gate(g, 1000 + i); g = n; ok }).collect();
         assert_eq!(ok, [true, true, true, false, false]);
         assert!(super::drift_gate(g, 70_000).1);
+    }
+
+    #[test]
+    fn notification_bell_has_empty_and_numbered_states() {
+        use super::*;
+        assert_eq!(notification_caption(0), None);
+        assert_eq!(notification_caption(1).as_deref(), Some("1"));
+        assert_eq!(notification_caption(99).as_deref(), Some("99"));
+        assert_eq!(notification_caption(100).as_deref(), Some("99+"));
+        let Ok(dir) = std::env::var("WINRUST_TEST_NOTIFICATION_SHOT") else { return };
+        unsafe {
+            use windows_sys::Win32::Graphics::GdiPlus::{GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipSaveImageToFile, GpBitmap, GpImage};
+            let (mut token, mut input): (usize, GdiplusStartupInput) = (0, zeroed());
+            input.GdiplusVersion = 1;
+            assert_eq!(GdiplusStartup(&mut token, &input, null_mut()), 0);
+            SCALE.set(2.0);
+            // the bar's own cell (32 x 32 at 100 %: clock - 36 .. clock - 4, top = 4, bottom = bar_h - 4) and its small font
+            let states = [0usize, 1, 12, 150];
+            let (cw, ch, gap) = (sc(32), sc(32), sc(8));
+            let (w, h) = (cw * states.len() as i32 + gap * (states.len() as i32 - 1), ch + sc(16));
+            let screen = GetDC(null_mut());
+            let dc = CreateCompatibleDC(screen);
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            ReleaseDC(null_mut(), screen);
+            let old = SelectObject(dc, bitmap as _);
+            fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, pal().bg, 0);
+            let [_, f_small, _, _] = bar_fonts();
+            let note = notif::Note { id: 1, app: String::new(), aumid: String::new(), text: String::new() };
+            for (i, &n) in states.iter().enumerate() {
+                let x = i as i32 * (cw + gap);
+                *notif::LIST.lock().unwrap() = Some(vec![note.clone(); n]);
+                paint_notes(dc, RECT { left: x, top: 0, right: x + cw, bottom: ch }, 0, null_mut(), f_small);
+                SelectObject(dc, f_small);
+                let label = if n == 0 { "empty".to_string() } else { n.to_string() };
+                text(dc, &label, RECT { left: x, top: ch + sc(2), right: x + cw, bottom: h }, pal().dim, DT_CENTER);
+            }
+            let mut image: *mut GpBitmap = null_mut();
+            assert_eq!(GdipCreateBitmapFromHBITMAP(bitmap, null_mut(), &mut image), 0);
+            let png = windows_sys::core::GUID { data1: 0x557c_f406, data2: 0x1a04, data3: 0x11d3, data4: [0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e] };
+            let path = std::path::PathBuf::from(dir).join("topbar-notifications.png");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            assert_eq!(GdipSaveImageToFile(image as *mut GpImage, wide(&path.to_string_lossy()).as_ptr(), &png, null()), 0);
+            GdipDisposeImage(image as *mut GpImage);
+            SelectObject(dc, old);
+            DeleteObject(bitmap as _);
+            DeleteDC(dc);
+            *notif::LIST.lock().unwrap() = None;
+        }
     }
 
     #[test]

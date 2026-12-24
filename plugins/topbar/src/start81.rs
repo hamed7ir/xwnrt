@@ -11,8 +11,8 @@ use super::*;
 use std::ffi::c_void;
 use windows_sys::Win32::Graphics::GdiPlus::{
     CompositingQualityHighQuality, GdipCreateBitmapFromHBITMAP, GdipDisposeImage, GdipDrawImagePoints, GdipDrawImageRectI,
-    GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipSetCompositingQuality, GdipSetInterpolationMode,
-    GpBitmap, InterpolationModeHighQualityBicubic, PointF,
+    GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipLoadImageFromStream, GdipSetCompositingQuality, GdipSetInterpolationMode,
+    GpBitmap, GpImage, InterpolationModeHighQualityBicubic, PointF,
 };
 
 const LM: i32 = 120; // left margin (8.1 has about this much)
@@ -32,12 +32,23 @@ const WHITE: u32 = 0x00FF_FFFF;
 /// Act::Model(n): the sort choice of the Apps view and the Start customization pane.
 const M_NAME: u16 = 1;
 const M_USED: u16 = 2;
-const M_PATTERN: u16 = 20; // + 0..7
-const M_BACKGROUND: u16 = 40; // + palette index
-const M_ACCENT: u16 = 60; // + palette index
-const M_DESKTOP_BG: u16 = 80;
-const M_PERSON_BACK: u16 = 81;
-const M_CUSTOM_PATTERN: u16 = 82;
+// Personalization commands live above the alphabet commands; act() handles them before the model's ordinary choices.
+const M_PATTERN: u16 = 30_000; // + stable pattern value; wholly above the alphabet commands
+const M_BACKGROUND: u16 = 20; // + palette index
+const M_ACCENT: u16 = 40; // + palette index
+const M_PAGE: u16 = 60; // + 1 patterns, 2 background, 3 accent
+const M_PERSON_BACK: u16 = 70;
+const M_PERSON_CLOSE: u16 = 71;
+const M_DESKTOP_BG: u16 = 72;
+const M_CUSTOM_PATTERN: u16 = 73;
+const M_IMPORT_DLL: u16 = 74;
+const M_CUSTOM_BACKGROUND: u16 = 75;
+const M_CUSTOM_ACCENT: u16 = 76;
+const M_COLOR_RED: u16 = 80;
+const M_COLOR_GREEN: u16 = 81;
+const M_COLOR_BLUE: u16 = 82;
+const M_COLOR_APPLY: u16 = 83;
+const M_COLOR_CANCEL: u16 = 84;
 
 const LAUNCH_MS: u64 = 460;
 
@@ -50,6 +61,16 @@ struct ItemLaunch {
     size: TileSize,
     began: u64,
     bitmap: isize,
+}
+
+struct ResourceBitmap {
+    source: u16,
+    background: u32,
+    accent: u32,
+    tint: bool,
+    bitmap: isize,
+    w: i32,
+    h: i32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -142,23 +163,62 @@ thread_local! {
     static CUSTOM: Cell<(isize, i32, i32, u64, u64)> = const { Cell::new((0, 0, 0, 0, 0)) };
     static PERSON: Cell<i18n::style::Start81Personalization> = const { Cell::new(i18n::style::Start81Personalization::DEFAULT) };
     static PERSONALIZING: Cell<bool> = const { Cell::new(false) };
+    static PERSON_PAGE: Cell<u8> = const { Cell::new(0) }; // 0 Start, 1 patterns, 2 background, 3 accent, 4/5 custom RGB
+    static DLL: RefCell<Option<super::start81dll::Catalog>> = const { RefCell::new(None) };
+    static DLL_ATTEMPT: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
+    static DLL_READY: Cell<bool> = const { Cell::new(false) };
+    static DLL_ERROR: Cell<bool> = const { Cell::new(false) };
+    static RESOURCE_BITMAPS: RefCell<Vec<ResourceBitmap>> = const { RefCell::new(Vec::new()) };
+    static COLOR_WORK: Cell<u32> = const { Cell::new(0) }; // embedded RGB editor: uncommitted color and its active slider
+    static COLOR_DRAG: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
 pub(super) fn personalizing() -> bool {
     PERSONALIZING.get()
 }
 
+/// True only for commands the open pane actually paints. Imported pattern IDs reach 64200 and overlap the shared core's
+/// user/group actions, so Start asks this before dispatching any core action while personalization is visible.
+pub(super) fn owns(n: u16) -> bool {
+    if !personalizing() {
+        return false;
+    }
+    (M_PAGE + 1..=M_PAGE + 3).contains(&n)
+        || matches!(n, M_PERSON_BACK | M_PERSON_CLOSE | M_CUSTOM_PATTERN | M_IMPORT_DLL | M_CUSTOM_BACKGROUND | M_CUSTOM_ACCENT
+            | M_COLOR_RED | M_COLOR_GREEN | M_COLOR_BLUE | M_COLOR_APPLY | M_COLOR_CANCEL)
+        || personalization_choice(PERSON.get(), n).is_some()
+}
+
+pub(super) fn close_personalization() {
+    PERSONALIZING.set(false);
+    PERSON_PAGE.set(0);
+    COLOR_DRAG.set(None);
+}
+
 pub(super) fn personalize() {
     clear_item_launch();
     set_power_open(false);
     PERSONALIZING.set(true);
+    PERSON_PAGE.set(0);
+    COLOR_DRAG.set(None);
     PERSON.set(i18n::style::start81_personalization());
     clear_custom();
     BG_KEY.set(None);
 }
 
 pub(super) fn escape() -> bool {
-    PERSONALIZING.replace(false)
+    if !PERSONALIZING.get() {
+        return false;
+    }
+    if custom_color_page().is_some() {
+        leave_custom_color();
+    } else if PERSON_PAGE.get() != 0 {
+        PERSON_PAGE.set(0);
+        scroll_to(1, 0);
+    } else {
+        close_personalization();
+    }
+    true
 }
 
 pub(super) fn accent() -> u32 {
@@ -178,6 +238,137 @@ fn custom_pattern_path() -> Option<std::path::PathBuf> {
     custom_pattern_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(Into::into)
 }
 
+fn pattern_dll_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("start81-pattern-dll.txt"))
+}
+
+fn conventional_pattern_dll() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").map(|p| std::path::PathBuf::from(p).join("WinRust").join("imageres.dll"))
+}
+
+fn pattern_dll_path() -> Option<std::path::PathBuf> {
+    let imported = pattern_dll_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(Into::into);
+    imported.or_else(|| conventional_pattern_dll().filter(|path| path.is_file()))
+}
+
+fn clear_resource_bitmaps() {
+    for old in RESOURCE_BITMAPS.take() {
+        if old.bitmap != 0 { unsafe { DeleteObject(old.bitmap as _) }; }
+    }
+}
+
+fn clear_dll() {
+    clear_resource_bitmaps();
+    DLL.take();
+    DLL_ATTEMPT.take();
+    DLL_READY.set(false);
+    DLL_ERROR.set(false);
+}
+
+/// Reopens the catalog only on the first use after Start opens (or after the picker explicitly replaces it). A failed
+/// attempt is cached too, so a missing DLL cannot make every Start repaint perform file and PE-resource work.
+fn sync_dll() {
+    if DLL_READY.replace(true) {
+        return;
+    }
+    let wanted = pattern_dll_path();
+    clear_resource_bitmaps();
+    DLL.take();
+    DLL_ATTEMPT.set(wanted.clone());
+    if let Some(path) = wanted {
+        DLL.set(unsafe { super::start81dll::Catalog::open(&path) });
+        DLL_ERROR.set(DLL.with_borrow(|d| d.as_ref().is_none_or(|catalog| catalog.preview_ids(sc(100)).is_empty())));
+    }
+}
+
+fn dll_patterns() -> Vec<u16> {
+    sync_dll();
+    DLL.with_borrow(|dll| dll.as_ref().map_or_else(Vec::new, |d| d.preview_ids(sc(100)).iter().filter_map(|id| imported_pattern(*id)).collect()))
+}
+
+fn dll_resource_id(pattern: u16) -> Option<u16> {
+    let id = imported_id(pattern)?;
+    sync_dll();
+    DLL.with_borrow(|dll| dll.as_ref()?.resources.iter().any(|r| r.id == id).then_some(id))
+}
+
+fn dll_resource_source(pattern: u16, full: bool) -> Option<u16> {
+    let preview = imported_id(pattern)?;
+    sync_dll();
+    DLL.with_borrow(|dll| {
+        let catalog = dll.as_ref()?;
+        if full {
+            catalog.full_id(preview, sc(100))
+        } else {
+            catalog.resources.iter().any(|r| r.id == preview && (r.width, r.height) == (102, 102)).then_some(preview)
+        }
+    })
+}
+
+fn dll_resource_bytes(source: u16) -> Option<Vec<u8>> {
+    sync_dll();
+    DLL.with_borrow(|dll| dll.as_ref()?.bytes_id(source))
+}
+
+fn dll_is_embedded(source: u16) -> bool {
+    DLL.with_borrow(|dll| dll.as_ref().is_some_and(|d| d.is_embedded(source)))
+}
+
+fn dll_parts_81(pattern: u16) -> Vec<super::start81dll::Part> {
+    let Some(preview) = imported_id(pattern).filter(|id| (20_002..=22_101).contains(id)) else { return Vec::new() };
+    sync_dll();
+    DLL.with_borrow(|dll| dll.as_ref().map_or_else(Vec::new, |d| d.parts_81(preview)))
+}
+
+fn dll_import_failed() -> bool {
+    sync_dll();
+    DLL_ERROR.get()
+}
+
+/// Persist a stable resource identity, not an enumeration index. Both supported ID ranges fit without collisions.
+fn imported_pattern(id: u16) -> Option<u16> {
+    match id {
+        10_000..=11_999 => Some(30_000 + (id - 10_000)),
+        20_000..=22_200 => Some(32_000 + (id - 20_000)),
+        _ => None,
+    }
+}
+
+fn imported_id(pattern: u16) -> Option<u16> {
+    match pattern {
+        30_000..=31_999 => Some(10_000 + (pattern - 30_000)),
+        32_000..=34_200 => Some(20_000 + (pattern - 32_000)),
+        _ => None,
+    }
+}
+
+fn choose_pattern_dll() {
+    use winrust_common::pick::Picked;
+    let title = t!("Импорт орнаментов из DLL", "Import patterns from a DLL", ja: "DLL からパターンを読み込む", pt: "Importar padrões de uma DLL", zh: "从 DLL 导入图案");
+    if let Picked::File(path) = winrust_common::pick::open_file(super::FH.get(), title, &[("Windows resource DLL", "*.dll")]) {
+        // Validate before saving: a random DLL with no Start-pattern PNGs must not replace a working selection.
+        let Some(catalog) = (unsafe { super::start81dll::Catalog::open(&path) }) else {
+            DLL_ERROR.set(true);
+            return;
+        };
+        let Some(first) = catalog.preview_ids(sc(100)).first().copied() else {
+            DLL_ERROR.set(true);
+            return;
+        };
+        if let Some(f) = pattern_dll_file() {
+            if let Some(parent) = f.parent() { let _ = std::fs::create_dir_all(parent); }
+            if std::fs::write(f, path.to_string_lossy().as_bytes()).is_ok() {
+                DLL.set(Some(catalog));
+                DLL_ATTEMPT.set(Some(path));
+                DLL_READY.set(true);
+                DLL_ERROR.set(false);
+                clear_resource_bitmaps();
+                update_personalization(|p| p.pattern = imported_pattern(first).unwrap_or(0));
+            }
+        }
+    }
+}
+
 fn clear_custom() {
     let old = CUSTOM.replace((0, 0, 0, 0, 0));
     if old.0 != 0 {
@@ -191,6 +382,7 @@ fn update_personalization(update: impl FnOnce(&mut i18n::style::Start81Personali
     PERSON.set(p);
     i18n::style::set_start81_personalization(p);
     clear_custom();
+    clear_resource_bitmaps();
     BG_KEY.set(None);
     drop_see_composed();
     BUSY.set(true);
@@ -208,6 +400,83 @@ fn choose_custom_pattern() {
             }
         }
     }
+}
+
+/// The custom editor is a page inside personalization (4 background, 5 accent), never a modal desktop window. This is
+/// important on RT: a separate dialog can take activation and make Start close its pane before a color is chosen.
+fn custom_color_page() -> Option<bool> {
+    match PERSON_PAGE.get() {
+        4 => Some(false),
+        5 => Some(true),
+        _ => None,
+    }
+}
+
+fn choose_custom_color(accent: bool) {
+    COLOR_WORK.set(if accent { PERSON.get().accent } else { PERSON.get().background });
+    COLOR_DRAG.set(None);
+    PERSON_PAGE.set(if accent { 5 } else { 4 });
+    BUSY.set(true);
+}
+
+fn leave_custom_color() {
+    if let Some(accent) = custom_color_page() {
+        PERSON_PAGE.set(if accent { 3 } else { 2 });
+        COLOR_DRAG.set(None);
+    }
+}
+
+fn channel_action(channel: u8) -> u16 {
+    M_COLOR_RED + channel as u16
+}
+
+fn color_with_channel(color: u32, channel: u8, value: u8) -> u32 {
+    match channel {
+        0 => (color & 0x00FF_FF00) | value as u32,
+        1 => (color & 0x00FF_00FF) | (value as u32) << 8,
+        _ => (color & 0x0000_FFFF) | (value as u32) << 16,
+    }
+}
+
+fn color_at(rc: RECT, x: i32, color: u32, channel: u8) -> u32 {
+    let value = ((x - rc.left).clamp(0, (rc.right - rc.left - 1).max(0)) * 255 / (rc.right - rc.left - 1).max(1)) as u8;
+    color_with_channel(color, channel, value)
+}
+
+fn color_move(channel: u8, rc: RECT, x: i32) {
+    COLOR_WORK.set(color_at(rc, x, COLOR_WORK.get(), channel));
+    BUSY.set(true);
+}
+
+/// Start press/drag/release forwards these while a slider is captured. Looking up the channel's original rect (rather
+/// than the rect under the pointer) lets a drag continue beyond either end of the track, clamped to 0..255.
+pub(super) fn color_press(x: i32, y: i32) {
+    if custom_color_page().is_none() {
+        return;
+    }
+    if let Some((rc, Act::Model(action))) = super::start::hit(x, y)
+        && (M_COLOR_RED..=M_COLOR_BLUE).contains(&action)
+    {
+        let channel = (action - M_COLOR_RED) as u8;
+        COLOR_DRAG.set(Some(channel));
+        color_move(channel, rc, x);
+    }
+}
+
+pub(super) fn color_active() -> bool {
+    COLOR_DRAG.get().is_some()
+}
+
+pub(super) fn color_drag(x: i32, _y: i32) -> bool {
+    let Some(channel) = COLOR_DRAG.get() else { return false };
+    if let Some((rc, _)) = hit_rects().into_iter().find(|(_, action)| *action == Act::Model(channel_action(channel))) {
+        color_move(channel, rc, x);
+    }
+    true
+}
+
+pub(super) fn color_release() -> bool {
+    COLOR_DRAG.take().is_some()
 }
 
 #[allow(dead_code)]
@@ -538,23 +807,71 @@ fn custom_key(path: &std::path::Path, background: u32, accent: u32) -> u64 {
     h.finish()
 }
 
-/// Decode and recolor a custom pattern once. White becomes the accent, black the background, gray a proportional blend;
-/// alpha is composited over the background. Large sources shrink to at most 512 px on their long axis.
-unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) -> Option<(isize, i32, i32)> {
-    let mut img = null_mut();
-    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
-        return None;
+fn colorref_to_dib_pixel(c: u32) -> u32 {
+    0xFF00_0000 | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255)
+}
+
+/// Recolors a decoded image so full-screen tattoos follow the user's chosen `background` and `accent`.
+///
+/// - Alpha-carried art (8.1 RCDATA pieces): source coverage is the art weight. Opaque art becomes `accent`,
+///   transparent pixels become `background`, and edges blend once (no squared alpha darkening or black halos).
+/// - Opaque art on a solid source background (Windows 8 preset strips): the dominant source color maps to
+///   `background` and color distance from it maps detail toward `accent`. Preset-baked background RGB never leaks.
+fn recolor_pixels(px: &mut [u32], background: u32, accent: u32) {
+    if px.is_empty() {
+        return;
     }
+    let translucent = px.iter().filter(|p| (**p >> 24) < 240).count();
+    if translucent * 100 > px.len() {
+        for p in px.iter_mut() {
+            let alpha = (*p >> 24) as f32 / 255.0;
+            let color = mix(background, accent, alpha.clamp(0.0, 1.0));
+            *p = colorref_to_dib_pixel(color);
+        }
+        return;
+    }
+    // Dominant source background color from a quantized mode over a bounded sample.
+    let step = (px.len() / 4096).max(1);
+    let mut buckets: std::collections::HashMap<u32, (u32, u32, u32, u32)> = std::collections::HashMap::new();
+    for i in (0..px.len()).step_by(step) {
+        let (r, g, b) = ((px[i] >> 16) & 255, (px[i] >> 8) & 255, px[i] & 255);
+        let key = (r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8);
+        let e = buckets.entry(key).or_insert((0, 0, 0, 0));
+        e.0 += r as u32;
+        e.1 += g as u32;
+        e.2 += b as u32;
+        e.3 += 1;
+    }
+    let (_, (sr, sg, sb, n)) = buckets.into_iter().max_by_key(|(_, v)| v.3).unwrap();
+    let bg_rgb = ((sr / n) as f32, (sg / n) as f32, (sb / n) as f32);
+    let dist = |p: u32| {
+        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+        let (dr, dg, db) = (r as f32 - bg_rgb.0, g as f32 - bg_rgb.1, b as f32 - bg_rgb.2);
+        (dr * dr + dg * dg + db * db).sqrt()
+    };
+    let mut dmax: f32 = 1.0;
+    for i in (0..px.len()).step_by(step) {
+        dmax = dmax.max(dist(px[i]));
+    }
+    for p in px.iter_mut() {
+        let w = (dist(*p) / dmax).clamp(0.0, 1.0);
+        let color = mix(background, accent, w);
+        *p = colorref_to_dib_pixel(color);
+    }
+}
+
+/// Decodes an already loaded GDI+ image. With `tint`, the resource is recolored to `background`/`accent`;
+/// without it the resource's authored RGB is preserved (picker thumbnails). The caller owns `img`.
+unsafe fn decode_image(img: *mut GpImage, background: u32, accent: u32, max_long: u32, tint: bool) -> Option<(isize, i32, i32)> {
     let (mut iw, mut ih) = (0u32, 0u32);
     GdipGetImageWidth(img, &mut iw);
     GdipGetImageHeight(img, &mut ih);
     if iw == 0 || ih == 0 {
-        GdipDisposeImage(img);
         return None;
     }
     let long = iw.max(ih);
-    let (w, h) = if long > 512 {
-        (((iw as u64 * 512) / long as u64).max(1) as i32, ((ih as u64 * 512) / long as u64).max(1) as i32)
+    let (w, h) = if long > max_long {
+        (((iw as u64 * max_long as u64) / long as u64).max(1) as i32, ((ih as u64 * max_long as u64) / long as u64).max(1) as i32)
     } else {
         (iw as i32, ih as i32)
     };
@@ -564,13 +881,11 @@ unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) ->
     let dib = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if dib.is_null() || bits.is_null() {
         if !dib.is_null() { DeleteObject(dib as _); }
-        GdipDisposeImage(img);
         return None;
     }
     let dc = CreateCompatibleDC(null_mut());
     if dc.is_null() {
         DeleteObject(dib as _);
-        GdipDisposeImage(img);
         return None;
     }
     let old = SelectObject(dc, dib as _);
@@ -584,20 +899,74 @@ unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) ->
     }
     SelectObject(dc, old);
     DeleteDC(dc);
-    GdipDisposeImage(img);
     if !ok {
         DeleteObject(dib as _);
         return None;
     }
     let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-    for p in px {
-        let alpha = (*p >> 24) as f32 / 255.0;
-        let luminance = (((*p >> 16) & 255) as u32 * 77 + ((*p >> 8) & 255) as u32 * 150 + (*p & 255) as u32 * 29) as f32 / (255.0 * 256.0);
-        let color = mix(background, mix(background, accent, luminance), alpha);
-        // DIB pixels are little-endian AARRGGBB; theme colors are COLORREF (0x00BBGGRR).
-        *p = 0xFF00_0000 | (color & 255) << 16 | (color & 0xFF00) | (color >> 16 & 255);
+    if tint {
+        recolor_pixels(px, background, accent);
+    } else {
+        for p in px {
+            // GDI+ already decoded the source's exact BGRA. BitBlt consumes an opaque DIB, so retain RGB.
+            *p = 0xFF00_0000 | (*p & 0x00FF_FFFF);
+        }
     }
     Some((dib as isize, w, h))
+}
+
+/// Decode and recolor a custom pattern once. White becomes the accent, black the background, gray a proportional blend;
+/// alpha is composited over the background. Large sources shrink to at most 512 px on their long axis.
+unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) -> Option<(isize, i32, i32)> {
+    let mut img = null_mut();
+    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
+        return None;
+    }
+    let out = decode_image(img, background, accent, 512, true);
+    GdipDisposeImage(img);
+    out
+}
+
+unsafe fn release_com(object: *mut c_void) {
+    if !object.is_null() {
+        let vtable = *(object as *mut *mut *mut c_void);
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vtable.add(2));
+        release(object);
+    }
+}
+
+/// GDI+ accepts an IStream for a resource PNG; CreateStreamOnHGlobal keeps this independent of a temporary file.
+unsafe fn decode_resource(bytes: &[u8], background: u32, accent: u32, authored_colors: bool) -> Option<(isize, i32, i32)> {
+    use windows_sys::Win32::System::{
+        Com::StructuredStorage::CreateStreamOnHGlobal,
+        Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+    };
+    use windows_sys::Win32::Foundation::GlobalFree;
+    if bytes.is_empty() {
+        return None;
+    }
+    let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if memory.is_null() {
+        return None;
+    }
+    let dest = GlobalLock(memory);
+    if dest.is_null() {
+        GlobalFree(memory);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest as *mut u8, bytes.len());
+    GlobalUnlock(memory);
+    let mut stream = null_mut();
+    if CreateStreamOnHGlobal(memory, 1, &mut stream) < 0 || stream.is_null() {
+        GlobalFree(memory);
+        return None;
+    }
+    let mut img = null_mut();
+    let loaded = GdipLoadImageFromStream(stream, &mut img) == 0 && !img.is_null();
+    let out = if loaded { decode_image(img, background, accent, 4096, !authored_colors) } else { None };
+    if !img.is_null() { GdipDisposeImage(img); }
+    release_com(stream); // also releases the HGLOBAL
+    out
 }
 
 /// The cached custom bitmap for the current file and two theme colors. A changed file is noticed within one second.
@@ -624,10 +993,11 @@ unsafe fn custom_bitmap(background: u32, accent: u32) -> (isize, i32, i32) {
     (now.0, now.1, now.2)
 }
 
-unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
-    let (bmp, w, h) = custom_bitmap(background, accent);
+/// Tiles a bitmap in Start's coordinate system. Taking the source phase from the destination coordinates is important:
+/// a thumbnail at (x, y) must show the same crop as that part of the full screen, not restart the texture at its own top left.
+unsafe fn paint_tiled(dc: HDC, area: RECT, bmp: isize, w: i32, h: i32) {
     if bmp == 0 || w <= 0 || h <= 0 {
-        return; // a missing / invalid custom file leaves the plain background, never a black bitmap
+        return; // a missing / invalid source leaves the plain background, never a black bitmap
     }
     let src = CreateCompatibleDC(dc);
     if src.is_null() {
@@ -638,27 +1008,181 @@ unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
     IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
     let mut y = area.top;
     while y < area.bottom {
+        let sy = y.rem_euclid(h);
+        let ch = (h - sy).min(area.bottom - y);
         let mut x = area.left;
         while x < area.right {
-            BitBlt(dc, x, y, w.min(area.right - x), h.min(area.bottom - y), src, 0, 0, SRCCOPY);
-            x += w;
+            let sx = x.rem_euclid(w);
+            let cw = (w - sx).min(area.right - x);
+            BitBlt(dc, x, y, cw, ch, src, sx, sy, SRCCOPY);
+            x += cw;
         }
-        y += h;
+        y += ch;
     }
     RestoreDC(dc, saved);
     SelectObject(src, old);
     DeleteDC(src);
 }
 
-/// The selectable Start ornaments are procedural, so their background and accent can be recolored independently and no
-/// bitmap assets are tied to one palette. The same routine paints the full screen and the customization thumbnails.
-/// Pattern 8 is the user's own image, recolored and tiled by `paint_custom`.
-unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u8, background: u32, accent: u32) {
+unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
+    let (bmp, w, h) = custom_bitmap(background, accent);
+    paint_tiled(dc, area, bmp, w, h);
+}
+
+/// Imported thumbnails and large variants are decoded on demand and bounded to 32 DIBs. The cache key is the actual or
+/// stable embedded source ID, so a 102px picker preview can never be reused as full Start artwork (or vice versa).
+unsafe fn source_bitmap(source: u16, background: u32, accent: u32, tint: bool) -> (isize, i32, i32) {
+    if let Some(found) = RESOURCE_BITMAPS.with_borrow(|cache| cache.iter().find(|b| b.source == source && b.background == background && b.accent == accent && b.tint == tint).map(|b| (b.bitmap, b.w, b.h))) {
+        return found;
+    }
+    // Full-screen artwork follows the selected background/accent. Picker thumbnails keep authored colors so motifs
+    // stay recognizable in the grid; 8.1 embedded pieces always carry alpha and are recolored for full-screen use.
+    let decoded = if source == 0 { None } else { dll_resource_bytes(source).and_then(|bytes| unsafe { decode_resource(&bytes, background, accent, !tint) }) };
+    let (bitmap, w, h) = decoded.unwrap_or((0, 0, 0));
+    RESOURCE_BITMAPS.with_borrow_mut(|cache| {
+        if cache.len() >= 32 {
+            let old = cache.remove(0);
+            if old.bitmap != 0 { DeleteObject(old.bitmap as _); }
+        }
+        cache.push(ResourceBitmap { source, background, accent, tint, bitmap, w, h });
+    });
+    (bitmap, w, h)
+}
+
+unsafe fn resource_bitmap(pattern: u16, background: u32, accent: u32, full: bool) -> (u16, isize, i32, i32) {
+    let source = dll_resource_source(pattern, full).unwrap_or(0);
+    let (bitmap, w, h) = source_bitmap(source, background, accent, full || dll_is_embedded(source));
+    (source, bitmap, w, h)
+}
+
+unsafe fn paint_cover(dc: HDC, area: RECT, bmp: isize, w: i32, h: i32) {
+    if bmp == 0 || w <= 0 || h <= 0 { return; }
+    let src = CreateCompatibleDC(dc);
+    if src.is_null() { return; }
+    let old = SelectObject(src, bmp as _);
+    let (sx, sy, sw, sh) = cover_crop(w, h, area.right - area.left, area.bottom - area.top);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    SetStretchBltMode(dc, STRETCH_HALFTONE);
+    StretchBlt(dc, area.left, area.top, area.right - area.left, area.bottom - area.top, src, sx, sy, sw, sh, SRCCOPY);
+    RestoreDC(dc, saved);
+    SelectObject(src, old);
+    DeleteDC(src);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EdgeBands {
+    width: i32,
+    first_y: i32,
+    second_y: i32,
+    first_h: i32,
+    second_h: i32,
+}
+
+/// Native uniform scale (DPI-specific asset is already chosen by `full_id`), enlarged only enough to span the screen
+/// width without distorting aspect.
+fn artwork_size(w: i32, h: i32, min_width: i32) -> (i32, i32) {
+    if w <= 0 || h <= 0 {
+        return (0, 0);
+    }
+    let width = w.max(min_width);
+    (width, (h as i64 * width as i64 / w as i64) as i32)
+}
+
+/// Verified against a real Windows 8 Start screenshot (`11801` on 1440x900): Windows draws the strip's top half at
+/// native scale anchored to the top of the screen and its bottom half anchored to the bottom, with plain background
+/// between them. Anchoring at the edges (never centering a joined stack) leaves no empty gap above the artwork.
+fn edge_bands(area: RECT, w: i32, h: i32) -> EdgeBands {
+    let (width, height) = artwork_size(w, h, area.right - area.left);
+    let first_h = ((h / 2) as i64 * height as i64 / h.max(1) as i64) as i32;
+    let second_h = height - first_h;
+    EdgeBands { width, first_y: area.top, second_y: area.bottom - second_h, first_h, second_h }
+}
+
+/// Place an 8.1 part relative to its own screen edge: `offset` (already scaled) is measured inward from `area.top` for
+/// top parts and from `area.bottom` (to the part's bottom edge) for bottom parts. Never centered as a joined stack.
+fn band_part_y(area: RECT, top: bool, offset: i32, height: i32) -> i32 {
+    if top { area.top + offset } else { area.bottom - offset - height }
+}
+
+unsafe fn paint_bands(dc: HDC, area: RECT, bmp: isize, w: i32, h: i32, background: u32) {
+    fill(dc, area, background, 0);
+    if bmp == 0 || w <= 0 || h < 2 { return; }
+    let src = CreateCompatibleDC(dc);
+    if src.is_null() { return; }
+    let old = SelectObject(src, bmp as _);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    let bands = edge_bands(area, w, h);
+    let scroll = scroll_area(0, RECT { left: area.left, top: sc(HEAD), right: area.right, bottom: area.bottom }, true);
+    let pan = if i18n::style::reduce_motion() { 0 } else { scroll / 4 };
+    let x = area.left - pan.clamp(0, (bands.width - (area.right - area.left)).max(0));
+    SetStretchBltMode(dc, STRETCH_HALFTONE);
+    StretchBlt(dc, x, bands.first_y, bands.width, bands.first_h, src, 0, 0, w, h / 2, SRCCOPY);
+    StretchBlt(dc, x, bands.second_y, bands.width, bands.second_h, src, 0, h / 2, w, h - h / 2, SRCCOPY);
+    RestoreDC(dc, saved);
+    SelectObject(src, old);
+    DeleteDC(src);
+}
+
+unsafe fn paint_parts_81(dc: HDC, area: RECT, pattern: u16, background: u32, accent: u32) {
+    let parts = dll_parts_81(pattern);
+    if parts.is_empty() { return; }
+    fill(dc, area, background, 0);
+    let scroll = scroll_area(0, RECT { left: area.left, top: sc(HEAD), right: area.right, bottom: area.bottom }, true);
+    let pan = if i18n::style::reduce_motion() { 0 } else { scroll / 4 };
+    // Parts come from the 100%-scale container; scale uniformly with DPI (sc(100) is 150 at 150% DPI).
+    let scale = |v: i32| ((v as i64 * sc(100) as i64) / 100) as i32;
+    let pan = pan.clamp(0, (scale(2000) - (area.right - area.left)).max(0));
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    SetStretchBltMode(dc, STRETCH_HALFTONE);
+    for part in &parts {
+        let (bmp, w, h) = source_bitmap(part.id, background, accent, true);
+        if bmp == 0 || w <= 0 || h <= 0 || part.sy < 0 || part.sy >= h { continue; }
+        let sh = part.height.min(h - part.sy).max(1);
+        let dw = scale(w).max(1);
+        let dh = (sh as i64 * dw as i64 / w as i64).max(1) as i32;
+        let offset = scale(part.offset);
+        let x = area.left + scale(part.x) - pan;
+        let y = band_part_y(area, part.top, offset, dh);
+        let src = CreateCompatibleDC(dc);
+        if src.is_null() { continue; }
+        let old = SelectObject(src, bmp as _);
+        StretchBlt(dc, x, y, dw, dh, src, 0, part.sy, w, sh, SRCCOPY);
+        SelectObject(src, old);
+        DeleteDC(src);
+    }
+    RestoreDC(dc, saved);
+}
+
+unsafe fn paint_resource(dc: HDC, area: RECT, pattern: u16, background: u32, accent: u32) {
+    let full = area.right - area.left > sc(300) && area.bottom - area.top > sc(200);
+    if full && imported_id(pattern).is_some_and(|id| (20_002..=22_101).contains(&id)) {
+        paint_parts_81(dc, area, pattern, background, accent);
+        return;
+    }
+    let (_source, bmp, w, h) = resource_bitmap(pattern, background, accent, full);
+    if full {
+        paint_bands(dc, area, bmp, w, h, background);
+    } else {
+        paint_cover(dc, area, bmp, w, h);
+    }
+}
+
+/// The selectable Start ornaments are original procedural work, so their background and accent can be recolored
+/// independently and no Microsoft bitmap assets are tied to the MIT package. The same routine paints the full screen and
+/// thumbnails. Pattern 8 is the user's own image; 30000 and above encode a stable ID in the optional user-supplied DLL.
+unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u16, background: u32, accent: u32) {
     if pattern == 0 || area.right <= area.left || area.bottom <= area.top {
         return;
     }
     if pattern == 8 {
         paint_custom(dc, area, background, accent);
+        return;
+    }
+    if imported_id(pattern).is_some() {
+        paint_resource(dc, area, pattern, background, accent);
         return;
     }
     let saved = SaveDC(dc);
@@ -668,7 +1192,7 @@ unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u8, background: u32, acce
     let old_pen = SelectObject(dc, pen as _);
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
     let h = area.bottom - area.top;
-    let step = sc(96).max(24);
+    let step = if (9..=16).contains(&pattern) { sc(48).max(24) } else { sc(96).max(24) };
     let line = |x0: i32, y0: i32, x1: i32, y1: i32| {
         MoveToEx(dc, x0, y0, null_mut());
         LineTo(dc, x1, y1);
@@ -751,6 +1275,132 @@ unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u8, background: u32, acce
                     x += step;
                 }
                 y += step * 2 / 3;
+            }
+        }
+        // Original Windows 8-inspired geometry: broad arcs, circuit traces, chevrons, grids, triangles, crosses,
+        // petals and stepped blocks. These are deliberately not traced or extracted Microsoft bitmaps.
+        9 => {
+            let mut y = area.top - step;
+            let mut row = 0;
+            while y < area.bottom + step {
+                let mut x = area.left - step;
+                while x < area.right + step {
+                    let d = step;
+                    if row % 2 == 0 {
+                        Arc(dc, x, y, x + d, y + d, x + step / 2, y, x, y + step / 2);
+                    } else {
+                        Arc(dc, x, y, x + d, y + d, x + step / 2, y + d, x + d, y + step / 2);
+                    }
+                    x += step;
+                }
+                y += step;
+                row += 1;
+            }
+        }
+        10 => {
+            let mut y = area.top;
+            let mut row = 0;
+            while y < area.bottom + step {
+                let mut x = area.left - step;
+                while x < area.right + step {
+                    let mid = x + step / 2;
+                    line(x, y + step / 3, mid, y + step / 3);
+                    LineTo(dc, mid, y + step * 2 / 3);
+                    LineTo(dc, x + step, y + step * 2 / 3);
+                    Rectangle(dc, mid - sc(4), y + step / 3 - sc(4), mid + sc(4), y + step / 3 + sc(4));
+                    if row % 2 != 0 { line(mid, y, mid, y + step / 3); }
+                    x += step;
+                }
+                y += step;
+                row += 1;
+            }
+        }
+        11 => {
+            let mut y = area.top;
+            while y < area.bottom + step {
+                let mut x = area.left - step;
+                while x < area.right + step {
+                    line(x, y, x + step / 2, y + step / 2);
+                    LineTo(dc, x, y + step);
+                    x += step * 2 / 3;
+                }
+                y += step;
+            }
+        }
+        12 => {
+            let mut x = area.left;
+            while x < area.right + step {
+                line(x, area.top, x, area.bottom);
+                x += step / 2;
+            }
+            let mut y = area.top;
+            while y < area.bottom + step {
+                line(area.left, y, area.right, y);
+                y += step / 2;
+            }
+        }
+        13 => {
+            let mut y = area.top;
+            let mut row = 0;
+            while y < area.bottom + step {
+                let mut x = area.left - step;
+                while x < area.right + step {
+                    if row % 2 == 0 {
+                        line(x + step / 2, y, x + step, y + step * 2 / 3);
+                        LineTo(dc, x, y + step * 2 / 3);
+                        LineTo(dc, x + step / 2, y);
+                    } else {
+                        line(x, y, x + step, y);
+                        LineTo(dc, x + step / 2, y + step * 2 / 3);
+                        LineTo(dc, x, y);
+                    }
+                    x += step;
+                }
+                y += step * 2 / 3;
+                row += 1;
+            }
+        }
+        14 => {
+            let mut y = area.top + step / 2;
+            while y < area.bottom + step {
+                let mut x = area.left + step / 2;
+                while x < area.right + step {
+                    let d = step / 4;
+                    line(x - d, y, x + d, y);
+                    line(x, y - d, x, y + d);
+                    x += step;
+                }
+                y += step;
+            }
+        }
+        15 => {
+            let mut y = area.top + step;
+            while y < area.bottom + step {
+                let mut x = area.left + step;
+                while x < area.right + step {
+                    let d = step / 4;
+                    for (px, py) in [(x, y - d), (x + d, y), (x, y + d), (x - d, y)] {
+                        Ellipse(dc, px - d / 2, py - d / 2, px + d / 2, py + d / 2);
+                    }
+                    Ellipse(dc, x - d / 3, y - d / 3, x + d / 3, y + d / 3);
+                    x += step * 2;
+                }
+                y += step * 2;
+            }
+        }
+        16 => {
+            let mut y = area.top;
+            let mut row = 0;
+            while y < area.bottom + step {
+                let mut x = area.left - step;
+                while x < area.right + step {
+                    let off = (row % 2) * step / 3;
+                    Rectangle(dc, x + off, y, x + off + step * 2 / 3, y + step / 3);
+                    Rectangle(dc, x + off + step / 3, y + step / 3, x + off + step, y + step * 2 / 3);
+                    x += step;
+                }
+                y += step * 2 / 3;
+                row += 1;
             }
         }
         _ => {}
@@ -986,15 +1636,31 @@ struct Placed {
     list: u8,
     i: usize,
     size: TileSize,
+    group: usize, // pinned group; usize::MAX for the automatic Most used group
+}
+
+struct Caption {
+    x: i32,
+    w: i32,
+    group: Option<usize>, // Some: clickable / renameable pinned group; None: an automatic caption
+    title: String,
+}
+
+#[derive(Clone, Copy)]
+struct GroupRegion {
+    x: i32,
+    w: i32,
+    group: usize,
 }
 
 /// The home layout, kept between paints: rebuilt only when its inputs change (see `paint`).
 #[derive(Default)]
 struct HomeLay {
-    key: (i32, i32, i32, i32, u64),
+    key: (i32, i32, i32, i32, u64, u32, u32),
     items: Vec<(u8, usize, TileSize)>, // the tiles in group order, with the sizes they were laid out with
     placed: Vec<Placed>,               // sorted column by column: the order of the focus list
-    caps: Vec<(i32, i32, u8)>,         // group captions: x, width, 0 pinned / 1 most used
+    caps: Vec<Caption>,
+    groups: Vec<GroupRegion>,          // pinned groups, for snapping a lifted tile to a free cell
     end: i32,
     focus: Vec<Act>,
 }
@@ -1040,6 +1706,59 @@ fn home_items(d: &Data) -> (Vec<(u8, usize, TileSize)>, usize) {
     let used = d.used.iter().enumerate().filter(|(_, k)| !d.pinned.contains(k)).take(6);
     items.extend(used.filter_map(|(i, _)| d.item(LIST_USED, i).map(|a| (LIST_USED, i, tile_size(&Data::path_of(a))))));
     (items, n1)
+}
+
+fn occupy(occ: &mut Vec<u32>, col: i32, row: i32, w: i32, h: i32) {
+    while occ.len() < (col + w).max(0) as usize {
+        occ.push(0);
+    }
+    for x in col..col + w {
+        occ[x as usize] |= ((1u32 << h) - 1) << row;
+    }
+}
+
+fn first_free(occ: &[u32], rows: i32, w: i32, h: i32, small: bool) -> (i32, i32) {
+    for col in 0.. {
+        let row_step = if small { 1usize } else { 2 };
+        for row in (0..=(rows - h)).step_by(row_step) {
+            if free(occ, col, row, w, h) {
+                return (col, row);
+            }
+        }
+    }
+    unreachable!()
+}
+
+/// A pinned group's cells. Saved positions win; an ordinary group still uses the original compact packer. Missing or
+/// colliding saved cells fall back to the first genuinely free place, so resizing a tile cannot pile it on another one.
+fn place_group(d: &Data, items: &[(u8, usize, TileSize)], group: usize, rows: i32) -> (Vec<(i32, i32)>, i32) {
+    let sizes: Vec<TileSize> = items.iter().map(|item| item.2).collect();
+    let (automatic, _) = pack(&sizes, rows);
+    let mut out = vec![(0, 0); items.len()];
+    let mut occupied = Vec::new();
+    let mut settled = vec![false; items.len()];
+    for (k, item) in items.iter().enumerate() {
+        let Some(app) = d.item(item.0, item.1) else { continue };
+        let Some((saved_group, col, row)) = tile_position(&Data::path_of(app)) else { continue };
+        let (w, h) = item.2.cells();
+        if saved_group == group && col >= 0 && col <= 1024 && row >= 0 && row + h <= rows && free(&occupied, col, row, w, h) {
+            out[k] = (col, row);
+            occupy(&mut occupied, col, row, w, h);
+            settled[k] = true;
+        }
+    }
+    for (k, item) in items.iter().enumerate() {
+        if settled[k] {
+            continue;
+        }
+        let (w, h) = item.2.cells();
+        let auto = automatic[k];
+        let at = if free(&occupied, auto.0, auto.1, w, h) { auto } else { first_free(&occupied, rows, w, h, item.2 == TileSize::Small) };
+        out[k] = at;
+        occupy(&mut occupied, at.0, at.1, w, h);
+    }
+    let columns = items.iter().enumerate().map(|(k, item)| out[k].0 + item.2.cells().0).max().unwrap_or(0);
+    (out, columns)
 }
 
 /// Lays the Apps view (`by_used` false: A to Z with letter headings) or the results out in columns of `rows` rows.
@@ -1105,7 +1824,8 @@ const PERSON_COLORS: [u32; 16] = [
 /// background / accent choices directly testable.
 fn personalization_choice(mut p: i18n::style::Start81Personalization, n: u16) -> Option<i18n::style::Start81Personalization> {
     match n {
-        n if (M_PATTERN..=M_PATTERN + 7).contains(&n) => p.pattern = (n - M_PATTERN) as u8,
+        n if (M_PATTERN..=M_PATTERN + i18n::style::Start81Personalization::MAX_PATTERN).contains(&n) => p.pattern = n - M_PATTERN,
+        n if n >= M_PATTERN && imported_id(n - M_PATTERN).is_some() => p.pattern = n - M_PATTERN,
         n if (M_BACKGROUND..=M_BACKGROUND + 15).contains(&n) => p.background = PERSON_COLORS[(n - M_BACKGROUND) as usize],
         n if (M_ACCENT..=M_ACCENT + 15).contains(&n) => p.accent = PERSON_COLORS[(n - M_ACCENT) as usize],
         M_DESKTOP_BG => p.desktop = !p.desktop,
@@ -1114,15 +1834,197 @@ fn personalization_choice(mut p: i18n::style::Start81Personalization, n: u16) ->
     Some(p)
 }
 
-/// Windows 8.1's context-sensitive Settings pane. It covers the hits of the Start beneath it, but leaves that Start
-/// visible; every selection applies immediately and is persisted by act().
+fn pattern_label(pattern: u16) -> String {
+    match pattern {
+        0 => t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无"),
+        1 => "Lines",
+        2 => "Rings",
+        3 => "Diamonds",
+        4 => "Dots",
+        5 => "Waves",
+        6 => "Weave",
+        7 => "Corners",
+        8 => return t!("Своё изображение", "Custom image", ja: "カスタム画像", pt: "Imagem personalizada", zh: "自定义图像").into(),
+        9 => "Arcs",
+        10 => "Circuit",
+        11 => "Chevrons",
+        12 => "Grid",
+        13 => "Triangles",
+        14 => "Crosses",
+        15 => "Petals",
+        16 => "Blocks",
+        n if imported_id(n).is_some() => return dll_resource_id(n).map_or_else(|| "Pattern".into(), |id| format!("Pattern {id}")),
+        _ => "Pattern",
+    }.into()
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn paint_pattern_grid(
+    dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>, content: RECT,
+    inner: RECT, y: &mut i32, title: &str, patterns: &[u16], selected: i18n::style::Start81Personalization,
+) {
+    if *y + sc(28) >= content.top && *y < content.bottom {
+        SelectObject(dc, f.get(14, 600, false));
+        text(dc, title, RECT { left: inner.left, top: *y, right: inner.right, bottom: *y + sc(26) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+    }
+    *y += sc(32);
+    let gap = sc(8);
+    let thumb_w = ((inner.right - inner.left) - gap * 3) / 4;
+    let thumb_h = sc(70);
+    for (i, &pattern) in patterns.iter().enumerate() {
+        let (col, row) = (i as i32 % 4, i as i32 / 4);
+        let rect = RECT {
+            left: inner.left + col * (thumb_w + gap),
+            top: *y + row * (thumb_h + gap),
+            right: inner.left + col * (thumb_w + gap) + thumb_w,
+            bottom: *y + row * (thumb_h + gap) + thumb_h,
+        };
+        let action = Act::Model(M_PATTERN + pattern);
+        let fi = focus.len();
+        focus.push(action); // every entry stays in keyboard order, including those currently scrolled out
+        keep_in_view(cx, fi, rect, 1); // also when the focused entry is currently outside the clip
+        if rect.bottom < content.top || rect.top > content.bottom {
+            continue;
+        }
+        fill(dc, rect, selected.background, 0);
+        paint_ornament(dc, rect, pattern, selected.background, selected.accent);
+        if selected.pattern == pattern {
+            stroke_a(dc, rect, WHITE, 255, 0, (sc(3) as f32).max(2.0));
+        } else {
+            lit(dc, cx, action, HK + 510 + pattern as i32, rect, 0);
+        }
+        SelectObject(dc, f.get(11, 400, false));
+        text(dc, &pattern_label(pattern), RECT { left: rect.left + sc(5), top: rect.bottom - sc(20), right: rect.right - sc(4), bottom: rect.bottom - sc(3) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+        fring(dc, cx, fi, rect);
+        hits.push((rect, action));
+    }
+    *y += (patterns.len() as i32 + 3) / 4 * (thumb_h + gap) + sc(18);
+}
+
+unsafe fn text_block(dc: HDC, value: &str, mut rc: RECT, color: u32) {
+    SetTextColor(dc, color);
+    let value = wide(value);
+    DrawTextW(dc, value.as_ptr(), -1, &mut rc, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+}
+
+fn color_hex(color: u32) -> String {
+    let display = (color & 0xFF) << 16 | color & 0xFF00 | (color >> 16) & 0xFF;
+    format!("#{display:06X}")
+}
+
+/// The preview, 4x4 palette and Custom color button. Short viewports shrink the swatches just enough to keep all four
+/// rows and the button above the bottom margin; at the Surface's 720 logical pixels the original 88-unit cells stay.
+fn color_palette_layout(inner: RECT, height: i32) -> (RECT, i32, i32, i32, RECT) {
+    let preview = RECT { left: inner.left, top: sc(122), right: inner.right, bottom: sc(176) };
+    let gap = sc(8);
+    let full = ((inner.right - inner.left) - gap * 3) / 4;
+    let y0 = sc(194);
+    let button_top = height - sc(12) - sc(50);
+    let fit = (button_top - sc(12) - y0 - gap * 3) / 4;
+    let sw = full.min(fit).max(sc(28));
+    let y = y0 + 4 * (sw + gap) + sc(12);
+    let button = RECT { left: inner.left, top: y, right: inner.right, bottom: (y + sc(50)).min(height - sc(12)) };
+    (preview, y0, sw, gap, button)
+}
+
+#[derive(Clone, Copy)]
+struct ColorEditorLayout {
+    compact: bool,
+    preview: RECT,
+    tracks: [RECT; 3],
+    apply: RECT,
+    cancel: RECT,
+}
+
+/// Keep the editor usable at the Surface's 720-logical-pixel height. At 150% the original fixed 586-logical-pixel
+/// stack put Apply below the screen and Cancel over the blue track. Compact mode shortens the preview/rows and puts the
+/// two commands side by side above the bottom margin; the roomy 1080-pixel layout is unchanged.
+fn color_editor_layout(inner: RECT, height: i32) -> ColorEditorLayout {
+    let compact = height < sc(620);
+    let preview = RECT { left: inner.left, top: sc(122), right: inner.right, bottom: sc(if compact { 158 } else { 194 }) };
+    let first = sc(if compact { 176 } else { 222 });
+    let step = sc(if compact { 58 } else { 82 });
+    let (track_top, track_bottom) = if compact { (22, 42) } else { (30, 60) };
+    let tracks = std::array::from_fn(|row| {
+        let y = first + row as i32 * step;
+        RECT { left: inner.left + sc(38), top: y + sc(track_top), right: inner.right - sc(48), bottom: y + sc(track_bottom) }
+    });
+    let (apply, cancel) = if compact {
+        let gap = sc(10);
+        let width = (inner.right - inner.left - gap) / 2;
+        let top = height - sc(58);
+        let bottom = height - sc(12);
+        (
+            RECT { left: inner.left, top, right: inner.left + width, bottom },
+            RECT { left: inner.left + width + gap, top, right: inner.right, bottom },
+        )
+    } else {
+        let y = sc(482);
+        let apply = RECT { left: inner.left, top: y, right: inner.right, bottom: (y + sc(50)).min(height - sc(66)) };
+        let cancel = RECT { left: inner.left, top: apply.bottom + sc(10), right: inner.right, bottom: (apply.bottom + sc(54)).min(height - sc(12)) };
+        (apply, cancel)
+    };
+    ColorEditorLayout { compact, preview, tracks, apply, cancel }
+}
+
+/// RGB sliders inside the personalization page. The tracks themselves are hit targets; Start captures their drag and
+/// only Apply writes the working color to the persisted Start style.
+unsafe fn paint_color_editor(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>, inner: RECT) {
+    let color = COLOR_WORK.get();
+    let layout = color_editor_layout(inner, cx.h);
+    fill(dc, layout.preview, color, 0);
+    stroke_a(dc, layout.preview, WHITE, 110, 0, 1.0);
+    SelectObject(dc, f.get(16, 500, false));
+    text(dc, &color_hex(color), layout.preview, ink_on(color), DT_CENTER);
+
+    for ((label, channel), track) in [("R", 0u8), ("G", 1), ("B", 2)].into_iter().zip(layout.tracks) {
+        let value = (color >> (channel * 8)) as u8;
+        let (label_top, label_bottom) = if layout.compact { (22, 2) } else { (30, 2) };
+        let label_rc = |left, right| RECT { left, top: track.top - sc(label_top), right, bottom: track.top - sc(label_bottom) };
+        SelectObject(dc, f.get(15, 600, false));
+        text(dc, label, label_rc(inner.left, inner.left + sc(34)), WHITE, DT_LEFT);
+        text(dc, &value.to_string(), label_rc(inner.right - sc(42), inner.right), WHITE, DT_RIGHT);
+        let width = (track.right - track.left).max(1);
+        // Adjacent cells form one continuous gradient: no gaps and no external picker window.
+        for i in 0..32 {
+            let left = track.left + width * i / 32;
+            let right = track.left + width * (i + 1) / 32;
+            fill(dc, RECT { left, top: track.top, right, bottom: track.bottom }, color_with_channel(color, channel, (i * 255 / 31) as u8), 0);
+        }
+        stroke_a(dc, track, WHITE, 100, 0, 1.0);
+        let at = track.left + (width - 1) * value as i32 / 255;
+        fill(dc, RECT { left: at - sc(2), top: track.top - sc(3), right: at + sc(3), bottom: track.bottom + sc(3) }, WHITE, 0);
+        let action = Act::Model(channel_action(channel));
+        fring(dc, cx, focus.len(), track);
+        hits.push((track, action));
+        focus.push(action);
+    }
+
+    lit(dc, cx, Act::Model(M_COLOR_APPLY), HK + 880, layout.apply, sc(4));
+    SelectObject(dc, f.get(15, 500, false));
+    text(dc, t!("Применить", "Apply", ja: "適用", pt: "Aplicar", zh: "应用"), layout.apply, WHITE, DT_CENTER);
+    fring(dc, cx, focus.len(), layout.apply);
+    hits.push((layout.apply, Act::Model(M_COLOR_APPLY)));
+    focus.push(Act::Model(M_COLOR_APPLY));
+    lit(dc, cx, Act::Model(M_COLOR_CANCEL), HK + 881, layout.cancel, sc(4));
+    text(dc, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消"), layout.cancel, WHITE, DT_CENTER);
+    fring(dc, cx, focus.len(), layout.cancel);
+    hits.push((layout.cancel, Act::Model(M_COLOR_CANCEL)));
+    focus.push(Act::Model(M_COLOR_CANCEL));
+}
+
+/// Windows 8.1's context-sensitive Settings pane. Its root has three subpages; clicking the dimmed Start area outside
+/// the panel closes only personalization. Pattern content has its own vertical touch/mouse-wheel scrolling area.
+/// Only this pane's back button is overridden; Start's ordinary footer Home action never becomes a pane command.
 unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>) {
     hits.clear();
     focus.clear();
-    hits.push((RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, Act::Nop));
+    hits.push((RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, Act::Model(M_PERSON_CLOSE)));
     let p = PERSON.get();
+    let page = PERSON_PAGE.get();
     let panel_w = sc(420).min(cx.w);
     let panel = RECT { left: cx.w - panel_w, top: 0, right: cx.w, bottom: cx.h };
+    hits.push((panel, Act::Nop));
     if panel.left > 0 {
         fill_a(dc, RECT { left: 0, top: 0, right: panel.left, bottom: cx.h }, 0, 72, 0);
     }
@@ -1135,73 +2037,140 @@ unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT
     lit(dc, cx, Act::Model(M_PERSON_BACK), HK + 500, back, 0);
     SelectObject(dc, f.get(22, 400, true));
     text(dc, "\u{E76B}", back, WHITE, DT_CENTER);
+    fring(dc, cx, focus.len(), back);
     hits.push((back, Act::Model(M_PERSON_BACK)));
     focus.push(Act::Model(M_PERSON_BACK));
     SelectObject(dc, f.get(28, 300, false));
     text(dc, t!("Персонализация", "Personalize", ja: "個人設定", pt: "Personalizar", zh: "个性化"), RECT { left: back.right + sc(12), top: sc(20), right: inner.right, bottom: sc(62) }, WHITE, DT_LEFT);
-    SelectObject(dc, f.get(16, 400, false));
-    text(dc, t!("Начальный экран", "Start screen", ja: "スタート画面", pt: "Tela Inicial", zh: "“开始”屏幕"), RECT { left: inner.left, top: sc(76), right: inner.right, bottom: sc(108) }, mix(WHITE, p.background, 0.18), DT_LEFT);
-
-    let mut add = |rect: RECT, action: Act| {
-        hits.push((rect, action));
-        focus.push(action);
+    let subtitle = match page {
+        1 => t!("Орнаменты", "Patterns", ja: "パターン", pt: "Padrões", zh: "图案"),
+        2 => t!("Цвет фона", "Background color", ja: "背景色", pt: "Cor do plano de fundo", zh: "背景颜色"),
+        3 => t!("Акцентный цвет", "Accent color", ja: "アクセント カラー", pt: "Cor de destaque", zh: "强调色"),
+        4 => t!("Свой цвет фона", "Custom background color", ja: "カスタム背景色", pt: "Cor de fundo personalizada", zh: "自定义背景颜色"),
+        5 => t!("Свой акцентный цвет", "Custom accent color", ja: "カスタム アクセント色", pt: "Cor de destaque personalizada", zh: "自定义强调色"),
+        _ => t!("Начальный экран", "Start screen", ja: "スタート画面", pt: "Tela Inicial", zh: "“开始”屏幕"),
     };
-    let mut y = sc(122);
-    let gap = sc(8);
-    let thumb_w = ((inner.right - inner.left) - gap * 3) / 4;
-    let thumb_h = sc(66);
-    for i in 0..9u16 {
-        let (col, row) = (i as i32 % 4, i as i32 / 4);
-        let mut rect = RECT { left: inner.left + col * (thumb_w + gap), top: y + row * (thumb_h + gap), right: 0, bottom: 0 };
-        rect.right = rect.left + thumb_w;
-        rect.bottom = rect.top + thumb_h;
-        let action = if i == 8 { M_CUSTOM_PATTERN } else { M_PATTERN + i };
-        fill(dc, rect, p.background, 0);
-        paint_ornament(dc, rect, i as u8, p.background, p.accent);
-        if p.pattern == i as u8 {
-            stroke_a(dc, rect, WHITE, 255, 0, (sc(3) as f32).max(2.0));
-        } else {
-            lit(dc, cx, Act::Model(action), HK + 510 + i as i32, rect, 0);
-        }
-        SelectObject(dc, f.get(11, 400, false));
-        text(dc, if i == 0 { t!("Нет", "None", ja: "なし", pt: "Nenhum", zh: "无") } else if i == 8 { t!("Своё изображение…", "Custom image…", ja: "カスタム画像…", pt: "Imagem personalizada…", zh: "自定义图像…") } else { match i { 1 => "Lines", 2 => "Rings", 3 => "Diamonds", 4 => "Dots", 5 => "Waves", 6 => "Weave", _ => "Corners" } }, RECT { left: rect.left + sc(5), top: rect.bottom - sc(20), right: rect.right - sc(4), bottom: rect.bottom - sc(3) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
-        add(rect, Act::Model(action));
-    }
-    y += 3 * (thumb_h + gap) + sc(16);
+    SelectObject(dc, f.get(16, 400, false));
+    text(dc, subtitle, RECT { left: inner.left, top: sc(76), right: inner.right, bottom: sc(108) }, mix(WHITE, p.background, 0.18), DT_LEFT);
 
-    for (label, base, selected) in [
-        (t!("Цвет фона", "Background color", ja: "背景色", pt: "Cor do plano de fundo", zh: "背景颜色"), M_BACKGROUND, p.background),
-        (t!("Цвет плиток и орнамента", "Accent color", ja: "アクセント カラー", pt: "Cor de destaque", zh: "强调色"), M_ACCENT, p.accent),
-    ] {
-        SelectObject(dc, f.get(15, 400, false));
-        text(dc, label, RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(26) }, WHITE, DT_LEFT);
-        y += sc(32);
-        let sw = ((inner.right - inner.left) - sc(6) * 7) / 8;
+    if page == 0 {
+        let rows = [
+            (M_PAGE + 1, t!("Орнаменты", "Patterns", ja: "パターン", pt: "Padrões", zh: "图案"), t!("Стили 8.1 и 8, своё изображение или DLL", "Windows 8.1, Windows 8, custom image or DLL", ja: "8.1 / 8 スタイル、カスタム画像、DLL", pt: "Estilos 8.1 e 8, imagem personalizada ou DLL", zh: "Windows 8.1、Windows 8、自定义图像或 DLL")),
+            (M_PAGE + 2, t!("Цвет фона", "Background color", ja: "背景色", pt: "Cor do plano de fundo", zh: "背景颜色"), t!("Независимый цвет фона начального экрана", "Independent Start background", ja: "スタート画面の独立した背景色", pt: "Fundo independente da Tela Inicial", zh: "独立的“开始”屏幕背景色")),
+            (M_PAGE + 3, t!("Акцентный цвет", "Accent color", ja: "アクセント カラー", pt: "Cor de destaque", zh: "强调色"), t!("Плитки и орнамент, независимо от фона", "Tiles and pattern, independent of background", ja: "タイルとパターンの独立した色", pt: "Blocos e padrão, independentes do fundo", zh: "独立于背景的磁贴和图案颜色")),
+        ];
+        for (i, (command, title, detail)) in rows.iter().enumerate() {
+            let rc = RECT { left: inner.left, top: sc(122 + i as i32 * 78), right: inner.right, bottom: sc(122 + i as i32 * 78 + 66) };
+            let action = Act::Model(*command);
+            lit(dc, cx, action, HK + 600 + i as i32, rc, sc(4));
+            SelectObject(dc, f.get(17, 400, false));
+            text(dc, title, RECT { left: rc.left + sc(12), top: rc.top + sc(7), right: rc.right - sc(48), bottom: rc.top + sc(32) }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+            SelectObject(dc, f.get(12, 400, false));
+            text(dc, detail, RECT { left: rc.left + sc(12), top: rc.top + sc(34), right: rc.right - sc(48), bottom: rc.bottom - sc(5) }, mix(WHITE, p.background, 0.25), DT_LEFT | DT_END_ELLIPSIS);
+            if i > 0 {
+                let color = if i == 1 { p.background } else { p.accent };
+                let swatch = RECT { left: rc.right - sc(65), top: rc.top + sc(15), right: rc.right - sc(35), bottom: rc.top + sc(45) };
+                fill(dc, swatch, color, 0);
+                stroke_a(dc, swatch, WHITE, 90, 0, 1.0);
+            }
+            SelectObject(dc, f.get(18, 400, true));
+            text(dc, "\u{E76C}", RECT { left: rc.right - sc(30), ..rc }, WHITE, DT_CENTER);
+            fring(dc, cx, focus.len(), rc);
+            hits.push((rc, action));
+            focus.push(action);
+        }
+        let y = sc(364);
+        let toggle = RECT { left: inner.left, top: y, right: inner.right, bottom: (y + sc(52)).min(cx.h - sc(12)) };
+        lit(dc, cx, Act::Model(M_DESKTOP_BG), HK + 700, toggle, 0);
+        let check = RECT { left: toggle.left, top: toggle.top + sc(10), right: toggle.left + sc(30), bottom: toggle.top + sc(40) };
+        fill(dc, check, if p.desktop { p.accent } else { mix(p.background, WHITE, 0.16) }, 0);
+        SelectObject(dc, f.get(17, 400, true));
+        if p.desktop { text(dc, "\u{E73E}", check, ink_on(p.accent), DT_CENTER); }
+        SelectObject(dc, f.get(14, 400, false));
+        text(dc, t!("Показывать фон рабочего стола", "Show my desktop background", ja: "デスクトップの背景を表示", pt: "Mostrar tela de fundo da área de trabalho", zh: "显示桌面背景"), RECT { left: check.right + sc(12), top: toggle.top, right: toggle.right, bottom: toggle.bottom }, WHITE, DT_LEFT | DT_WORDBREAK);
+        hits.push((toggle, Act::Model(M_DESKTOP_BG)));
+        focus.push(Act::Model(M_DESKTOP_BG));
+        return;
+    }
+
+    if matches!(page, 4 | 5) {
+        paint_color_editor(dc, cx, f, hits, focus, inner);
+        return;
+    }
+
+    if matches!(page, 2 | 3) {
+        let accent_page = page == 3;
+        let (base, selected, custom) = if accent_page { (M_ACCENT, p.accent, M_CUSTOM_ACCENT) } else { (M_BACKGROUND, p.background, M_CUSTOM_BACKGROUND) };
+        let (preview, y0, sw, gap, button) = color_palette_layout(inner, cx.h);
+        fill(dc, preview, selected, 0);
+        stroke_a(dc, preview, WHITE, 90, 0, 1.0);
+        SelectObject(dc, f.get(13, 400, false));
+        text(dc, &color_hex(selected), preview, ink_on(selected), DT_CENTER);
         for i in 0..16u16 {
-            let (col, row) = (i as i32 % 8, i as i32 / 8);
-            let mut rect = RECT { left: inner.left + col * (sw + sc(6)), top: y + row * (sw + sc(6)), right: 0, bottom: 0 };
-            rect.right = rect.left + sw;
-            rect.bottom = rect.top + sw;
+            let (col, row) = (i as i32 % 4, i as i32 / 4);
+            let rect = RECT { left: inner.left + col * (sw + gap), top: y0 + row * (sw + gap), right: inner.left + col * (sw + gap) + sw, bottom: y0 + row * (sw + gap) + sw };
+            let action = Act::Model(base + i);
             fill(dc, rect, PERSON_COLORS[i as usize], 0);
             if selected == PERSON_COLORS[i as usize] {
-                stroke_a(dc, rect, WHITE, 255, 0, (sc(2) as f32).max(1.5));
+                stroke_a(dc, rect, WHITE, 255, 0, (sc(3) as f32).max(2.0));
             } else {
-                lit(dc, cx, Act::Model(base + i), HK + 550 + base as i32 + i as i32, rect, 0);
+                lit(dc, cx, action, HK + 550 + base as i32 + i as i32, rect, 0);
             }
-            add(rect, Act::Model(base + i));
+            fring(dc, cx, focus.len(), rect);
+            hits.push((rect, action));
+            focus.push(action);
         }
-        y += 2 * sw + sc(6) + sc(20);
+        lit(dc, cx, Act::Model(custom), HK + 800 + page as i32, button, sc(4));
+        SelectObject(dc, f.get(15, 400, false));
+        text(dc, t!("Свой цвет…", "Custom color…", ja: "カスタム カラー…", pt: "Cor personalizada…", zh: "自定义颜色…"), button, WHITE, DT_CENTER);
+        hits.push((button, Act::Model(custom)));
+        focus.push(Act::Model(custom));
+        return;
     }
 
-    let toggle = RECT { left: inner.left, top: y, right: inner.right, bottom: (y + sc(48)).min(cx.h - sc(12)) };
-    lit(dc, cx, Act::Model(M_DESKTOP_BG), HK + 700, toggle, 0);
-    let check = RECT { left: toggle.left, top: toggle.top + sc(8), right: toggle.left + sc(30), bottom: toggle.top + sc(38) };
-    fill(dc, check, if p.desktop { p.accent } else { mix(p.background, WHITE, 0.16) }, 0);
-    SelectObject(dc, f.get(17, 400, true));
-    if p.desktop { text(dc, "\u{E73E}", check, ink_on(p.accent), DT_CENTER); }
-    SelectObject(dc, f.get(14, 400, false));
-    text(dc, t!("Показывать фон рабочего стола", "Show my desktop background", ja: "デスクトップの背景を表示", pt: "Mostrar tela de fundo da área de trabalho", zh: "显示桌面背景"), RECT { left: check.right + sc(12), top: toggle.top, right: toggle.right, bottom: toggle.bottom }, WHITE, DT_LEFT | DT_WORDBREAK);
-    add(toggle, Act::Model(M_DESKTOP_BG));
+    let content = RECT { left: panel.left, top: sc(112), right: panel.right, bottom: cx.h };
+    let scroll = scroll_area(1, content, false);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, content.left, content.top, content.right, content.bottom);
+    let mut y = content.top + sc(10) - scroll;
+    for (command, label) in [
+        (M_CUSTOM_PATTERN, t!("Выбрать своё изображение…", "Choose custom image…", ja: "カスタム画像を選択…", pt: "Escolher imagem personalizada…", zh: "选择自定义图像…")),
+        (M_IMPORT_DLL, t!("Импорт орнаментов из DLL…", "Import pattern DLL…", ja: "パターン DLL を読み込む…", pt: "Importar DLL de padrões…", zh: "导入图案 DLL…")),
+    ] {
+        let rc = RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(44) };
+        let action = Act::Model(command);
+        lit(dc, cx, action, HK + 800 + command as i32, rc, sc(4));
+        SelectObject(dc, f.get(14, 400, false));
+        text(dc, label, rc, WHITE, DT_CENTER | DT_END_ELLIPSIS);
+        hits.push((rc, action));
+        focus.push(action);
+        y += sc(52);
+    }
+    SelectObject(dc, f.get(11, 400, false));
+    text_block(dc, t!(
+        "Скопируйте imageres.dll из Windows 8/8.1 или скачайте из доверенного источника. Поместите в %ProgramData%\\WinRust\\imageres.dll и откройте Start заново, либо импортируйте DLL кнопкой выше. Код DLL не выполняется.",
+        "Copy imageres.dll from your Windows 8/8.1 PC or download it from a trusted source. Put it at %ProgramData%\\WinRust\\imageres.dll and reopen Start, or use Import pattern DLL above. The DLL is read as resource data only; its code is not run.",
+        ja: "Windows 8/8.1 から imageres.dll をコピーするか、信頼できる来源からダウンロードしてください。%ProgramData%\\WinRust\\imageres.dll に置いて Start を開き直すか、上のボタンで読み込みます。DLL のコードは実行されません。",
+        pt: "Copie imageres.dll do Windows 8/8.1 ou baixe de uma fonte confiável. Coloque em %ProgramData%\\WinRust\\imageres.dll e reabra o Start, ou importe acima. A DLL é lida apenas como dados; seu código não é executado.",
+        zh: "从 Windows 8/8.1 复制 imageres.dll，或从可信来源下载。将其放到 %ProgramData%\\WinRust\\imageres.dll 并重新打开“开始”，或使用上方的导入按钮。仅读取 DLL 资源数据，不运行其代码。"
+    ), RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(100) }, mix(WHITE, p.background, 0.30));
+    y += sc(108);
+    text_block(dc, t!("Некоторые стили Windows 8/8.1 ещё требуют доработки.", "Some Windows 8/8.1 styles still need refinement.", ja: "一部の Windows 8/8.1 スタイルはまだ調整が必要です。", pt: "Alguns estilos do Windows 8/8.1 ainda precisam de refinamento.", zh: "部分 Windows 8/8.1 样式仍需完善。"), RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(34) }, mix(WHITE, p.background, 0.30));
+    y += sc(42);
+    if dll_import_failed() {
+        SelectObject(dc, f.get(12, 400, false));
+        text_block(dc, t!("В этой DLL не найдены полноразмерные орнаменты Start.", "No usable full-size Start artwork was found in this DLL.", ja: "この DLL に利用可能なフルサイズの Start アートが見つかりません。", pt: "Nenhuma arte completa utilizável do Start foi encontrada nesta DLL.", zh: "此 DLL 中未找到可用的全尺寸“开始”屏幕图案。"), RECT { left: inner.left, top: y, right: inner.right, bottom: y + sc(50) }, rgb(255, 130, 110));
+        y += sc(56);
+    }
+    paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, t!("Основные", "General", ja: "基本", pt: "Geral", zh: "基本"), &[0, 8], p);
+    let defaults = (1..=7).chain(9..=16).collect::<Vec<u16>>();
+    paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, t!("Стили по умолчанию", "Default styles", ja: "既定のスタイル", pt: "Estilos padrão", zh: "默认样式"), &defaults, p);
+    let imported = dll_patterns();
+    if !imported.is_empty() {
+        paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, &format!("{} ({})", t!("Из вашего DLL", "From your DLL", ja: "DLL から", pt: "Da sua DLL", zh: "来自您的 DLL"), imported.len()), &imported, p);
+    }
+    RestoreDC(dc, saved);
+    scroll_content(1, y + scroll - content.top);
 }
 
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
@@ -1345,9 +2314,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
         let scroll = scroll_area(0, area, true);
 
-        // The layout (sizes, packing, sort) is kept between paints. It is rebuilt when the screen numbers or the pinned /
-        // most used lists change, and when a tile size changed (looked at every 400 ms: the sizes live in the core).
-        let key = (rows, ty, lm, step, (fnv(&d.pinned, &d.used) ^ (tiles_ver() as u64) << 40) ^ (desktop_hidden() as u64) << 41);
+        // The layout (sizes, packing, groups and free cells) is kept between paints. A position / caption revision
+        // invalidates it immediately; tile sizes are also compared every 400 ms because they live in the shared core.
+        let key = (rows, ty, lm, step, (fnv(&d.pinned, &d.used) ^ (tiles_ver() as u64) << 40) ^ (desktop_hidden() as u64) << 41, positions_ver(), groups_ver());
         let mut lay = HOME.take();
         let mut stale = lay.key != key;
         if !stale && CHECK.get().map_or(true, |t| t.elapsed().as_millis() > 400) {
@@ -1362,24 +2331,35 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             let mut x0 = lm;
             nl.end = lm;
             if n1 == 0 {
-                nl.caps.push((x0, hint_w, 0));
+                nl.caps.push(Caption { x: x0, w: hint_w, group: None, title: t_pinned().to_string() });
                 nl.end = x0 + hint_w;
                 x0 = nl.end + sc(GROUP_GAP);
             }
-            for (gi, range) in [(0u8, 0..n1), (1u8, n1..items.len())] {
-                let g = &items[range];
-                if g.is_empty() {
-                    continue;
+            let pin_idx: Vec<usize> = (0..n1).collect();
+            let meta = tile_groups(d, &[0], &pin_idx);
+            for (gi, &(first, end, ref title)) in meta.iter().enumerate() {
+                let g = &items[first..end];
+                let (pos, ncols) = place_group(d, g, gi, rows);
+                for (k, &(c, r)) in pos.iter().enumerate() {
+                    let (cw, ch) = g[k].2.cells();
+                    nl.placed.push(Placed { x: x0 + c * step, y: ty + r * step, w: cw * step - gap, h: ch * step - gap, a: Act::Item(g[k].0, g[k].1), list: g[k].0, i: g[k].1, size: g[k].2, group: gi });
                 }
-                let sizes: Vec<TileSize> = g.iter().map(|x| x.2).collect();
+                let width = ncols * step - gap;
+                nl.groups.push(GroupRegion { x: x0, w: width, group: gi });
+                nl.caps.push(Caption { x: x0, w: width, group: Some(gi), title: title.clone() });
+                nl.end = x0 + width;
+                x0 = nl.end + sc(GROUP_GAP);
+            }
+            let used = &items[n1..];
+            if !used.is_empty() {
+                let sizes: Vec<TileSize> = used.iter().map(|item| item.2).collect();
                 let (pos, ncols) = pack(&sizes, rows);
                 for (k, &(c, r)) in pos.iter().enumerate() {
                     let (cw, ch) = sizes[k].cells();
-                    nl.placed.push(Placed { x: x0 + c * step, y: ty + r * step, w: cw * step - gap, h: ch * step - gap, a: Act::Item(g[k].0, g[k].1), list: g[k].0, i: g[k].1, size: sizes[k] });
+                    nl.placed.push(Placed { x: x0 + c * step, y: ty + r * step, w: cw * step - gap, h: ch * step - gap, a: Act::Item(used[k].0, used[k].1), list: used[k].0, i: used[k].1, size: sizes[k], group: usize::MAX });
                 }
-                nl.caps.push((x0, ncols * step - gap, gi));
+                nl.caps.push(Caption { x: x0, w: ncols * step - gap, group: None, title: t_most_used().to_string() });
                 nl.end = x0 + ncols * step - gap;
-                x0 = nl.end + sc(GROUP_GAP);
             }
             // the keys walk the tiles column by column (top to bottom, then the next column)
             nl.placed.sort_by_key(|p| (p.x, p.y));
@@ -1387,13 +2367,26 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             nl.items = items;
             lay = nl;
         }
+        // This is a fixed screen-space drop target, not another content group. Live free-cell placement can widen an
+        // existing group while the finger moves; anchoring the target at lay.end made it run away from that same finger.
+        let new_group = lifted().is_some().then(|| new_group_target(w, ty, step));
         scroll_content(0, lay.end + lm / 2);
 
-        SelectObject(dc, f.get(16, 300, false));
-        for &(x, cw, g) in &lay.caps {
-            let l = x - scroll;
-            if l + cw > 0 && l < w {
-                text(dc, if g == 0 { t_pinned() } else { t_most_used() }, RECT { left: l, top: ty - sc(CAP), right: l + cw, bottom: ty - sc(4) }, dim, DT_LEFT);
+        let named_groups = lay.caps.iter().filter(|cap| cap.group.is_some()).count();
+        for cap in &lay.caps {
+            let l = cap.x - scroll;
+            if l + cap.w <= 0 || l >= w {
+                continue;
+            }
+            let rect = RECT { left: l, top: ty - sc(CAP), right: l + cap.w, bottom: ty - sc(4) };
+            if let Some(gi) = cap.group {
+                let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
+                SelectObject(dc, f.get(16, 300, false));
+                group_caption(dc, cx, f.get(16, 300, false), rect, gi, &cap.title, &default, dim);
+                push_clipped(&mut v, rect, screen_rc, Act::Model(M_GROUP + gi as u16));
+            } else {
+                SelectObject(dc, f.get(16, 300, false));
+                text(dc, &cap.title, rect, dim, DT_LEFT);
             }
         }
         if !lay.items.iter().any(|x| matches!(x.0, LIST_PINNED | LIST_DESKTOP)) {
@@ -1445,6 +2438,11 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
         }
         focus.extend_from_slice(&lay.focus);
+        // The fixed target overlays whatever content scrolls beneath it, and its hit rect is last (topmost) as well.
+        if let Some(zone) = new_group {
+            new_group_zone(dc, cx, f, zone, WHITE);
+            push_clipped(&mut v, zone, screen_rc, Act::Model(M_NEW_GROUP));
+        }
         lift_draw(dc, cx, f, d, step, gap);
         lift_scroll(0);
         HOME.set(lay);
@@ -1524,12 +2522,74 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     (v, focus, cols)
 }
 
+/// A new-group drop target in screen coordinates. It deliberately has no content offset or dependency on `HomeLay::end`:
+/// neither horizontal scrolling nor a live group width change can move it away from the held tile.
+fn new_group_target(w: i32, ty: i32, step: i32) -> RECT {
+    let margin = sc(LM);
+    let width = (4 * step - sc(GAP)).min((w - 2 * margin).max(step));
+    let right = (w - margin).max(width);
+    RECT { left: right - width, top: ty, right, bottom: ty + 3 * step - sc(GAP) }
+}
+
+/// Snaps a lifted pinned tile to the nearest free cell of the nearest pinned group. Unlike the Windows 10 model this
+/// changes no pin order: holes are intentional and the path/group/cell triple is persisted by Start when the drag ends.
+pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
+    if new_group_drop(x, y) {
+        return false; // the overlay owns the drop; do not leave a live free-cell assignment in the group underneath
+    }
+    let d = unsafe { Data::now() };
+    let Some(app) = d.item(LIST_PINNED, k) else { return false };
+    let path = Data::path_of(app);
+    let (cw, ch) = tile_size(&path).cells();
+    let candidate = HOME.with_borrow(|lay| {
+        if lay.groups.is_empty() || lay.key.3 <= 0 || ch > lay.key.0 {
+            return None;
+        }
+        let (rows, ty, step) = (lay.key.0, lay.key.1, lay.key.3);
+        let scroll = scroll_of(0);
+        let pointer = x + scroll;
+        let region = lay.groups.iter().min_by_key(|region| {
+            if pointer < region.x { region.x - pointer } else if pointer > region.x + region.w { pointer - region.x - region.w } else { 0 }
+        })?;
+        let group = region.group;
+        let target_col = ((x - gx + scroll - region.x) as f32 / step as f32).round() as i32;
+        let target_row = (((y - gy - ty) as f32 / step as f32).round() as i32).clamp(0, rows - ch);
+        let max_col = (region.w / step + 8).max(target_col + 2).clamp(1, 128);
+        let mut best: Option<(i32, i32, i32)> = None;
+        for col in 0..=max_col.max(0) {
+            for row in 0..=(rows - ch) {
+                let blocked = lay.placed.iter().any(|placed| {
+                    if placed.group != group || placed.a == Act::Item(LIST_PINNED, k) || (placed.a == Act::Desktop && super::pin_index(DESKTOP_PIN_PATH) == Some(k)) {
+                        return false;
+                    }
+                    let pc = (placed.x - region.x) / step;
+                    let pr = (placed.y - ty) / step;
+                    let (pw, ph) = placed.size.cells();
+                    col < pc + pw && col + cw > pc && row < pr + ph && row + ch > pr
+                });
+                if blocked {
+                    continue;
+                }
+                let score = (col - target_col).abs() * 100 + (row - target_row).abs();
+                if best.is_none_or(|(_, _, old)| score < old) {
+                    best = Some((col, row, score));
+                }
+            }
+        }
+        best.map(|(col, row, _)| (group, col, row))
+    });
+    candidate.is_some_and(|(group, col, row)| set_tile_position(&path, group, col, row))
+}
+
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
 pub(super) fn begin() {
     clear_item_launch();
     PERSONALIZING.set(false);
+    PERSON_PAGE.set(0);
+    COLOR_DRAG.set(None);
     PERSON.set(i18n::style::start81_personalization());
     clear_custom();
+    clear_dll();
     BG_KEY.set(None);
     drop_see_composed();
     let e = BG.replace((0, 0, 0, 0, 0));
@@ -1559,7 +2619,10 @@ pub(super) fn begin() {
 pub(super) fn end() {
     clear_item_launch();
     clear_custom();
+    clear_dll();
     PERSONALIZING.set(false);
+    PERSON_PAGE.set(0);
+    COLOR_DRAG.set(None);
     BG_KEY.set(None);
     drop_see_composed();
     let desktop = DESKTOP_BG.replace((0, 0, 0));
@@ -1632,10 +2695,51 @@ pub(super) fn key(vk: u32, i: usize) -> Option<usize> {
     })
 }
 
+fn alphabet_heading_command(n: u16) -> bool {
+    (A_HEAD..30_000).contains(&n)
+}
+
 /// This model's own action (Act::Model(n)): the Apps view's sort choice; false = the panel stays.
 pub(super) unsafe fn act(n: u16) -> bool {
+    if n == M_PERSON_CLOSE {
+        close_personalization();
+        return false;
+    }
     if n == M_PERSON_BACK {
-        PERSONALIZING.set(false);
+        if custom_color_page().is_some() {
+            leave_custom_color();
+        } else if PERSON_PAGE.get() == 0 {
+            close_personalization();
+        } else {
+            PERSON_PAGE.set(0);
+            scroll_to(1, 0);
+        }
+        return false;
+    }
+    if (M_PAGE + 1..=M_PAGE + 3).contains(&n) {
+        PERSON_PAGE.set((n - M_PAGE) as u8);
+        scroll_to(1, 0);
+        return false;
+    }
+    if n == M_CUSTOM_BACKGROUND || n == M_CUSTOM_ACCENT {
+        choose_custom_color(n == M_CUSTOM_ACCENT);
+        return false;
+    }
+    if n == M_COLOR_APPLY {
+        if let Some(accent) = custom_color_page() {
+            let color = COLOR_WORK.get();
+            update_personalization(|p| if accent { p.accent = color } else { p.background = color });
+            leave_custom_color();
+        }
+        return false;
+    }
+    if n == M_COLOR_CANCEL {
+        leave_custom_color();
+        BUSY.set(true);
+        return false;
+    }
+    if n == M_IMPORT_DLL {
+        choose_pattern_dll();
         return false;
     }
     if n == M_CUSTOM_PATTERN {
@@ -1653,8 +2757,8 @@ pub(super) unsafe fn act(n: u16) -> bool {
             set_view(View::AllApps);
         }
         A_GRID_OFF => { close_alphabet(); }
-        n if n >= A_HEAD => open_alphabet(),
-        n if n >= A_LETTER => {
+        n if alphabet_heading_command(n) => open_alphabet(),
+        n if (A_LETTER..A_HEAD).contains(&n) => {
             if let Some(letter) = choose_letter(n) {
                 JUMP.set(Some(letter));
             }
@@ -1666,7 +2770,7 @@ pub(super) unsafe fn act(n: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppsLay, M_ACCENT, M_BACKGROUND, M_DESKTOP_BG, M_PATTERN, PERSON_COLORS, cover_crop, launch_geometry, personalization_choice};
+    use super::{AppsLay, COLOR_WORK, M_ACCENT, M_BACKGROUND, M_DESKTOP_BG, M_GROUP, M_NEW_GROUP, M_PATTERN, M_USER, PERSON, PERSONALIZING, PERSON_COLORS, PERSON_PAGE, alphabet_heading_command, artwork_size, band_part_y, choose_custom_color, color_at, color_editor_layout, color_hex, color_palette_layout, color_with_channel, cover_crop, first_free, free, edge_bands, imported_id, imported_pattern, recolor_pixels, launch_geometry, leave_custom_color, new_group_target, occupy, owns, personalization_choice, sc};
     use windows_sys::Win32::Foundation::RECT;
 
     #[test]
@@ -1683,7 +2787,202 @@ mod tests {
         let desktop = personalization_choice(pattern, M_DESKTOP_BG).unwrap();
         assert!(desktop.desktop);
         assert_eq!((desktop.background, desktop.accent, desktop.pattern), (pattern.background, pattern.accent, pattern.pattern));
-        assert!(personalization_choice(desktop, 9999).is_none());
+        assert!(personalization_choice(desktop, 65_000).is_none());
+    }
+
+    #[test]
+    fn imported_pattern_ids_are_stable_and_round_trip() {
+        for id in [10_000, 10_001, 11_999, 20_000, 20_001, 22_200] {
+            let saved = imported_pattern(id).unwrap();
+            assert_eq!(imported_id(saved), Some(id));
+            let command = M_PATTERN + saved;
+            let before = winrust_common::style::Start81Personalization::DEFAULT;
+            assert_eq!(personalization_choice(before, command).unwrap().pattern, saved);
+            assert!(!alphabet_heading_command(command));
+        }
+        assert_eq!(imported_pattern(9_999), None);
+        assert_eq!(imported_id(16), None);
+    }
+
+    #[test]
+    fn imported_commands_are_not_alphabet_headings() {
+        assert!(!alphabet_heading_command(M_PATTERN + imported_pattern(20_001).unwrap()));
+        assert!(!alphabet_heading_command(M_PATTERN + 1));
+        assert!(alphabet_heading_command(super::A_HEAD));
+    }
+
+    #[test]
+    fn open_pane_owns_imported_commands_even_where_core_ids_overlap() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                PERSONALIZING.set(false);
+            }
+        }
+        let _reset = Reset;
+        PERSONALIZING.set(true);
+        for command in [M_USER, M_NEW_GROUP, M_GROUP, M_GROUP + 200] {
+            assert!(owns(command), "the pane did not claim imported command {command}");
+            assert!(personalization_choice(winrust_common::style::Start81Personalization::DEFAULT, command).is_some());
+        }
+        assert!(!owns(65_000));
+        PERSONALIZING.set(false);
+        assert!(!owns(M_NEW_GROUP), "a closed pane must leave Start's core commands alone");
+    }
+
+    #[test]
+    fn new_group_target_is_fixed_screen_geometry_and_stays_on_screen() {
+        let zone = new_group_target(1280, 160, 80);
+        assert_eq!(zone.right, 1280 - super::sc(super::LM));
+        assert_eq!(zone.left, zone.right - (4 * 80 - super::sc(super::GAP)));
+        assert_eq!((zone.top, zone.bottom), (160, 160 + 3 * 80 - super::sc(super::GAP)));
+        // There is intentionally no content-end or scroll argument: a wider nearest group cannot move this rectangle.
+        let same = new_group_target(1280, 160, 80);
+        assert_eq!((zone.left, zone.top, zone.right, zone.bottom), (same.left, same.top, same.right, same.bottom));
+        for width in [100, 400, 1280, 1920] {
+            let small = new_group_target(width, 160, 80);
+            assert!(small.left >= 0 && small.right <= width && small.right > small.left, "{width}: ({}, {}, {}, {})", small.left, small.top, small.right, small.bottom);
+        }
+    }
+
+    #[test]
+    fn imported_bands_are_edge_anchored_with_no_gap_above_artwork() {
+        let area = RECT { left: 0, top: 0, right: 1440, bottom: 900 };
+        let bands = edge_bands(area, 2000, 400);
+        assert_eq!((bands.width, bands.first_h, bands.second_h), (2000, 200, 200));
+        assert_eq!(bands.first_y, area.top, "top art must touch the top of Start, never leave a gap above");
+        assert_eq!(bands.second_y + bands.second_h, area.bottom, "bottom art sits on the bottom edge");
+        assert_eq!((bands.first_h, bands.second_h), (200, 200));
+
+        // A screen wider than the native asset scales uniformly (aspect preserved), still top/bottom anchored.
+        let wide = RECT { right: 3000, ..area };
+        let bands = edge_bands(wide, 2000, 400);
+        assert_eq!((bands.width, bands.first_h, bands.second_h), (3000, 300, 300));
+        assert_eq!(bands.first_y, 0);
+        assert_eq!(bands.second_y, 600);
+        assert_eq!(artwork_size(2000, 400, 3000), (3000, 600), "narrow source art covers the screen without distortion");
+
+        // 8.1 asymmetric bands (20300: 185 top, 215 bottom) anchor to their own edges, not a centered stack.
+        let top = band_part_y(area, true, 0, 185);
+        let bottom = band_part_y(area, false, 0, 215);
+        assert_eq!(top, 0);
+        assert_eq!(bottom, 900 - 215);
+        assert_eq!(band_part_y(area, false, 215, 132), 900 - 215 - 132, "stacked bottom groups measure offset from bottom");
+    }
+
+    #[test]
+    fn recolor_pixels_maps_source_background_to_chosen_and_art_to_accent() {
+        // Opaque Windows 8 style atlas: dark indigo background (BGRA AARRGGBB) plus one art color.
+        let indigo = 0xFF00_0000 | (82u32) | (0u32 << 8) | (24u32 << 16); // B=82, G=0, R=24 in 0xAARRGGBB
+        let blue_art = 0xFF00_0000 | (200u32) | (120u32 << 8) | (40u32 << 16);
+        let bg = 0x0030_2018; // R=0x18, G=0x20, B=0x30 -> expected DIB pixel B at low byte
+        let accent = 0x00C8_D0_E0; // R=0xE0, G=0xD0, B=0xC8
+        let expected_bg = colorref_to_dib_pixel_for_test(bg);
+        let expected_accent = colorref_to_dib_pixel_for_test(accent);
+        let mut px = vec![indigo; 1000];
+        px.extend(vec![blue_art; 20]);
+        recolor_pixels(&mut px, bg, accent);
+        assert_eq!(px[0], expected_bg, "source background must become the chosen background color");
+        assert_eq!(px[1000], expected_accent, "strongest art detail must reach the accent color");
+        assert!(px.iter().all(|p| (p >> 24) == 0xFF), "DIB output is opaque");
+
+        // Alpha-carried 8.1 piece: transparent -> background, opaque -> accent, half -> blended once.
+        let mut alpha_px = vec![0x0012_3456u32, 0x80FF_8040u32, 0xFFFF_0000u32];
+        recolor_pixels(&mut alpha_px, bg, accent);
+        assert_eq!(alpha_px[0], expected_bg);
+        assert_eq!(alpha_px[2], expected_accent);
+        assert_ne!(alpha_px[1], expected_bg);
+        assert_ne!(alpha_px[1], expected_accent);
+    }
+
+    fn colorref_to_dib_pixel_for_test(c: u32) -> u32 {
+        0xFF00_0000 | ((c & 255) << 16) | (c & 0xFF00) | ((c >> 16) & 255)
+    }
+
+    #[test]
+    fn embedded_rgb_editor_fits_the_small_surface_and_keeps_the_large_layout() {
+        let small_h = sc(600);
+        let inner = RECT { left: 683, top: 0, right: 1247, bottom: small_h };
+        let small = color_editor_layout(inner, small_h);
+        assert!(small.compact);
+        for rc in [small.preview, small.apply, small.cancel].into_iter().chain(small.tracks) {
+            assert!(rc.top >= sc(112) && rc.bottom <= small_h - sc(12), "compact control is clipped: ({}, {}, {}, {})", rc.left, rc.top, rc.right, rc.bottom);
+            assert!(rc.left >= inner.left && rc.right <= inner.right && rc.right > rc.left && rc.bottom > rc.top);
+        }
+        assert!(small.tracks[2].bottom < small.apply.top, "the blue track and commands overlap");
+        assert_eq!(small.apply.top, small.cancel.top);
+        assert_eq!(small.apply.bottom, small.cancel.bottom);
+        assert!(small.apply.right < small.cancel.left);
+
+        let large_h = sc(1080);
+        let large = color_editor_layout(RECT { bottom: large_h, ..inner }, large_h);
+        assert!(!large.compact);
+        assert_eq!(large.preview.bottom, sc(194));
+        assert_eq!(large.tracks[0].top, sc(252));
+        assert_eq!(large.apply.top, sc(482));
+        assert!(large.cancel.bottom <= large_h - sc(12));
+    }
+
+    #[test]
+    fn color_palette_keeps_every_swatch_and_custom_button_on_short_screens() {
+        let surface_h = sc(720);
+        let width = sc(376);
+        let inner = RECT { left: 0, top: 0, right: width, bottom: surface_h };
+        let (_, y0, sw, gap, button) = color_palette_layout(inner, surface_h);
+        assert_eq!(sw, (width - gap * 3) / 4, "the Surface keeps the original large cells");
+        assert_eq!(y0, sc(194));
+        assert!(button.bottom <= surface_h - sc(12));
+
+        let short_h = sc(480);
+        let inner = RECT { left: 0, top: 0, right: width, bottom: short_h };
+        let (_, y0, sw, gap, button) = color_palette_layout(inner, short_h);
+        let grid_bottom = y0 + 4 * sw + 3 * gap;
+        assert!(sw >= sc(28), "short-screen swatches stay tappable: {sw} at {} scale", short_h);
+        assert!(grid_bottom < button.top, "grid {grid_bottom} overlaps the custom button at {}", button.top);
+        assert!(button.bottom <= short_h - sc(12), "custom button is clipped: ({}, {}, {}, {})", button.left, button.top, button.right, button.bottom);
+        assert_eq!(button.top, grid_bottom + gap + sc(12));
+    }
+
+    #[test]
+    fn embedded_rgb_editor_clamps_channels_and_returns_to_its_color_page() {
+        let rc = RECT { left: 100, top: 0, right: 354, bottom: 30 };
+        let color = color_with_channel(0x0012_3456, 0, 0);
+        assert_eq!(color_at(rc, -100, color, 0), color_with_channel(color, 0, 0));
+        assert_eq!(color_at(rc, 1000, color, 0), color_with_channel(color, 0, 255));
+        assert_eq!(color_at(rc, 353, color, 0), color_with_channel(color, 0, 255));
+        assert_eq!(color_with_channel(0, 1, 0xAB), 0x0000_AB00);
+        assert_eq!(color_hex(0x0033_2211), "#112233");
+
+        PERSON_PAGE.set(2);
+        choose_custom_color(false);
+        assert_eq!(PERSON_PAGE.get(), 4);
+        assert_eq!(COLOR_WORK.get(), PERSON.get().background);
+        leave_custom_color();
+        assert_eq!(PERSON_PAGE.get(), 2);
+        PERSON_PAGE.set(3);
+        choose_custom_color(true);
+        assert_eq!(PERSON_PAGE.get(), 5);
+        assert_eq!(COLOR_WORK.get(), PERSON.get().accent);
+        leave_custom_color();
+        assert_eq!(PERSON_PAGE.get(), 3);
+        PERSON_PAGE.set(0);
+    }
+
+    #[test]
+    fn free_cells_preserve_holes_and_never_overlap() {
+        let mut occupied = Vec::new();
+        occupy(&mut occupied, 0, 0, 2, 4);
+        occupy(&mut occupied, 4, 0, 2, 4);
+        assert!(free(&occupied, 2, 0, 2, 2));
+        assert_eq!(first_free(&occupied, 4, 2, 2, false), (2, 0), "the intentional middle hole is usable");
+        occupy(&mut occupied, 2, 0, 2, 2);
+        assert!(!free(&occupied, 1, 1, 2, 2), "a resized tile cannot straddle an occupied cell");
+        assert_eq!(first_free(&occupied, 4, 2, 2, false), (2, 2), "the lower half of the hole is still free");
+        occupy(&mut occupied, 2, 2, 2, 2);
+        assert_eq!(first_free(&occupied, 4, 2, 2, false), (6, 0));
+        let mut small = Vec::new();
+        occupy(&mut small, 0, 0, 1, 1);
+        assert_eq!(first_free(&small, 4, 1, 1, true), (0, 1), "small tiles may use odd rows");
     }
 
     #[test]

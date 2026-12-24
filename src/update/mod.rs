@@ -203,7 +203,10 @@ pub(crate) fn updater_sync() {
     } else {
         let _ = run("schtasks", &["/delete", "/tn", TASK, "/f"]);
         let _ = run("reg", &["delete", ARP, "/f"]);
-        let _ = fs::remove_dir_all(home()); // fails harmlessly if this very copy is running
+        // Never remove_dir_all(home()): C:\Program Files\WinRust\journal holds the uninstall journals. Remove only our
+        // installer copy and the folder itself when it is already empty.
+        let _ = fs::remove_file(self_exe());
+        let _ = fs::remove_dir(home());
     }
 }
 

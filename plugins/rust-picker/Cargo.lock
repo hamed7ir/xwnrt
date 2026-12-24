@@ -381,3 +381,11 @@ dependencies = [
  "windows",
  "windows-core",
 ]
+
+[[patch.unused]]
+name = "native-windows-gui"
+version = "1.0.13"
+
+[[patch.unused]]
+name = "ntapi"
+version = "0.4.3"

@@ -167,13 +167,20 @@ static LABEL_ROW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsiz
 /// The Recycle Bin's shell address: the name of its row on the desktop.
 const BIN: &str = "::{645FF040-5081-101B-9F08-00AA002F954E}";
 const THIS_PC: &str = "shell:MyComputerFolder";
+/// This PC's shell namespace row name on the desktop (canonical CLSID form; not a folder on disk).
+const PC_ROW: &str = "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}";
 fn is_bin(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == BIN) }
+fn is_pc_icon(p: &std::path::Path) -> bool { p.file_name().is_some_and(|n| n == PC_ROW) }
 fn this_pc(p: &Path) -> bool {
     let s = p.to_string_lossy();
     s.eq_ignore_ascii_case(THIS_PC) || s.eq_ignore_ascii_case("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}")
 }
 fn row_path(dir: &Path, name: &str) -> PathBuf {
-    if this_pc(dir) { PathBuf::from(name) } else { dir.join(name) }
+    if this_pc(dir) || name == BIN || name == PC_ROW { PathBuf::from(name) } else { dir.join(name) }
+}
+
+fn open_this_pc() {
+    if let Ok(exe) = env::current_exe() { let _ = std::process::Command::new(exe).arg(THIS_PC).spawn(); }
 }
 fn parent_dir(dir: &Path) -> Option<PathBuf> {
     if this_pc(dir) { return None; }
@@ -637,7 +644,8 @@ unsafe fn activate(h: HWND, p: PathBuf, is_dir: bool) {
         },
         _ => p,
     };
-    if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
+    if is_pc_icon(&p) { open_this_pc(); }
+    else if is_bin(&p) { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg("--bin").spawn(); }
     else if is_dir && desk() { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
     else if is_dir { load(h, p) }
     else if sh::is_portable(&p) { let _ = sh::open_portable(h, &p); } // a file on a phone: the shell copies it out and opens it
@@ -956,6 +964,7 @@ pub fn cur_dir() -> PathBuf { ST.with_borrow(|st| st.dir.clone()) }
 
 /// System image-list index. Extension-based (no disk access) except for files that carry their own icon.
 fn icon_of(p: &PathBuf, dir: bool) -> i32 {
+    if is_pc_icon(p) { return sh::this_pc_icon_index(); }
     if is_bin(p) {
         use windows_sys::Win32::UI::Shell::{SHGSI_SYSICONINDEX, SHSTOCKICONINFO, SIID_RECYCLER, SIID_RECYCLERFULL, SHGetStockIconInfo};
         let mut si: SHSTOCKICONINFO = unsafe { std::mem::zeroed() };
@@ -984,6 +993,7 @@ fn tab_text(tab: HWND, _i: usize, _text: &str, _insert: bool) {
 fn shown_name(name: &str, desktop: bool) -> String {
     if !desktop { return name.to_string(); }
     if name == BIN { return t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").to_string(); }
+    if name == PC_ROW { return t!("Этот компьютер", "This PC", ja: "PC", pt: "Este Computador", zh: "此电脑").to_string(); }
     let file = std::path::Path::new(name).file_name().map_or_else(|| name.to_string(), |n| n.to_string_lossy().into_owned());
     let lower = file.to_lowercase();
     if lower.ends_with(".lnk") || lower.ends_with(".url") { file[..file.len() - 4].to_string() } else { file }
@@ -1022,8 +1032,11 @@ fn rows_of(dir: &PathBuf) -> Option<Vec<Row>> {
     }
     let mut dirs = vec![dir.clone()];
     if desk() { dirs.extend(sh::desktop_dirs().into_iter().skip(1)); }
-    // the desktop shows the Recycle Bin like Explorer's (#219): a row named by its shell address, opened by Explorer
-    let mut rows = if desk() { vec![Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false }] } else { vec![] };
+    // the desktop shows This PC and the Recycle Bin like Explorer: rows named by their shell address, opened here
+    let mut rows = if desk() { vec![
+        Row { name: PC_ROW.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false },
+        Row { name: BIN.into(), dir: false, size: 0, time: 0, icon: -1, thumb: -2, hdr: false },
+    ] } else { vec![] };
     for (n, d) in dirs.iter().enumerate() {
         let Ok(rd) = fs::read_dir(d) else { if n == 0 { return None } else { continue } };
         for e in rd.flatten() {
@@ -1230,7 +1243,7 @@ fn selected() -> (HWND, PathBuf, Vec<PathBuf>) {
         loop {
             i = put(st.list, LVM_GETNEXTITEM, i as usize, LVNI_SELECTED as isize);
             let Some(r) = usize::try_from(i).ok().and_then(|i| st.rows.get(i)) else { break };
-            if !r.hdr && r.name != BIN { sel.push(row_path(&st.dir, &r.name)); } // the bin is no file: not deleted, copied or dragged
+            if !r.hdr && r.name != BIN && r.name != PC_ROW { sel.push(row_path(&st.dir, &r.name)); } // shell icons are no files: not deleted, copied or dragged
         }
         (st.list, st.dir.clone(), sel)
     })
@@ -1256,7 +1269,7 @@ fn selected_names() -> Vec<String> {
 /// public desktop stays in its own folder.
 fn rename_row(h: HWND, i: usize, new: &str) {
     let new = new.trim().trim_end_matches('.');
-    let Some((old, dir)) = ST.with_borrow(|st| st.rows.get(i).filter(|r| !r.hdr && r.name != BIN).map(|r| (row_path(&st.dir, &r.name), st.dir.clone()))) else { return };
+    let Some((old, dir)) = ST.with_borrow(|st| st.rows.get(i).filter(|r| !r.hdr && r.name != BIN && r.name != PC_ROW).map(|r| (row_path(&st.dir, &r.name), st.dir.clone()))) else { return };
     if new.is_empty() { return; }
     if new.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|']) {
         return warn(h, t!("Имя файла не должно содержать следующих знаков:\n\\ / : * ? \" < > |", "A file name can't contain any of the following characters:\n\\ / : * ? \" < > |", ja: "ファイル名には次の文字は使えません:\n\\ / : * ? \" < > |", pt: "Um nome de arquivo não pode conter nenhum dos seguintes caracteres:\n\\ / : * ? \" < > |", zh: "文件名不能包含下列任何字符:\n\\ / : * ? \" < > |"));
@@ -1453,6 +1466,23 @@ mod sh {
     }
 
     pub fn init() { unsafe { let _ = OleInitialize(None); } }
+
+    /// This PC's index in the shell's system image list (SHGFI_SYSICONINDEX so desktop_icon can resize it into DESK_IL).
+    pub fn this_pc_icon_index() -> i32 {
+        use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHParseDisplayName, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX};
+        unsafe {
+            let name: Vec<u16> = "shell:MyComputerFolder\0".encode_utf16().collect();
+            let mut pidl = std::ptr::null_mut();
+            let hr = SHParseDisplayName(name.as_ptr(), std::ptr::null_mut(), &mut pidl, 0, std::ptr::null_mut());
+            if hr < 0 || pidl.is_null() {
+                return 0;
+            }
+            let mut fi: SHFILEINFOW = std::mem::zeroed();
+            SHGetFileInfoW(pidl as *const u16, 0, &mut fi, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_PIDL | SHGFI_SYSICONINDEX);
+            windows_sys::Win32::System::Com::CoTaskMemFree(pidl as *const _);
+            fi.iIcon
+        }
+    }
 
     // ---------- phones, cameras and other portable (MTP) devices ----------
     // They are not drives: Windows shows them under This PC through the shell. Their folders get readable paths here
@@ -2850,7 +2880,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         let (_, dir, paths) = selected();
                         // winrust-rt: the Recycle Bin icon (no file: `selected` leaves it out) has its own small menu
                         let on_bin = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN) });
-                        if on_bin { ctx::bin_menu(h); } else if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
+                        let on_pc = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == PC_ROW) });
+                        if on_bin { ctx::bin_menu(h); } else if on_pc { ctx::pc_menu(h); } else if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
                         return 1; // else WM_CONTEXTMENU opens a second menu (#262)
                     }
                     LVN_COLUMNCLICK => {
@@ -2949,7 +2980,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     }
                     LVN_BEGINLABELEDITW => {
                         let hdr = ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.hdr));
-                        if hdr || ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN)) { return 1; } // a heading or the Recycle Bin cannot be renamed
+                        if hdr || ST.with_borrow(|st| usize::try_from((*(lp as *const NMLVDISPINFOW)).item.iItem).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN || r.name == PC_ROW)) { return 1; } // a heading or a shell icon (Recycle Bin / This PC) cannot be renamed
                         let e = SendMessageW(ST.with_borrow(|st| st.list), LVM_GETEDITCONTROL, 0, 0) as HWND;
                         if e != 0 as HWND {
                             LABEL_EDIT.store(e as isize, Relaxed);
@@ -3043,7 +3074,8 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             // Shift+F10 in the list (the keyboard's WM_CONTEXTMENU has no position): the selection's menu, else the folder's
             WM_CONTEXTMENU if lp == -1 && ST.with(|c| c.try_borrow().is_ok_and(|st| wp as HWND == st.list)) => {
                 let (_, dir, paths) = selected();
-                if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
+                let special = if desk() { ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).map(|r| r.name.clone()) }) } else { None };
+                if paths.is_empty() && special.as_deref() == Some(PC_ROW) { ctx::pc_menu(h); } else if paths.is_empty() && special.as_deref() == Some(BIN) { ctx::bin_menu(h); } else if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
                 0
             }
             // debounce: 300 ms of quiet, but a stream of changes (a big archive unpacking) still shows every 2 s
@@ -3388,6 +3420,10 @@ mod tests {
         assert_eq!(shown_name(r"C:\Users\Public\Desktop\Steam.lnk", true), "Steam");
         assert_eq!(shown_name("Notes.txt", true), "Notes.txt");
         assert_eq!(shown_name(super::BIN, true), "Корзина");
+        assert_eq!(shown_name(super::PC_ROW, true), "Этот компьютер");
+        assert!(super::is_pc_icon(Path::new(super::PC_ROW)) && super::is_pc_icon(&super::row_path(Path::new("C:\\Users"), super::PC_ROW)));
+        assert!(!super::is_bin(&super::row_path(Path::new("C:\\Users"), super::PC_ROW)));
+        assert_eq!(super::row_path(Path::new("C:\\Users"), super::PC_ROW), std::path::PathBuf::from(super::PC_ROW));
         assert_eq!(shown_name(r"C:\x\Game.URL", true), "Game");
         assert_eq!(shown_name(r"C:\x\Steam.lnk", false), r"C:\x\Steam.lnk");
     }

@@ -70,6 +70,9 @@ thread_local! {
     static LIFT: Cell<Option<Lift>> = const { Cell::new(None) }; // a tile is lifted: it follows the pointer
     static USERM: Cell<bool> = const { Cell::new(false) }; // the user card is open
     static GROUPS: RefCell<Vec<(String, String)>> = const { RefCell::new(Vec::new()) }; // named tile groups: title, first tile's path (lower-case)
+    static GROUPS_VER: Cell<u32> = const { Cell::new(0) }; // group membership / captions changed (the 8.1 layout cache)
+    static POSITIONS: RefCell<HashMap<String, (usize, i32, i32)>> = RefCell::new(HashMap::new()); // 8.1: path -> group, cell column, cell row
+    static POSITIONS_VER: Cell<u32> = const { Cell::new(0) }; // free tile placement changed
     static AUTO: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; // the model's own group starts of the last paint (no named groups yet)
     static RENAME: RefCell<Option<(usize, String)>> = const { RefCell::new(None) }; // the group whose caption is typed, the text so far
     static CLIENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the last paint's client size, px
@@ -151,6 +154,19 @@ pub(super) fn switch_view(v: View) {
     change_view(v);
 }
 
+/// Small real-device input journal. Unlike the view log this records the press/hold/release transitions that cannot be
+/// reproduced reliably by synthetic unit tests (in particular the RT touch driver's mouse-message classification).
+pub(super) fn input_trace(event: &str) {
+    use std::io::Write as _;
+    if let Some(base) = std::env::var_os("ProgramData") {
+        let dir = std::path::PathBuf::from(base).join("WinRust");
+        let _ = std::fs::create_dir_all(&dir);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("start-input.log")) {
+            let _ = writeln!(f, "{} {:?} {event}", unsafe { now_ms() }, MODEL.get());
+        }
+    }
+}
+
 fn change_view(v: View) {
     let old = VIEW.get();
     if old == v { return; }
@@ -206,6 +222,7 @@ pub(super) fn begin() {
     RENAME.set(None);
     OPTS.set(i18n::style::start_opts());
     groups_load();
+    positions_load();
     SCROLLS.set([0; AREAS_MAX as usize]);
     AREAS.with_borrow_mut(|a| a.clear());
     FOCUS.set(0);
@@ -238,6 +255,11 @@ fn tile_model() -> bool {
 
 /// A model's own action (Act::Model(n): a letter jump, a rail button, a group ...); true = the panel closes.
 pub(super) unsafe fn model_act(n: u16) -> bool {
+    // The 8.1 pane's commands come first: its imported pattern actions (60000..64200) share the range of the core's
+    // user rows, new-group place and group captions, and the pane's hits replace Start's while it is open.
+    if MODEL.get() == StartMenu::Win81 && super::start81::personalizing() && super::start81::owns(n) {
+        return super::start81::act(n);
+    }
     if (M_USER..M_USER + 16).contains(&n) {
         return user_act((n - M_USER) as u8);
     }
@@ -261,6 +283,10 @@ pub(super) unsafe fn model_act(n: u16) -> bool {
 /// going (BUSY); nothing else needs a full repaint every second (the 8.1 screen is the whole monitor).
 pub(super) fn tick() -> bool {
     start_profile::flush(false);
+    // The 8.1 pane covers Start: its live tiles and lists do not repaint the whole screen behind it.
+    if personalizing() {
+        return false;
+    }
     let pins = PINNED.lock().map(|p| p.len()).unwrap_or(0);
     let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
     let now = (APPS_GEN.load(Relaxed), pins, note);
@@ -678,9 +704,10 @@ fn cache_icon((key, px): IconKey, ic: HICON) -> HICON {
 /// the rest come with the next paints or the app-list worker (the model leaves the place empty meanwhile).
 pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
     if let Some(icon) = cached_icon(path, px) { return icon; }
-    if tile_model() && !super::FH.get().is_null() {
+    let target_hwnd = if !super::FH.get().is_null() { super::FH.get() } else { super::start_desktop_hwnd() };
+    if tile_model() && !target_hwnd.is_null() {
         if let Some(worker) = &*ICON_WORKER {
-            ICON_WINDOW.store(super::FH.get() as isize, Relaxed);
+            ICON_WINDOW.store(target_hwnd as isize, Relaxed);
             let key = (path.to_vec(), px);
             let mut pending = QUEUED_ICONS.lock().unwrap_or_else(|e| e.into_inner());
             if !pending.contains(&key) && worker.try_send(key.clone()).is_ok() {
@@ -1375,31 +1402,50 @@ pub(super) fn end() {
 /// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
 /// under the pointer, else the first one.
 pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
-    if delta == 0 || alphabet_open() || personalizing() { return; }
+    if delta == 0 || alphabet_open() { return; }
+    // The 8.1 pane scrolls its own content and nothing else: a wheel over it must never switch Home/Apps or close it.
+    if personalizing() {
+        if !horizontal && let Some(a) = AREAS.with_borrow(|v| v.iter().rev().find(|a| a.id == 1).copied()) {
+            wheel_area(&a, delta, false);
+        }
+        return;
+    }
+    // On the root/color pages, retain 8.1's Home/Apps wheel transition.
     if MODEL.get() == StartMenu::Win81 && !horizontal && QUERY.with_borrow(|q| q.is_empty()) {
         if !POWER.get() && !USERM.get() && !pressing() {
+            super::start81::close_personalization();
             change_view(wheel_view(VIEW.get(), delta));
         }
         return;
     }
-    // the area under the pointer; when there is none, the only one (with several, nothing: the Windows 10 rail)
-    let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).or(if v.len() == 1 { v.first() } else { None }).copied());
+    // the topmost area under the pointer; when there is none, the only one (with several, nothing: the Windows 10 rail)
+    let a = AREAS.with_borrow(|v| v.iter().rev().find(|a| inside(a.rc, x, y)).or(if v.len() == 1 { v.first() } else { None }).copied());
     if let Some(a) = a {
-        let step = if horizontal { delta } else { -delta };
-        let id = a.id as usize;
-        let mut pans = PANS.get();
-        let from = SCROLLS.get()[id];
-        let target = pans[id].map_or(from, |pan| pan.to);
-        let to = (target + step * sc(120) / 120).clamp(0, a.max);
-        if to == target { return; }
-        if i18n::style::reduce_motion() {
-            set_scroll(a.id, to);
-        } else {
-            pans[id] = Some(Pan { from, to, began: unsafe { now_ms() } });
-            PANS.set(pans);
-        }
-        BUSY.set(true);
+        wheel_area(&a, delta, horizontal);
     }
+}
+
+/// One wheel step in area `a` (a pan glides there, unless motion is reduced).
+fn wheel_area(a: &Area, delta: i32, horizontal: bool) {
+    let step = if horizontal { delta } else { -delta };
+    let id = a.id as usize;
+    let mut pans = PANS.get();
+    let from = SCROLLS.get()[id];
+    let target = pans[id].map_or(from, |pan| pan.to);
+    let to = (target + step * sc(120) / 120).clamp(0, a.max);
+    if to == target { return; }
+    if i18n::style::reduce_motion() {
+        set_scroll(a.id, to);
+    } else {
+        pans[id] = Some(Pan { from, to, began: unsafe { now_ms() } });
+        PANS.set(pans);
+    }
+    BUSY.set(true);
+}
+
+/// How far area `id` is scrolled now (px).
+pub(super) fn scroll_of(id: u8) -> i32 {
+    SCROLLS.get()[id.min(AREAS_MAX - 1) as usize]
 }
 
 fn wheel_view(view: View, delta: i32) -> View {
@@ -1528,6 +1574,15 @@ struct Press {
     size0: (i32, i32), // the panel's size at the press, logical px
     scr: (i32, i32),   // the pointer on the screen at the press (a resize moves the window under it)
     sample: (u64, i32, f32), // last touch movement, offset, estimated pixels/ms
+    t0: u64,       // when it went down: a release after the hold delay is a hold even when the timer never ran
+}
+
+/// How long a press rests before it is a hold (fly's timer 7; `release` applies it too when the timer was starved).
+pub(super) const HOLD_MS: u64 = 450;
+
+/// How far a press may drift before it is a drag and no longer a hold: a finger rests less precisely than a mouse.
+fn stray_px(touch: bool) -> i32 {
+    if touch { sc(18) } else { sc(10) }
 }
 
 /// A lifted tile (Windows 10 and 8.1 models): pinned app `k` follows the pointer, the others make room.
@@ -1557,6 +1612,12 @@ fn cursor() -> (i32, i32) {
 
 pub(super) fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
     RECTS.with_borrow(|r| r.iter().rev().find(|(rc, _)| inside(*rc, x, y)).copied())
+}
+
+/// The topmost fixed new-group target owns this point. Drag placement, release and edge scrolling all use the same test,
+/// so a tile cannot snap into an ordinary group beneath the overlay or make that overlay drift by scrolling the content.
+pub(super) fn new_group_drop(x: i32, y: i32) -> bool {
+    matches!(hit(x, y), Some((_, Act::Model(M_NEW_GROUP))))
 }
 
 /// The pinned tile `a` can be moved: a tile of the tile models' home page.
@@ -1617,6 +1678,9 @@ pub(super) unsafe fn lift_slot(dc: HDC, rc: RECT) {
 /// While a tile is lifted near an end of scrolling area `id` (call after its scroll_content): the area scrolls on.
 pub(super) fn lift_scroll(id: u8) {
     let Some(l) = LIFT.get() else { return };
+    if new_group_drop(l.x, l.y) {
+        return;
+    }
     let Some(a) = AREAS_NOW.with_borrow(|v| v.iter().find(|a| a.id == id).copied()) else { return };
     let (p, lo, hi) = if a.horizontal { (l.x, a.rc.left, a.rc.right) } else { (l.y, a.rc.top, a.rc.bottom) };
     let d = if p < lo + sc(36) { -sc(12) } else if p > hi - sc(36) { sc(12) } else { 0 };
@@ -1632,12 +1696,18 @@ pub(super) fn lift_scroll(id: u8) {
 /// 10 panel's free edges) a resize.
 pub(super) fn press(x: i32, y: i32, touch: bool) {
     PANS.set([None; AREAS_MAX as usize]);
-    let a = AREAS.with_borrow(|v| v.iter().find(|a| inside(a.rc, x, y)).map(|a| a.id));
+    // The topmost area wins: the 8.1 pane's own vertical area lies over the Start screen's sideways one.
+    let a = AREAS.with_borrow(|v| v.iter().rev().find(|a| inside(a.rc, x, y)).map(|a| a.id));
     let id = a.unwrap_or(u8::MAX);
     let s0 = a.map_or(0, |id| SCROLLS.get()[id as usize]);
     let edge = edge_at(x, y);
+    let now = unsafe { now_ms() };
     PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, edge, size0: size(),
-        scr: cursor(), sample: (unsafe { now_ms() }, s0, 0.0) }));
+        scr: cursor(), sample: (now, s0, 0.0), t0: now }));
+    if MODEL.get() == StartMenu::Win81 {
+        super::start81::color_press(x, y);
+    }
+    input_trace(&format!("down x={x} y={y} touch={touch} area={id} edge={edge}"));
 }
 
 /// The Windows 10 panel's edge at (x, y) that resizes it: 1 the edge away from the bar (its height), 2 the right edge
@@ -1660,41 +1730,76 @@ pub(super) fn edge_at(x: i32, y: i32) -> u8 {
 /// A finger rested 450 ms where it went down (fly's timer 7): a tile lifts; anything else opens its menu when the finger
 /// goes up. true = repaint.
 pub(super) fn hold() -> bool {
-    if alphabet_open() { return false; }
-    let Some(mut p) = PRESS.get() else { return false };
-    if p.dragging || p.strayed || p.edge != 0 || LIFT.get().is_some() {
+    if MODEL.get() == StartMenu::Win81 && super::start81::color_active() {
+        return false; // dragging an in-pane RGB slider is not an item hold
+    }
+    if alphabet_open() {
+        input_trace("hold ignored=alphabet");
         return false;
     }
+    let Some(mut p) = PRESS.get() else {
+        input_trace("hold ignored=no-press");
+        return false;
+    };
+    if p.dragging || p.strayed || p.edge != 0 || LIFT.get().is_some() {
+        input_trace(&format!("hold ignored dragging={} strayed={} edge={} lift={}", p.dragging, p.strayed, p.edge, LIFT.get().is_some()));
+        return false;
+    }
+    let changed = hold_apply(&mut p);
+    PRESS.set(Some(p));
+    changed
+}
+
+/// The hold itself, for a press that never strayed: a movable tile lifts, any other entry is marked (its menu opens when
+/// the finger goes up).
+fn hold_apply(p: &mut Press) -> bool {
     match hit(p.x, p.y) {
         Some((rc, a)) => {
             match movable(a) {
-                Some(k) => lift_begin(k, rc, p.x, p.y),
+                Some(k) => {
+                    input_trace(&format!("hold lift action={a:?} pin={k}"));
+                    lift_begin(k, rc, p.x, p.y);
+                }
                 None => {
+                    input_trace(&format!("hold menu-on-release action={a:?}"));
                     p.held = true;
-                    PRESS.set(Some(p));
                 }
             }
             true
         }
-        None => false,
+        None => {
+            input_trace(&format!("hold ignored=no-hit x={} y={}", p.x, p.y));
+            false
+        }
     }
 }
 
 /// While pressed: a lifted tile follows the pointer and takes the place of the tile it is over; a mouse drag that starts
-/// on a tile lifts it; else past 10 px the pressed area scrolls with the finger (down, or sideways in a horizontal
-/// area). true = repaint.
+/// on a tile lifts it; else past the stray distance the pressed area scrolls with the finger (down, or sideways in a
+/// horizontal area). true = repaint.
 pub(super) fn drag(x: i32, y: i32) -> bool {
     let Some(mut p) = PRESS.get() else { return false };
+    if MODEL.get() == StartMenu::Win81 && super::start81::color_drag(x, y) {
+        return true;
+    }
     if p.edge != 0 {
         let k = sc(100).max(1);
         let c = cursor();
         let grow = if at_top() { c.1 - p.scr.1 } else { p.scr.1 - c.1 };
         return super::start10::resize(p.edge, p.size0, (c.0 - p.scr.0) * 100 / k, grow * 100 / k);
     }
+    let stray = stray_px(p.touch);
     if let Some(mut l) = LIFT.get() {
         (l.x, l.y) = (x, y);
-        if (x - p.x).abs() >= sc(10) || (y - p.y).abs() >= sc(10) {
+        if (x - p.x).abs() >= stray || (y - p.y).abs() >= stray {
             l.moved = true;
+        }
+        // The 8.1 screen places a lifted tile freely (a cell in a group); the other models reorder it by the tile it is over.
+        if MODEL.get() == StartMenu::Win81 {
+            let changed = super::start81::lift_place(l.k, l.gx, l.gy, x, y);
+            let moved = l.moved;
+            LIFT.set(Some(l));
+            return changed || moved; // the lifted preview follows the pointer even while its target cell stays the same
         }
         let over = hit(x, y).and_then(|(_, a)| match a {
             Act::Item(LIST_PINNED, j) => Some(j),
@@ -1711,9 +1816,11 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
         LIFT.set(Some(l));
         return true;
     }
-    if !p.strayed && ((x - p.x).abs() >= sc(10) || (y - p.y).abs() >= sc(10)) {
+    if p.held {
+        return false; // a held entry is a menu press: it neither scrolls nor stops being a hold
+    }
+    if !p.strayed && ((x - p.x).abs() >= stray || (y - p.y).abs() >= stray) {
         p.strayed = true;
-        p.held = false;
         PRESS.set(Some(p));
         if !p.touch {
             if let Some((rc, k)) = hit(p.x, p.y).and_then(|(rc, a)| movable(a).map(|k| (rc, k))) {
@@ -1724,7 +1831,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     }
     let Some(a) = AREAS.with_borrow(|v| v.iter().find(|a| a.id == p.area).copied()) else { return false };
     let d = if a.horizontal { x - p.x } else { y - p.y };
-    if !p.dragging && d.abs() < sc(10) {
+    if !p.dragging && d.abs() < stray {
         return false;
     }
     let offset = (p.s0 - d).clamp(0, a.max);
@@ -1747,24 +1854,41 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
 /// Released: what was under the press, unless it became a drag. A lifted tile stays where it was taken to (the pin
 /// order is saved); lifted and not moved, or held still elsewhere, the entry's menu opens.
 pub(super) fn release(x: i32, y: i32) -> Option<Released> {
-    let p = PRESS.take()?;
+    let Some(mut p) = PRESS.take() else {
+        input_trace(&format!("up ignored=no-press x={x} y={y}"));
+        return None;
+    };
+    let elapsed = unsafe { now_ms() }.saturating_sub(p.t0);
+    input_trace(&format!("up x={x} y={y} touch={} elapsed={elapsed} dragging={} strayed={} held={} lift={}", p.touch, p.dragging, p.strayed, p.held, LIFT.get().is_some()));
+    if MODEL.get() == StartMenu::Win81 && super::start81::color_release() {
+        return None; // an embedded RGB slider never becomes a click or a context-menu hold
+    }
     if p.edge != 0 {
         super::start10::resize_end();
         return None;
     }
+    // A long paint starves the hold timer: the button-up is handled first and used to kill it. A press that stayed put
+    // for the hold delay is a hold here as well.
+    if !p.held && !p.dragging && !p.strayed && LIFT.get().is_none() && !alphabet_open() && elapsed >= HOLD_MS {
+        input_trace("hold at release");
+        hold_apply(&mut p);
+    }
     if let Some(l) = LIFT.take() {
         if !l.moved {
             let a = if super::pin_index(DESKTOP_PIN_PATH) == Some(l.k) { Act::Desktop } else { Act::Item(LIST_PINNED, l.k) };
+            input_trace(&format!("release menu-after-lift action={a:?}"));
             return Some(Released::Menu(a));
         }
-        if let Some((_, Act::Model(M_NEW_GROUP))) = hit(x, y) {
+        if new_group_drop(x, y) {
             new_group(l.k);
         }
         super::pins_save();
         groups_save();
+        positions_save();
         return None;
     }
-    if p.dragging || (p.strayed && alphabet_open()) {
+    // A press that left its place never clicks: it scrolled, moved a tile or was a hold that drifted.
+    if p.dragging || p.strayed {
         let now = unsafe { now_ms() };
         if p.touch && p.dragging && now.saturating_sub(p.sample.0) < 75 && !i18n::style::reduce_motion() {
             if let Some(area) = AREAS.with_borrow(|areas| areas.iter().find(|area| area.id == p.area).copied()) {
@@ -1786,6 +1910,7 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         rename_end(true); // a tap anywhere else keeps the typed caption
     }
     let (rc, a) = h?;
+    input_trace(&format!("release {} action={a:?}", if p.held { "menu" } else { "click" }));
     Some(if p.held { Released::Menu(a) } else { Released::Click(rc, a) })
 }
 
@@ -1796,6 +1921,10 @@ pub(super) fn pressing() -> bool {
 /// The press ends without a click (its button-up was lost: a menu took it, the capture went elsewhere). A lifted tile
 /// stays where it is now.
 pub(super) fn cancel_press() {
+    input_trace("cancel-press");
+    if MODEL.get() == StartMenu::Win81 {
+        super::start81::color_release();
+    }
     if let Some(p) = PRESS.take() {
         if p.edge != 0 {
             super::start10::resize_end();
@@ -1804,6 +1933,7 @@ pub(super) fn cancel_press() {
     if LIFT.take().is_some_and(|l| l.moved) {
         super::pins_save();
         groups_save();
+        positions_save();
     }
 }
 
@@ -1818,6 +1948,7 @@ fn groups_file() -> PathBuf {
 fn groups_load() {
     let v = std::fs::read_to_string(groups_file()).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(t, p)| (t.to_string(), p.to_lowercase())).collect();
     GROUPS.set(v);
+    GROUPS_VER.set(GROUPS_VER.get().wrapping_add(1));
 }
 
 fn groups_save() {
@@ -1826,6 +1957,80 @@ fn groups_save() {
             let _ = std::fs::write(groups_file(), g.iter().map(|(t, p)| format!("{t}\t{p}\n")).collect::<String>());
         }
     });
+}
+
+pub(super) fn groups_ver() -> u32 {
+    GROUPS_VER.get()
+}
+
+fn positions_file() -> PathBuf {
+    appdata_file("topbar-start-tile-pos.txt")
+}
+
+/// Reads the 8.1 free cells. The version line lets a future layout ignore an old file instead of interpreting it as
+/// valid coordinates. Invalid rows and implausibly distant columns are discarded rather than making Start unscrollable.
+fn parse_positions(text: &str) -> HashMap<String, (usize, i32, i32)> {
+    let mut lines = text.lines();
+    let mut map = HashMap::new();
+    if lines.next().map(str::trim) == Some("1") {
+        for line in lines {
+            let mut fields = line.splitn(4, '\t');
+            let (Some(group), Some(col), Some(row), Some(path)) = (fields.next(), fields.next(), fields.next(), fields.next()) else { continue };
+            let (Ok(group), Ok(col), Ok(row)) = (group.parse::<usize>(), col.parse::<i32>(), row.parse::<i32>()) else { continue };
+            if !path.is_empty() && col >= 0 && col <= 1024 && row >= 0 && row < 16 {
+                map.insert(path.to_lowercase(), (group, col, row));
+            }
+        }
+    }
+    map
+}
+
+fn positions_load() {
+    let text = std::fs::read_to_string(positions_file()).unwrap_or_default();
+    POSITIONS.set(parse_positions(&text));
+    POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+}
+
+fn positions_save() {
+    let mut text = String::from("1\n");
+    POSITIONS.with_borrow(|positions| {
+        let mut entries: Vec<_> = positions.iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (path, &(group, col, row)) in entries {
+            text.push_str(&format!("{group}\t{col}\t{row}\t{path}\n"));
+        }
+    });
+    let _ = std::fs::write(positions_file(), text);
+}
+
+pub(super) fn tile_position(path: &str) -> Option<(usize, i32, i32)> {
+    POSITIONS.with_borrow(|positions| positions.get(&path.to_lowercase()).copied())
+}
+
+pub(super) fn set_tile_position(path: &str, group: usize, col: i32, row: i32) -> bool {
+    let key = path.to_lowercase();
+    let changed = POSITIONS.with_borrow_mut(|positions| {
+        if positions.get(&key) == Some(&(group, col, row)) {
+            false
+        } else {
+            positions.insert(key, (group, col, row));
+            true
+        }
+    });
+    if changed {
+        POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+    }
+    changed
+}
+
+fn forget_tile_position(path: &str) {
+    if POSITIONS.with_borrow_mut(|positions| positions.remove(&path.to_lowercase()).is_some()) {
+        POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+    }
+}
+
+pub(super) fn positions_ver() -> u32 {
+    POSITIONS_VER.get()
 }
 
 /// Where the named groups start in the pin order `paths` (lower-case) and their titles; empty = no named groups. A group
@@ -1881,6 +2086,7 @@ fn gids_store(gids: &[usize], titles: &[String]) {
         }
     }
     GROUPS.set(v);
+    GROUPS_VER.set(GROUPS_VER.get().wrapping_add(1));
 }
 
 /// The tile groups of the pinned apps for a model's paint: (first tile, one past the last, title; empty = the model's
@@ -1921,6 +2127,9 @@ fn new_group(k: usize) {
     if k >= g.len() {
         return;
     }
+    if let Some(path) = super::pins().get(k).cloned() {
+        forget_tile_position(&path); // its old group/cell must not follow it into the new group
+    }
     super::pins_move(k, g.len() - 1);
     g.remove(k);
     g.push(titles.len());
@@ -1931,6 +2140,7 @@ fn new_group(k: usize) {
 /// A pinned app is about to leave Start (unpin): the groups keep their tiles.
 fn group_forget(path: &str) {
     if GROUPS.with_borrow(|x| x.is_empty()) {
+        forget_tile_position(path);
         return;
     }
     let (mut g, titles) = gids();
@@ -1946,6 +2156,8 @@ fn group_forget(path: &str) {
         }
     }
     GROUPS.set(v);
+    GROUPS_VER.set(GROUPS_VER.get().wrapping_add(1));
+    forget_tile_position(path);
     groups_save();
 }
 
@@ -1956,6 +2168,9 @@ fn rename_begin(gi: usize) {
     }
     rename_end(true);
     let (g, titles) = gids();
+    if gi >= titles.len() {
+        return; // not a group of this Start (an action code that only looked like a caption)
+    }
     if GROUPS.with_borrow(|x| x.is_empty()) {
         gids_store(&g, &titles); // the model's own groups become the user's
     }
@@ -2377,6 +2592,51 @@ mod tests {
                 _ => panic!("{model:?}: an unmoved pinned tile did not open its menu"),
             }
         }
+    }
+
+    #[test]
+    fn fixed_new_group_target_owns_drop_and_suppresses_edge_scroll() {
+        let zone = RECT { left: 700, top: 100, right: 1000, bottom: 340 };
+        RECTS.set(vec![
+            (zone, Act::Item(LIST_PINNED, 0)), // the group painted beneath the fixed overlay
+            (zone, Act::Model(M_NEW_GROUP)),
+        ]);
+        assert!(new_group_drop(950, 200));
+        assert!(!new_group_drop(650, 200));
+
+        AREAS_NOW.with_borrow_mut(|areas| *areas = vec![Area { id: 0, rc: zone, max: 900, horizontal: true }]);
+        SCROLLS.set([0; AREAS_MAX as usize]);
+        BUSY.set(false);
+        LIFT.set(Some(Lift { k: 0, gx: 0, gy: 0, x: 990, y: 200, sx: 700, sy: 200, moved: true }));
+        lift_scroll(0);
+        assert_eq!(SCROLLS.get()[0], 0, "the fixed target must not scroll out from under the held tile");
+
+        // The same pointer at the content edge does scroll when the overlay is not the topmost hit.
+        RECTS.set(vec![(zone, Act::Item(LIST_PINNED, 0))]);
+        lift_scroll(0);
+        assert!(SCROLLS.get()[0] > 0);
+        LIFT.set(None);
+        AREAS_NOW.with_borrow_mut(|areas| areas.clear());
+        RECTS.set(Vec::new());
+        SCROLLS.set([0; AREAS_MAX as usize]);
+        BUSY.set(false);
+    }
+
+    #[test]
+    fn free_tile_position_file_is_versioned_bounded_and_case_insensitive() {
+        let parsed = parse_positions(concat!(
+            "1\n",
+            "2\t7\t3\tC:\\Apps\\One.EXE\n",
+            "bad\t8\t4\tC:\\Apps\\Bad.exe\n",
+            "0\t-1\t0\tC:\\Apps\\Negative.exe\n",
+            "0\t1025\t0\tC:\\Apps\\Far.exe\n",
+            "0\t0\t16\tC:\\Apps\\Low.exe\n",
+            "0\t0\t0\t\n",
+        ));
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed.get("c:\\apps\\one.exe"), Some(&(2, 7, 3)));
+        assert!(parse_positions("0\n0\t1\t1\tC:\\Apps\\Old.exe\n").is_empty(), "an old layout is not reinterpreted");
+        assert!(parse_positions("2\n0\t1\t1\tC:\\Apps\\Future.exe\n").is_empty(), "an unknown layout is not reinterpreted");
     }
 
     #[test]

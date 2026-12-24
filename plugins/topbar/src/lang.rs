@@ -1,25 +1,44 @@
 //! topbar: lang (split out of main.rs; shares its items through `super::*`).
 use super::*;
 
+/// The layout Windows associates with the input thread that is actually in front. While Start or another bar window is
+/// active Win+Space changes this thread, not the remembered external application's thread.
+pub(crate) unsafe fn active_layout() -> HKL {
+    if own_foreground() {
+        GetKeyboardLayout(0)
+    } else {
+        GetKeyboardLayout(GetWindowThreadProcessId(app_window(), null_mut()))
+    }
+}
+
 /// Next keyboard layout for the app window. Posted to its focused control (that is where Chrome, Office... look for it);
 /// timer 7 checks it took and otherwise presses Win+Space, the system switcher (games, terminals ignore the message).
 /// The installed keyboard layouts and the one the app in front uses.
 pub(crate) unsafe fn layouts() -> (Vec<HKL>, HKL) {
     let mut l: [HKL; 32] = [null_mut(); 32];
     let n = GetKeyboardLayoutList(32, l.as_mut_ptr()).clamp(0, 32) as usize;
-    (l[..n].to_vec(), GetKeyboardLayout(GetWindowThreadProcessId(app_window(), null_mut())))
+    (l[..n].to_vec(), active_layout())
+}
+
+fn language_id(k: HKL) -> u32 {
+    k as usize as u32 & 0xffff
+}
+
+fn short_language(s: &str) -> String {
+    let s = s.to_uppercase();
+    if s == "ENU" { "ENG".into() } else { s }
 }
 
 /// A layout's language as Windows names it in the user's language ("Русский (Россия)"), and its short code ("RUS").
 pub(crate) unsafe fn layout_names(k: HKL) -> (String, String) {
-    let id = k as usize as u32 & 0xffff;
+    let id = language_id(k);
     let get = |what: u32| {
         let mut b = [0u16; 96];
         let n = GetLocaleInfoW(id, what, b.as_mut_ptr(), 96).max(1) as usize - 1;
         String::from_utf16_lossy(&b[..n])
     };
     let short = get(3).to_uppercase(); // LOCALE_SABBREVLANGNAME
-    (get(2), if short == "ENU" { "ENG".into() } else { short }) // LOCALE_SLOCALIZEDDISPLAYNAME
+    (get(2), short_language(&short)) // LOCALE_SLOCALIZEDDISPLAYNAME
 }
 
 /// The input language picker above the language button.
@@ -76,14 +95,25 @@ pub(crate) unsafe fn set_lang(bar: HWND, next: HKL) {
 }
 
 pub(crate) unsafe fn lang_name() -> String {
-    let tid = GetWindowThreadProcessId(app_window(), null_mut());
-    let id = GetKeyboardLayout(tid) as usize as u32 & 0xffff;
+    let id = language_id(active_layout());
     let mut b = [0u16; 16];
     let n = GetLocaleInfoW(id, 3, b.as_mut_ptr(), 16).max(1) as usize - 1; // LOCALE_SABBREVLANGNAME
-    let s = String::from_utf16_lossy(&b[..n]).to_uppercase();
-    if s == "ENU" { "ENG".into() } else { s }
+    short_language(&String::from_utf16_lossy(&b[..n]))
 }
 
 thread_local! {
     pub(crate) static SIG: Cell<(u64, u32)> = const { Cell::new((0, 0)) }; // (hash of the last painted state, ticks since the last repaint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn language_label_uses_the_layout_language_not_its_device_high_word() {
+        assert_eq!(language_id(0xF001_0409usize as HKL), 0x0409);
+        assert_eq!(language_id(0xF002_0419usize as HKL), 0x0419);
+        assert_eq!(short_language("enu"), "ENG");
+        assert_eq!(short_language("rus"), "RUS");
+    }
 }

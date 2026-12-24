@@ -500,9 +500,55 @@ fn pipe_security(allow: Option<&str>) -> Result<Option<SECURITY_ATTRIBUTES>, Str
     Ok(Some(SECURITY_ATTRIBUTES { nLength: size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: sd, bInheritHandle: 0 }))
 }
 
+enum ServeLock {
+    Owned,
+    AlreadyRunning,
+    Untracked,
+}
+
+struct MutexHandle(windows_sys::Win32::Foundation::HANDLE);
+impl Drop for MutexHandle {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Keeps one `rs --serve` per drive across the whole machine (session 0 boot task and elevated desktop processes alike).
+/// The handle is leaked on purpose: closing the last handle destroys the mutex, so holding it open IS the lock until exit.
+fn acquire_serve_mutex(drive: char) -> ServeLock {
+    use windows_sys::Win32::System::Threading::CreateMutexW;
+    for scope in ["Global", "Local"] {
+        let name: Vec<u16> = format!("{scope}\\WinRustRsServe-{drive}").encode_utf16().chain([0]).collect();
+        unsafe {
+            let h = CreateMutexW(ptr::null(), 0, name.as_ptr());
+            if h.is_null() {
+                continue; // e.g. Global namespace denied to a non-elevated caller: try the session namespace
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                return ServeLock::AlreadyRunning;
+            }
+            std::mem::forget(MutexHandle(h));
+            return ServeLock::Owned;
+        }
+    }
+    ServeLock::Untracked // could not create a mutex: serve anyway (FILE_FLAG_FIRST_PIPE_INSTANCE guards the pipe name)
+}
+
 fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     let sa = pipe_security(allow.as_deref())?;
+    // Open the volume before taking the per-drive mutex: a non-elevated starter fails here immediately and never blocks
+    // an elevated service instance from claiming the drive.
     let h = open_volume(drive)?;
+    match acquire_serve_mutex(drive) {
+        ServeLock::Owned => {}
+        ServeLock::AlreadyRunning => {
+            serve_journal(&format!("drive {drive} already has a server; duplicate pid={} exiting", std::process::id()));
+            unsafe { CloseHandle(h) };
+            return Ok(()); // exit code 0 so task RestartOnFailure does not restart the duplicate
+        }
+        ServeLock::Untracked => serve_journal("serve mutex unavailable; continuing with first-pipe guard"),
+    }
     let j = journal(h)?; // read the cursor BEFORE scanning so no change is missed
     let t = Instant::now();
     // A saved snapshot is only a head start: the journal replays everything that changed since it was written.
@@ -523,12 +569,22 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
     });
 
     let name: Vec<u16> = pipe_name(drive).encode_utf16().chain([0]).collect();
-    // the index names every file on the drive, other users' too: it is answered on this PC only, never over the network
-    let pipe = unsafe {
-        CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
-    };
-    if pipe == INVALID_HANDLE_VALUE {
-        return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
+    // the index names every file on the drive, other users' too: it is answered on this PC only, never over the network.
+    // All instances are made at once and never closed: with the maximum reached, nobody who may write to the pipe (which
+    // includes making instances) can add one of their own. Several, because one instance answers one client at a time:
+    // the search pane, the search card and Start ask at the same moment, and with a single instance every other client
+    // got ERROR_PIPE_BUSY and gave up with no results. A client that connects and says nothing holds up only one.
+    const INSTANCES: u32 = 8;
+    let mut pipes = Vec::new();
+    for i in 0..INSTANCES {
+        let first = if i == 0 { FILE_FLAG_FIRST_PIPE_INSTANCE } else { 0 };
+        let pipe = unsafe {
+            CreateNamedPipeW(name.as_ptr(), PIPE_ACCESS_DUPLEX | first, PIPE_TYPE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, INSTANCES, 1 << 16, 1 << 16, 0, sa.as_ref().map_or(ptr::null(), |s| s as *const _))
+        };
+        if pipe == INVALID_HANDLE_VALUE {
+            return Err(format!("cannot create pipe (error {}); is a server already running?", unsafe { GetLastError() }));
+        }
+        pipes.push(pipe as usize);
     }
     serve_journal(&format!("serving {drive} pid={}", std::process::id()));
     {
@@ -538,6 +594,16 @@ fn serve(drive: char, allow: Option<String>) -> Result<(), String> {
             serve_journal(&format!("alive entries={}", idx.lock().map(|i| i.idx.len()).unwrap_or(0)));
         });
     }
+    let own = pipes.pop().unwrap_or_default();
+    for pipe in pipes {
+        let idx = idx.clone();
+        thread::spawn(move || answer(pipe as HANDLE, drive, &idx));
+    }
+    answer(own as HANDLE, drive, &idx)
+}
+
+/// One pipe instance: a client at a time, for ever.
+fn answer(pipe: HANDLE, drive: char, idx: &Mutex<Shared>) -> ! {
     loop {
         let ok = unsafe { ConnectNamedPipe(pipe, ptr::null_mut()) };
         if ok != 0 || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED {
@@ -573,32 +639,269 @@ fn bench(drive: char, args: &[String]) -> Result<(), String> {
 }
 
 const TASK: &str = "rs-search";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn ps(script: &str) -> Result<String, String> {
-    let o = std::process::Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-        .map_err(|e| format!("cannot run powershell: {e}"))?;
-    if o.status.success() {
-        Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+/// Native tools only: PowerShell exits 0 on non-terminating cmdlet errors (so a failed Register-ScheduledTask looked like
+/// a successful install on Kit 73's Surface) and ScheduledTasks cmdlets are unreliable on 15035 ARM32 / ConstrainedLanguage.
+fn tool(program: &str, args: &[&str]) -> Result<String, String> {
+    tool_timeout(program, args, 90)
+}
+
+/// Bounded native tool run: never let `schtasks`/`taskkill`/`whoami` hang `--install` forever (Kit 75 saw schtasks
+/// stuck Queued). Output is drained on threads so a full pipe buffer cannot deadlock the child.
+fn tool_timeout(program: &str, args: &[&str], limit_secs: u64) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
+    let mut so = child.stdout.take().unwrap();
+    let mut se = child.stderr.take().unwrap();
+    let (tx_o, rx_o) = std::sync::mpsc::channel();
+    let (tx_e, rx_e) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut so, &mut v); let _ = tx_o.send(v); });
+    std::thread::spawn(move || { let mut v = Vec::new(); let _ = std::io::Read::read_to_end(&mut se, &mut v); let _ = tx_e.send(v); });
+    let t0 = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break Ok(s),
+            Ok(None) if t0.elapsed().as_secs() < limit_secs => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => break Err(()),
+            Err(_) => break Err(()),
+        }
+    };
+    let Ok(status) = status else {
+        let _ = child.kill();
+        let _ = child.wait();
+        let msg = format!("{program} {:?} timed out after {limit_secs} s (killed)", args);
+        install_log(&msg);
+        return Err(msg);
+    };
+    let stdout = rx_o.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    let stderr = rx_e.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    let text = format!("{}{}", String::from_utf8_lossy(&stdout), String::from_utf8_lossy(&stderr));
+    if status.success() {
+        Ok(text.trim().to_string())
     } else {
-        Err(String::from_utf8_lossy(&o.stderr).into_owned())
+        Err(format!("{program} {:?} failed (exit {:?}): {}", args, status.code(), text.trim()))
     }
 }
 
+/// Serializes `rs.exe --install` / `rs.exe --uninstall` across processes: overlapping fresh-install runs had one
+/// run's uninstall taskkilling the other run's `--install` mid-way (Kit 77).
+struct RsInstallMutex(isize);
+impl RsInstallMutex {
+    fn acquire() -> Result<Self, String> {
+        unsafe {
+            use windows_sys::Win32::{Foundation::{ERROR_ALREADY_EXISTS, CloseHandle, GetLastError}, System::Threading::CreateMutexW};
+            let name: Vec<u16> = "Local\\WinRustRsInstallMutex".encode_utf16().chain([0]).collect();
+            let h = CreateMutexW(std::ptr::null(), 0, name.as_ptr());
+            if h.is_null() {
+                return Ok(Self(0)); // could not create the mutex: don't block install on that alone
+            }
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(h);
+                install_log("another rs.exe install/uninstall is already running; refusing to overlap");
+                return Err("another rs.exe install or uninstall is already running — wait for it to finish".into());
+            }
+            install_log("acquired install mutex");
+            Ok(Self(h as isize))
+        }
+    }
+}
+impl Drop for RsInstallMutex {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+        }
+    }
+}
+
+/// Only long-running search servers (`--serve`) may be killed during install cleanup — never a concurrent
+/// `rs.exe --install` or `rs.exe --uninstall` (or an interactive query).
+fn is_serve_cmdline(cmd: &str) -> bool {
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    toks.iter().any(|t| t.eq_ignore_ascii_case("--serve")) && !toks.iter().any(|t| t.eq_ignore_ascii_case("--install") || t.eq_ignore_ascii_case("--uninstall"))
+}
+
+fn install_log(line: &str) {
+    use std::io::Write;
+    eprintln!("[rs-install] {line}");
+    let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let dir = env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust")).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\WinRust"));
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("diag-rs-install.log")) {
+        let _ = writeln!(f, "[{t}] {line}");
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&apos;")
+}
+
+/// Boot-time SYSTEM task XML (S-1-5-18 needs no password). Windows' own built-in SYSTEM tasks omit <LogonType>
+/// (Principal is just UserId S-1-5-18 + RunLevel): Kit 74 on build 15035 rejected <LogonType>ServiceAccount</LogonType>
+/// with "(2,242):LogonType:ServiceAccount ... incorrectly formatted or out of range". Registered via `schtasks /XML`
+/// as src/install/session.rs does for the shell's other 15035 tasks.
+fn task_xml(exe: &std::path::Path, drive: char, sid: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+         <Triggers><BootTrigger><Enabled>true</Enabled></BootTrigger></Triggers>\
+         <Principals><Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal></Principals>\
+         <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><AllowHardTerminate>true</AllowHardTerminate><StartWhenAvailable>true</StartWhenAvailable>\
+         <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><Priority>4</Priority>\
+         <RestartOnFailure><Interval>PT1M</Interval><Count>3</Count></RestartOnFailure></Settings>\
+         <Actions Context=\"Author\"><Exec><Command>{}</Command><Arguments>-d {drive} --serve --allow {}</Arguments><WorkingDirectory>{}</WorkingDirectory></Exec></Actions></Task>",
+        xml_escape(&exe.display().to_string()),
+        xml_escape(sid),
+        xml_escape(&install_dir().display().to_string())
+    )
+}
+
+/// Command line for the non-XML `schtasks /Create /TR` fallback (no XML parser involved).
+fn task_run_tr(exe: &std::path::Path, drive: char, sid: &str) -> String {
+    format!("\"{}\" -d {} --serve --allow {}", exe.display(), drive, sid)
+}
+
+fn task_cli_create_args(task_name: &str, tr: &str) -> Vec<String> {
+    ["/Create", "/TN", task_name, "/TR", tr, "/SC", "ONSTART", "/RU", "SYSTEM", "/RL", "HIGHEST", "/F"]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+}
+
+/// Only our own service tasks: exact legacy `rs-search` or `rs-search-<letter>`. A trailing slash/name like
+/// `rs-search-helper` is never touched.
+fn is_service_task(name: &str) -> bool {
+    let n = name.trim().trim_start_matches('\\');
+    if n.eq_ignore_ascii_case(TASK) {
+        return true;
+    }
+    n.len() == TASK.len() + 2 && n.as_bytes()[TASK.len()] == b'-' && n.as_bytes()[TASK.len() + 1].is_ascii_alphabetic()
+}
+
+/// Existing service task names (without the leading backslash) from `schtasks /Query /FO CSV /NH`.
+fn existing_service_tasks(csv: &str) -> Vec<String> {
+    csv.lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix('"')?;
+            let end = rest.find('"')?;
+            let name = rest[..end].trim_start_matches('\\');
+            is_service_task(name).then(|| name.to_string())
+        })
+        .collect()
+}
+
 fn install_dir() -> std::path::PathBuf {
-    std::path::Path::new(&env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into())).join("rs-search")
+    PathBuf::from(&env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into())).join("rs-search")
+}
+
+/// PIDs of running rs.exe processes other than our own (taskkill /IM rs.exe from an installer named rs.exe would kill
+/// the installer itself mid-install).
+fn other_rs_pids(csv: &str, self_pid: u32) -> Vec<u32> {
+    csv.lines()
+        .filter_map(|line| {
+            let rest = line.trim_start().strip_prefix('"')?;
+            let img_end = rest.find('"')?;
+            if !rest[..img_end].eq_ignore_ascii_case("rs.exe") {
+                return None;
+            }
+            let tail = rest[img_end + 1..].trim_start_matches(',').trim_start_matches('"');
+            let pid_end = tail.find('"')?;
+            let pid: u32 = tail[..pid_end].parse().ok()?;
+            (pid != self_pid && pid != 0).then_some(pid)
+        })
+        .collect()
+}
+
+/// Ends old instances and deletes their tasks so a locked `Program Files\rs-search\rs.exe` cannot survive into the
+/// new install (fresh-install saw "could not move C:\Program Files\rs-search" on the device).
+fn stop_and_delete_service_tasks() -> Result<(), String> {
+    install_log("cleanup: querying scheduled tasks");
+    let csv = tool("schtasks", &["/Query", "/FO", "CSV", "/NH"]).unwrap_or_else(|e| {
+        install_log(&format!("task list failed: {e}"));
+        String::new()
+    });
+    let names = existing_service_tasks(&csv);
+    install_log(&format!("cleanup: ending {} service task(s) {names:?}", names.len()));
+    for name in &names {
+        if let Err(e) = tool("schtasks", &["/End", "/TN", name]) {
+            install_log(&format!("schtasks /End {name}: {e}"));
+        }
+    }
+    install_log("cleanup: checking running rs.exe processes");
+    match tool("tasklist", &["/FI", "IMAGENAME eq rs.exe", "/FO", "CSV", "/NH"]) {
+        Ok(list) => {
+            for pid in other_rs_pids(&list, std::process::id()) {
+                let cmd = winrust_common::proc::cmdline(pid).unwrap_or_default();
+                if !is_serve_cmdline(&cmd) {
+                    install_log(&format!("leaving non-serve rs.exe pid={pid} alone (cmd={cmd:?})"));
+                    continue;
+                }
+                install_log(&format!("ending stale rs.exe --serve pid={pid}"));
+                let pid_s = pid.to_string();
+                let _ = tool("taskkill", &["/F", "/PID", &pid_s]);
+            }
+        }
+        Err(e) => install_log(&format!("tasklist failed: {e}")),
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    for name in &names {
+        for attempt in 0..5 {
+            install_log(&format!("cleanup: schtasks /Delete {name} (attempt {})", attempt + 1));
+            match tool("schtasks", &["/Delete", "/TN", name, "/F"]) {
+                Ok(out) => {
+                    install_log(&format!("deleted task {name}: {out}"));
+                    break;
+                }
+                Err(e) if attempt < 4 => {
+                    install_log(&format!("delete {name} retry {attempt}: {e}"));
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn pipe_up(drive: char) -> bool {
+    std::fs::OpenOptions::new().read(true).write(true).open(winrust_common::search::pipe_name(drive)).is_ok()
+}
+
+/// Starts `rs --serve` directly, detached from the installer's/search caller's console and lifetime. On 15035 ARM32 a
+/// SYSTEM background task started by `schtasks /Run` sits in `Queued` indefinitely (never launches its process), whereas
+/// a directly started elevated `rs.exe` scans in 4-7 s and serves immediately.
+fn spawn_server(exe: &std::path::Path, drive: char, sid: &str) -> Result<u32, String> {
+    use std::os::windows::process::CommandExt;
+    let child = std::process::Command::new(exe)
+        .args(["-d", &drive.to_string(), "--serve", "--allow", sid])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW | 0x0000_0200) // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+        .spawn()
+        .map_err(|e| format!("cannot start {} --serve: {e}", exe.display()))?;
+    Ok(child.id()) // Child dropped without wait: Windows does not kill the child when the launcher exits
 }
 
 /// Runs `rs --serve` for every fixed NTFS drive at boot, as SYSTEM, from Program Files (admin-only writable:
 /// a SYSTEM task must never run a binary from a user-writable folder). The installing user gets the pipes.
+/// Success is only reported once the named pipe actually accepts a connection.
 fn install() -> Result<(), String> {
+    let _guard = RsInstallMutex::acquire()?;
+    install_log("install step: resolving user SID");
     // the installer passes the signed-in user's SID when UAC was answered with another administrator
     let (sid, who) = match env::var(winrust_common::reg::SID_ENV).ok().filter(|s| winrust_common::reg::valid_sid(s)) {
         Some(sid) => (sid, String::new()),
         None => {
-            let who = ps("whoami /user /fo csv /nh")?;
-            (who.trim().rsplit('"').nth(1).unwrap_or("").to_string(), who) // "DOM\user","S-1-5-..."
+            let who = tool("whoami", &["/user", "/fo", "csv", "/nh"])?;
+            (who.trim().rsplit('"').nth(1).unwrap_or("").trim().to_string(), who) // "DOM\user","S-1-5-..."
         }
     };
     if !winrust_common::reg::valid_sid(&sid) {
@@ -608,36 +911,112 @@ fn install() -> Result<(), String> {
     if drives.is_empty() {
         return Err("no fixed NTFS drives found".into());
     }
-    let _ = ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | Stop-ScheduledTask; Start-Sleep 1"));
+    install_log(&format!("install begin: drives={drives:?} sid={sid}"));
+    stop_and_delete_service_tasks()?;
     let dir = install_dir();
     let dst = dir.join("rs.exe");
     let me = env::current_exe().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e} (run as admin)", dir.display()))?;
     if me.canonicalize().ok() != dst.canonicalize().ok() {
-        std::fs::copy(&me, &dst).map_err(|e| format!("copy to {}: {e}", dst.display()))?;
+        let want_len = std::fs::metadata(&me).map(|m| m.len()).unwrap_or(0);
+        let mut last_err = String::new();
+        let mut copied = false;
+        for attempt in 0..20 {
+            match std::fs::copy(&me, &dst) {
+                Ok(n) if n == want_len => {
+                    copied = true;
+                    break;
+                }
+                Ok(n) => last_err = format!("copied {n} of {want_len} bytes"),
+                Err(e) => last_err = e.to_string(),
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            if attempt == 5 {
+                let _ = stop_and_delete_service_tasks();
+            }
+        }
+        if !copied {
+            return Err(format!("copy to {}: {last_err}", dst.display()));
+        }
     }
-    let list = drives.iter().map(|d| format!("'{d}'")).collect::<Vec<_>>().join(",");
-    ps(&format!(
-        "Unregister-ScheduledTask -TaskName {TASK} -Confirm:$false -ErrorAction SilentlyContinue; \
-         $t = New-ScheduledTaskTrigger -AtStartup; \
-         $s = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -Priority 4 -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); \
-         foreach ($d in {list}) {{ \
-           $a = New-ScheduledTaskAction -Execute '{exe}' -Argument \"-d $d --serve --allow {sid}\"; \
-           Register-ScheduledTask -TaskName \"{TASK}-$d\" -Action $a -Trigger $t -Settings $s -User SYSTEM -RunLevel Highest -Force | Out-Null; \
-           Start-ScheduledTask -TaskName \"{TASK}-$d\" \
-         }}",
-        exe = dst.display()
-    ))?;
+    install_log("binary in place");
+    // Stored beside rs.exe (admin-only writable) so elevated search clients can restart --serve with the right --allow SID.
+    std::fs::write(dir.join("allow-sid.txt"), format!("{sid}\r\n")).map_err(|e| format!("write allow-sid.txt: {e}"))?;
+    for &d in &drives {
+        install_log(&format!("install step: registering and starting drive {d} service"));
+        let task_name = format!("rs-search-{d}");
+        let xml = task_xml(&dst, d, &sid);
+        let tmp = env::temp_dir().join(format!("rs-task-{d}-{}.xml", std::process::id()));
+        let mut bytes = vec![0xFF, 0xFE];
+        bytes.extend(xml.encode_utf16().flat_map(u16::to_le_bytes));
+        std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        let create = tool("schtasks", &["/Create", "/TN", &task_name, "/XML", &tmp.to_string_lossy(), "/F"]);
+        let _ = std::fs::remove_file(&tmp);
+        match create {
+            Ok(out) => install_log(&format!("created task {task_name} from XML: {out}")),
+            Err(xml_err) => {
+                install_log(&format!("XML task create failed for {task_name}: {xml_err}; trying schtasks /TR /RU SYSTEM"));
+                let tr = task_run_tr(&dst, d, &sid);
+                let args = task_cli_create_args(&task_name, &tr);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                tool("schtasks", &refs).map_err(|cli_err| format!("create {task_name} task: XML failed ({xml_err}); fallback failed ({cli_err})"))?;
+                install_log(&format!("created task {task_name} via schtasks /TR fallback"));
+            }
+        }
+        // Start now directly (proven on 15035); the boot task and /Run cover reboot. The per-drive mutex makes sure only
+        // one --serve instance indexes and serves the drive even if both paths start a process.
+        let pid = spawn_server(&dst, d, &sid).map_err(|e| {
+            install_log(&format!("direct serve start failed for {d}: {e}"));
+            e
+        })?;
+        let task_run = match tool("schtasks", &["/Run", "/TN", &task_name]) {
+            Ok(out) => format!("ok ({out})"),
+            Err(e) => format!("failed ({e})"),
+        };
+        install_log(&format!("task rs-search-{d} created; started rs.exe --serve directly (pid {pid}); schtasks /Run {task_run}; waiting for pipe"));
+        let deadline = Instant::now() + Duration::from_secs(25);
+        let mut up = pipe_up(d);
+        while !up && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(200));
+            up = pipe_up(d);
+        }
+        if !up {
+            let q = tool("schtasks", &["/Query", "/TN", &format!("rs-search-{d}"), "/FO", "LIST", "/V"]).unwrap_or_default();
+            install_log(&format!("task rs-search-{d} never served its pipe:\n{q}"));
+            return Err(format!("rs-search-{d} task did not start its search pipe within 25 s; see ProgramData\\WinRust\\diag-rs-serve.log and serve-{d}.log"));
+        }
+        install_log(&format!("pipe rs-search-{d} is answering"));
+    }
     let names: Vec<String> = drives.iter().map(|d| format!("{d}:")).collect();
-    println!("installed to {} for {} and started; runs at every boot. Query with: rs <term>", dst.display(), names.join(" "));
+    println!("installed to {} and verified serving {}. Query with: rs <term>", dst.display(), names.join(" "));
     Ok(())
 }
 
 fn uninstall() -> Result<(), String> {
-    ps(&format!("Get-ScheduledTask -TaskName '{TASK}*' -ErrorAction SilentlyContinue | ForEach-Object {{ Stop-ScheduledTask -InputObject $_; Unregister-ScheduledTask -InputObject $_ -Confirm:$false }}; Start-Sleep 1"))?;
-    let _ = std::fs::remove_dir_all(install_dir());
+    let _guard = RsInstallMutex::acquire()?;
+    install_log("uninstall begin");
+    stop_and_delete_service_tasks()?;
+    let dir = install_dir();
+    for attempt in 0..20 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) if attempt < 19 => {
+                if attempt == 4 {
+                    let _ = stop_and_delete_service_tasks();
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                let _ = e;
+            }
+            Err(e) => {
+                install_log(&format!("could not remove {}: {e}", dir.display()));
+                return Err(format!("cannot remove {} (a search service process may still hold it): {e}", dir.display()));
+            }
+        }
+    }
     // the service's saved indexes live in SYSTEM's profile
     let _ = std::fs::remove_dir_all(PathBuf::from(env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join(r"System32\config\systemprofile\AppData\Local\rs-search"));
+    install_log("uninstall complete");
     println!("uninstalled");
     Ok(())
 }
@@ -703,6 +1082,12 @@ fn main() {
                 serve_journal(&format!("PANIC {info}"));
                 default(info);
             }));
+        } else if matches!(cmd, Some("--install" | "--uninstall")) {
+            let default = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                install_log(&format!("PANIC pid={} {info}", std::process::id()));
+                default(info);
+            }));
         }
         let r = match cmd {
             Some("--serve") => {
@@ -718,6 +1103,9 @@ fn main() {
             _ => uninstall(),
         };
         if let Err(e) = r {
+            if matches!(cmd, Some("--install" | "--uninstall")) {
+                install_log(&format!("FAILED (exit 1): {e}"));
+            }
             eprintln!("{e}");
             std::process::exit(1);
         }
@@ -763,6 +1151,43 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_task_xml_runs_system_at_boot_with_expected_arguments() {
+        let xml = task_xml(std::path::Path::new(r"C:\Program Files\rs-search\rs.exe"), 'C', "S-1-5-21-1-2-3-1001");
+        assert!(xml.contains("<Principal id=\"Author\"><UserId>S-1-5-18</UserId><RunLevel>HighestAvailable</RunLevel></Principal>"));
+        assert!(!xml.contains("<LogonType>"), "15035 schtasks rejects ServiceAccount LogonType; SYSTEM tasks omit it");
+        assert!(xml.contains("<BootTrigger><Enabled>true</Enabled></BootTrigger>"));
+        assert!(xml.contains("<Command>C:\\Program Files\\rs-search\\rs.exe</Command>"));
+        assert!(xml.contains("<Arguments>-d C --serve --allow S-1-5-21-1-2-3-1001</Arguments>"));
+        assert!(xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
+        assert!(!xml.contains("powershell"));
+        assert_eq!(xml_escape(r#"a&b<"c">"#), "a&amp;b&lt;&quot;c&quot;&gt;");
+        let tr = task_run_tr(std::path::Path::new(r"C:\Program Files\rs-search\rs.exe"), 'C', "S-1-5-21-1-2-3-1001");
+        assert_eq!(tr, r#""C:\Program Files\rs-search\rs.exe" -d C --serve --allow S-1-5-21-1-2-3-1001"#);
+        let args = task_cli_create_args("rs-search-C", &tr);
+        assert!(args.windows(2).any(|w| w == ["/RU", "SYSTEM"]) && args.windows(2).any(|w| w == ["/SC", "ONSTART"]));
+        assert!(!args.iter().any(|a| a.contains("powershell")));
+    }
+
+    #[test]
+    fn serve_mutex_lets_only_one_process_claim_a_drive() {
+        assert!(matches!(acquire_serve_mutex('!'), ServeLock::Owned));
+        assert!(matches!(acquire_serve_mutex('!'), ServeLock::AlreadyRunning));
+        assert!(matches!(acquire_serve_mutex('@'), ServeLock::Owned));
+    }
+
+    #[test]
+    fn service_task_and_pid_parsers_touch_only_our_tasks_and_never_kill_self() {
+        assert!(is_service_task(r"\rs-search-C") && is_service_task("RS-SEARCH-c"));
+        assert!(is_service_task(r"\rs-search")); // legacy non-drive task
+        assert!(!is_service_task(r"\rs-search-helper") && !is_service_task(r"\rs-launcher") && !is_service_task(r"\topbar"));
+        let csv = "\"\\rs-search-C\",\"\",\"Ready\"\r\n\"\\rs-search-helper\",\"\",\"Ready\"\r\n\"\\rs-search-D\",\"\",\"Disabled\"\r\n\"\\rs-launcher\",\"\",\"Ready\"\r\n";
+        assert_eq!(existing_service_tasks(csv), vec!["rs-search-C".to_string(), "rs-search-D".to_string()]);
+        let list = "\"rs.exe\",\"111\",\"Services\",\"0\",\"10,000 K\"\r\n\"rs.exe\",\"222\",\"Console\",\"1\",\"10,000 K\"\r\nINFO: No tasks are running which match the specified criteria.\r\n";
+        assert_eq!(other_rs_pids(list, 222), vec![111]);
+        assert_eq!(other_rs_pids(list, 999), vec![111, 222]);
+    }
 
     fn sample() -> Index {
         let mut idx = Index::new();
@@ -884,6 +1309,17 @@ mod tests {
         assert!(idx.arena.len() < 4 << 20, "arena was not compacted: {}", idx.arena.len());
         assert_eq!(idx.get(20).unwrap().1, big);
         assert_eq!(full_path(&idx, 'C', 12), "C:\\Users\\Docs\\hosts");
+    }
+
+    #[test]
+    fn serve_cmdline_filter_never_kills_installers_or_queries() {
+        assert!(is_serve_cmdline(r#""C:\Program Files\rs-search\rs.exe" -d C --serve --allow S-1-5-18"#));
+        assert!(is_serve_cmdline("rs.exe --serve"));
+        assert!(!is_serve_cmdline(r#""C:\kit\rs.exe" --install"#));
+        assert!(!is_serve_cmdline("rs.exe --uninstall"));
+        assert!(!is_serve_cmdline("rs.exe hosts"));
+        assert!(!is_serve_cmdline("rs.exe --install --serve"));
+        assert!(!is_serve_cmdline("rs.exe --observer"));
     }
 
     #[test]

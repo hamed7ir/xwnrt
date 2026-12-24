@@ -40,7 +40,11 @@ impl Journal {
 
     fn entries(&self) -> Result<Vec<Entry>, String> {
         let path = self.0.display();
-        let text = fs::read_to_string(&self.0).map_err(|e| format!("{path}: {e}"))?;
+        let text = match fs::read_to_string(&self.0) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(format!("{path}: {e}")),
+        };
         i18n::journal::parse_all(&text)
             .map_err(|line| tf!("{path}: повреждена строка журнала {line}", "{path}: invalid journal record on line {line}", ja: "{path}: {line} 行目のジャーナル レコードが無効です", pt: "{path}: registro de diário inválido na linha {line}", zh: "{path}：第 {line} 行的日志记录无效"))
     }
@@ -51,7 +55,12 @@ impl Journal {
             return Ok(());
         }
         let line = e.line().ok_or(tf!("не могу сохранить старое значение: {e:?}", "cannot save the old value: {e:?}", ja: "古い値を保存できません: {e:?}", pt: "não foi possível salvar o valor antigo: {e:?}", zh: "无法保存旧值：{e:?}"))?;
-        let mut f = fs::OpenOptions::new().append(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
+        // The journal folder/file may have been removed since open() (rollback cleanup, old updater_sync removing
+        // C:\Program Files\WinRust wholesale): recreate them so set_svc/set_reg never fail with os error 3.
+        if let Some(parent) = self.0.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let mut f = fs::OpenOptions::new().append(true).create(true).open(&self.0).map_err(|e| format!("{}: {e}", self.0.display()))?;
         writeln!(f, "{line}").and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", self.0.display()))
     }
 

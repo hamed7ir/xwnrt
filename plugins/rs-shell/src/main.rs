@@ -188,7 +188,14 @@ fn log(msg: &str) {
 fn run_shell() {
     unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     log("start");
-    start_app_runtime();
+    let warm = winrust_common::style::warm_shell();
+    if warm {
+        // Kit 77 warm mode: keep one Explorer shell alive for immersive shell services, hidden under our desktop.
+        winrust_common::uwp::ensure_warm_shell();
+        winrust_common::uwp::start_warm_chrome_watch();
+    } else {
+        start_app_runtime();
+    }
     watch_stray_windows(); // Explorer is gone here: keep its dialogs (the "open this file" chooser) on screen (#191)
     // without explorer a minimized window is drawn as a little caption stub on the desktop (apps started with
     // --minimized left grey rectangles over the icons): hide them, the bar lists the windows anyway
@@ -275,11 +282,12 @@ fn registered_shell() -> bool {
 struct DesktopPolicy {
     replace: bool,
     custom_desktop: bool,
+    warm: bool,
 }
 
 impl DesktopPolicy {
-    fn new(replace: bool, native: bool) -> Self {
-        Self { replace: replace && !native, custom_desktop: !native }
+    fn new(replace: bool, native: bool, warm: bool) -> Self {
+        Self { replace: replace && !native && !warm, custom_desktop: !native || warm, warm }
     }
 }
 
@@ -391,15 +399,19 @@ fn overlay() {
         log("overlay standing down: rs-shell is this user's registered shell");
         return;
     }
-    let policy = DesktopPolicy::new(replace_on(), winrust_common::style::native_desktop());
+    let policy = DesktopPolicy::new(replace_on(), winrust_common::style::native_desktop(), winrust_common::style::warm_shell());
     let replace = policy.replace;
-    log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
+    log(&format!("overlay start (replace explorer: {replace}, custom desktop: {}, warm shell: {})", policy.custom_desktop, policy.warm));
     // Explorer kept as the shell: it must be up before the bar and our desktop (each waits for it too), or it never becomes the
     // shell; and the watch below must not count the waiting bar as one that keeps dying
     if !replace {
         let t = Instant::now();
         let ok = winrust_common::settings::wait_for_explorer(Duration::from_secs(45));
         log(&format!("explorer shell {} after {} s", if ok { "up" } else { "not up" }, t.elapsed().as_secs()));
+        if policy.warm {
+            winrust_common::uwp::ensure_warm_shell();
+            winrust_common::uwp::start_warm_chrome_watch();
+        }
     }
     if replace { watch_stray_windows(); } // Explorer is ended below: keep its dialogs on screen (#191)
     let wp = thread::spawn(|| winrust_common::wallpaper::bmp(false)); // the BMP the desktop window paints; the system wallpaper stays Explorer's
@@ -455,6 +467,20 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
                     start_native_explorer();
                 }
                 start_native_menu(&desktop);
+            }
+        } else if policy.warm {
+            // Warm mode keeps our desktop up AND keeps a shell Explorer alive for UWP uncloaking; never ends either.
+            if !unsafe { GetShellWindow() }.is_null() {
+                native_missing_since = Instant::now();
+            }
+            if native_retry.elapsed() >= Duration::from_secs(15) {
+                native_retry = Instant::now();
+                if native_missing_since.elapsed() >= Duration::from_secs(30)
+                    && winrust_common::proc::shell_explorers().is_empty()
+                    && unsafe { GetShellWindow() }.is_null()
+                {
+                    winrust_common::uwp::ensure_warm_shell();
+                }
             }
         }
         if replace && !killed {
@@ -548,7 +574,7 @@ fn main() {
         ["--overlay"] => { overlay(); 0 }
         ["--uwp-diag", ..] => { uwp_diag(&a[1..]); 0 }
         ["--dry-run"] => {
-            println!("desktop policy: {:?}", DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1)));
+            println!("desktop policy: {:?}", DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1), winrust_common::style::warm_shell()));
             println!("wallpaper: {:?}", reg::get_text(r"HKCU\Control Panel\Desktop", "WallPaper"));
             autostart().iter().for_each(|c| println!("autostart: {c}"));
             println!("topbar: {} ({})", find_exe("topbar.exe").display(), if find_exe("topbar.exe").exists() { "found" } else { "MISSING" });
@@ -582,10 +608,20 @@ mod tests {
     fn native_desktop_overrides_replacement_and_prevents_desktop_respawn() {
         use super::DesktopPolicy;
         for replace in [false, true] {
-            assert_eq!(DesktopPolicy::new(replace, true), DesktopPolicy { replace: false, custom_desktop: false });
+            assert_eq!(DesktopPolicy::new(replace, true, false), DesktopPolicy { replace: false, custom_desktop: false, warm: false });
         }
-        assert_eq!(DesktopPolicy::new(true, false), DesktopPolicy { replace: true, custom_desktop: true });
-        assert_eq!(DesktopPolicy::new(false, false), DesktopPolicy { replace: false, custom_desktop: true });
+        assert_eq!(DesktopPolicy::new(true, false, false), DesktopPolicy { replace: true, custom_desktop: true, warm: false });
+        assert_eq!(DesktopPolicy::new(false, false, false), DesktopPolicy { replace: false, custom_desktop: true, warm: false });
+    }
+
+    #[test]
+    fn warm_shell_keeps_explorer_and_uses_custom_desktop() {
+        use super::DesktopPolicy;
+        for replace in [false, true] {
+            for native in [false, true] {
+                assert_eq!(DesktopPolicy::new(replace, native, true), DesktopPolicy { replace: false, custom_desktop: true, warm: true });
+            }
+        }
     }
     use super::{exe_path, may_end_explorer};
     use std::time::Duration;

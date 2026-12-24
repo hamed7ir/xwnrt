@@ -282,6 +282,20 @@ pub unsafe fn bin_menu(h: HWND) {
     }
 }
 
+/// Right click on the desktop's This PC icon: Open (our This PC view) and Properties (System properties), in the same
+/// themed WinRust menu as the Recycle Bin and folder menus.
+pub unsafe fn pc_menu(h: HWND) {
+    let mut m = Menu::new();
+    m.item(OPEN, "\u{E8E5}", l_open()).bold();
+    m.sep();
+    m.item(PROPS, "\u{E946}", l_props());
+    match wm::popup(h, m, menu_at()) {
+        Pick::Item(OPEN) => open_this_pc(),
+        Pick::Item(PROPS) => properties(&PathBuf::from(PC_ROW)),
+        _ => {}
+    }
+}
+
 // ---------------------------------------------------------------- a folder's empty space, the desktop
 
 /// WinRust Settings on one of its pages when it is installed, else Windows' own page.
@@ -341,7 +355,7 @@ pub unsafe fn bg_menu(h: HWND) {
         view.sep();
         view.item(7, "\u{E7B3}", t!("Отображать значки рабочего стола", "Show desktop icons", ja: "デスクトップ アイコンの表示", pt: "Mostrar ícones da área de trabalho", zh: "显示桌面图标")).checked(!icons_hidden());
     }
-    m.submenu("\u{E8A9}", t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"), view);
+    if desk() { m.quick_submenu("\u{E8A9}", t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"), view); } else { m.submenu("\u{E8A9}", t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"), view); }
 
     let mut sort = Menu::new();
     if !desk() {
@@ -366,7 +380,7 @@ pub unsafe fn bg_menu(h: HWND) {
         sort.sep();
         sort.item(11, "\u{E80A}", t!("Выровнять значки по сетке", "Align icons to grid", ja: "アイコンを等間隔に整列", pt: "Alinhar ícones à grade", zh: "将图标与网格对齐"));
     }
-    m.submenu("\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"), sort);
+    if desk() { m.quick_submenu("\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"), sort); } else { m.submenu("\u{E8CB}", t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"), sort); }
     if !desk() {
         let mut group = Menu::new();
         let on = group_on();
@@ -374,7 +388,7 @@ pub unsafe fn bg_menu(h: HWND) {
         group.item(GROUP_DATE, "\u{E787}", t!("Дата изменения", "Date modified", ja: "更新日時", pt: "Data de modificação", zh: "修改日期")).radio(on);
         m.submenu("\u{E81C}", t!("Группировка", "Group by", ja: "グループで表示", pt: "Agrupar por", zh: "分组依据"), group);
     }
-    m.item(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).hint("F5");
+    if desk() { m.quick(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")); } else { m.item(4, "\u{E72C}", t!("Обновить", "Refresh", ja: "最新の情報に更新", pt: "Atualizar", zh: "刷新")).hint("F5"); }
     m.sep();
     }
     if real {
@@ -399,7 +413,7 @@ pub unsafe fn bg_menu(h: HWND) {
             for label in ["Создать", "New", "新規作成", "Novo", "新建"] {
                 m.hide_label(label);
             }
-            if native_menu::mode() {
+            if native_menu::mode() || desk() {
                 m.hide_label(t!("Вид", "View", ja: "表示", pt: "Exibir", zh: "查看"));
                 m.hide_label(t!("Сортировка", "Sort by", ja: "並べ替え", pt: "Classificar por", zh: "排序方式"));
             }

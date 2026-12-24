@@ -3,14 +3,21 @@
 use std::{
     fs::OpenOptions,
     io::{self, Read, Write},
+    sync::{Mutex, OnceLock},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 const ERROR_PIPE_BUSY: i32 = 231;
 const PIPE_RETRY_ATTEMPTS: usize = 25;
 const PIPE_RETRY_DELAY: Duration = Duration::from_millis(5);
+/// A service that was just started scans the drive before it serves (the Surface needs 4-7 s for 107k entries), so a
+/// query that started it waits this long for the pipe; every query in that window shares one deadline.
+const WAKE_WAIT: Duration = Duration::from_secs(12);
+const WAKE_POLL: Duration = Duration::from_millis(100);
+/// How soon another start may be asked for a drive whose service is still missing.
+const WAKE_RETRY: Duration = Duration::from_secs(15);
 const START_MENU: &str = "\\start menu\\programs\\";
 const START_MENU_STARTUP: &str = "\\start menu\\programs\\startup\\";
 const JUNK: [&str; 6] = [
@@ -34,21 +41,26 @@ pub fn drive_letters() -> Vec<char> {
 
 /// Asks drive `d`'s service. None = no service for that drive (pipe missing).
 pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
+    ask_until(d, q, Instant::now() + WAKE_WAIT)
+}
+
+/// `ask` with the moment this query stops waiting for a service it started. `ask_all` shares one across the drives, so
+/// a drive without a service can never add a wait of its own on top of another's.
+fn ask_until(d: char, q: &str, deadline: Instant) -> Option<io::Result<String>> {
     let name = pipe_name(d);
     let mut attempt = 0;
     let mut p = loop {
         match OpenOptions::new().read(true).write(true).open(&name) {
             Ok(p) => break p,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                // no rs.exe running: a fresh kit install without a reboot leaves the boot task's service down.
-                // Ask the scheduled task to start it once per process, and wait only after that first actual attempt.
-                // In particular, every later query must not add another 1.5 s when the service is still unavailable.
-                if attempt == 0 && wake(d) {
-                    attempt += 1;
-                    thread::sleep(Duration::from_millis(1500));
-                    continue;
+                // no rs.exe serving this drive: a kit install without a reboot leaves the boot task's service down, and
+                // starting it is not instant. Every query in that window waits for the same deadline, so a service
+                // that is scanning shows up in the answer instead of leaving the pane empty until the next keystroke.
+                // Once the window is over a query costs nothing again: no per-query stall while nothing is running.
+                if wake(d) == Wake::GiveUp || Instant::now() >= deadline {
+                    return None;
                 }
-                return None;
+                thread::sleep(WAKE_POLL);
             }
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < PIPE_RETRY_ATTEMPTS => {
                 attempt += 1;
@@ -73,22 +85,127 @@ pub fn ask(d: char, q: &str) -> Option<io::Result<String>> {
     })())
 }
 
-/// One `schtasks /Run` per drive per process: brings the boot-time indexing service back when it is
-/// down (a kit install without a reboot leaves no rs.exe running, and then Start search finds nothing).
-/// Returns false when this process already tried, so the caller does not wait for the same wake again.
-fn wake(d: char) -> bool {
-    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-    static WOKEN: AtomicU32 = AtomicU32::new(0);
-    let bit = 1 << (d.to_ascii_uppercase() as u32 - 'A' as u32);
-    if WOKEN.fetch_or(bit, Relaxed) & bit != 0 {
-        return false; // this drive was already woken in this process
+/// What a query that finds no pipe does about it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wake {
+    /// This process started the service a moment ago and it may still be scanning: keep waiting for the pipe.
+    Wait,
+    /// Nothing to wait for: no task to start, or a start that did not take.
+    GiveUp,
+}
+
+/// Per drive: when this process last started the service (0 = never) and when it may try again.
+struct Wakes {
+    started: [u64; 26],
+    retry_at: [u64; 26],
+}
+
+static WAKES: Mutex<Wakes> = Mutex::new(Wakes { started: [0; 26], retry_at: [0; 26] });
+
+impl Wakes {
+    /// Decides what a query does at `now` (ms since the process started). `start` runs `schtasks /Run` and says
+    /// whether the task took it; it is a parameter so the decision is testable without a scheduler.
+    fn step(&mut self, i: usize, now: u64, start: impl FnOnce() -> bool) -> Wake {
+        let wait = WAKE_WAIT.as_millis() as u64;
+        if self.started[i] != 0 && now.saturating_sub(self.started[i]) <= wait {
+            return Wake::Wait; // started by this process and still inside its start-up window
+        }
+        if now < self.retry_at[i] {
+            return Wake::GiveUp; // a start was asked for recently: do not ask again, and do not wait for nothing
+        }
+        self.retry_at[i] = now + WAKE_RETRY.as_millis() as u64;
+        if start() {
+            self.started[i] = now;
+            Wake::Wait
+        } else {
+            Wake::GiveUp // no such task (an unindexed drive), or the scheduler refused it
+        }
     }
-    let _ = std::process::Command::new("schtasks")
-        .args(["/Run", "/TN", &format!("rs-search-{d}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
-    true
+}
+
+fn now_ms() -> u64 {
+    static T0: OnceLock<Instant> = OnceLock::new();
+    T0.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Brings the boot-time indexing service back when it is down (a kit install without a reboot leaves no rs.exe
+/// running, and then Start search finds nothing), and says whether waiting for it can still help.
+fn wake(d: char) -> Wake {
+    let i = (d.to_ascii_uppercase() as u32).wrapping_sub('A' as u32) as usize;
+    if i >= 26 {
+        return Wake::GiveUp;
+    }
+    let mut w = WAKES.lock().unwrap_or_else(|e| e.into_inner());
+    let now = now_ms();
+    w.step(i, now, || {
+        use std::os::windows::process::CommandExt;
+        // On 15035 ARM32 `schtasks /Run` on the SYSTEM service task leaves it `Queued` without ever launching rs.exe.
+        // When the installed binary exists, start `rs --serve` directly first (elevated callers get a working volume
+        // handle in milliseconds; non-elevated callers' copy exits at open_volume and the task is also asked to run).
+        // The per-drive serve mutex in rs.exe makes duplicate launches harmless. CREATE_NO_WINDOW prevents a console
+        // flash from GUI topbar.exe.
+        let mut started_direct = false;
+        let pf = std::env::var_os("ProgramFiles").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Program Files"));
+        let dir = pf.join("rs-search");
+        let exe = dir.join("rs.exe");
+        if exe.is_file() {
+            let mut args: Vec<std::ffi::OsString> = vec!["-d".into(), d.to_string().into(), "--serve".into()];
+            if let Ok(text) = std::fs::read_to_string(dir.join("allow-sid.txt")) {
+                let sid = text.trim();
+                if crate::reg::valid_sid(sid) {
+                    args.push("--allow".into());
+                    args.push(sid.into());
+                }
+            }
+            match std::process::Command::new(&exe)
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(0x0800_0000 | 0x0000_0200) // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
+                .spawn()
+            {
+                Ok(ch) => {
+                    started_direct = true;
+                    wake_log(&format!("started {} --serve directly pid={}", exe.display(), ch.id()));
+                }
+                Err(e) => wake_log(&format!("direct spawn of {} failed: {e}", exe.display())),
+            }
+        }
+        let out = std::process::Command::new("schtasks")
+            .args(["/Run", "/TN", &format!("rs-search-{d}")])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .output();
+        let task_ok = match out {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                wake_log(&format!("schtasks /Run rs-search-{d} exit {:?}: {}{}", o.status.code(), String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)));
+                false
+            }
+            Err(e) => {
+                wake_log(&format!("schtasks /Run rs-search-{d} could not start: {e}"));
+                false
+            }
+        };
+        started_direct || task_ok
+    })
+}
+
+/// Records real scheduler start failures (only once per 15 s retry window per drive, since `wake` throttles calls).
+fn wake_log(line: &str) {
+    use std::io::Write;
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("WinRust");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if std::fs::metadata(dir.join("search-wake.log")).is_ok_and(|m| m.len() > 256 * 1024) {
+        let _ = std::fs::remove_file(dir.join("search-wake.log"));
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("search-wake.log")) {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        let _ = writeln!(f, "[{t}] {line}");
+    }
 }
 
 fn has_word_start(haystack: &str, needle: &str) -> bool {
@@ -151,9 +268,10 @@ pub fn sort_paths(paths: &mut [String], q: &str) {
 
 /// Result paths from every drive's service (the "... N more" line dropped). Empty when no service runs.
 pub fn ask_all(q: &str) -> Vec<String> {
+    let deadline = Instant::now() + WAKE_WAIT; // one wait for the whole query, however many drives are missing
     let mut out: Vec<String> = drive_letters()
         .into_iter()
-        .filter_map(|d| ask(d, q)?.ok())
+        .filter_map(|d| ask_until(d, q, deadline)?.ok())
         .flat_map(|s| s.lines().filter(|l| !l.is_empty() && !l.starts_with("... ")).map(String::from).collect::<Vec<_>>())
         .collect();
     sort_paths(&mut out, q);
@@ -260,5 +378,55 @@ mod tests {
         ];
         sort_paths(&mut cn, "edge");
         assert_eq!(cn[0], r"D:\docs\文档 edge.txt");
+    }
+
+    /// A service that is still scanning (the Surface needs 4-7 s) must be waited for by every query of that window, not
+    /// only by the one that started it: the pane's next keystroke would otherwise answer "nothing" while the pipe is
+    /// about to appear.
+    #[test]
+    fn a_service_this_process_started_is_waited_for_by_every_query() {
+        let mut w = Wakes { started: [0; 26], retry_at: [0; 26] };
+        let mut starts = 0;
+        let mut start = || {
+            starts += 1;
+            true
+        };
+        assert_eq!(w.step(2, 1_000, &mut start), Wake::Wait);
+        assert_eq!(w.step(2, 1_500, &mut start), Wake::Wait);
+        assert_eq!(w.step(2, 1_000 + WAKE_WAIT.as_millis() as u64, &mut start), Wake::Wait);
+        assert_eq!(starts, 1, "the task is started once, not once per query");
+    }
+
+    /// Once the start-up window is over a query costs nothing again, and a service that never came up is not asked for
+    /// again until the cooldown: no per-query stall while nothing runs (the Kit 69 lag).
+    #[test]
+    fn a_service_that_never_comes_up_is_not_asked_for_again_until_the_cooldown() {
+        let mut w = Wakes { started: [0; 26], retry_at: [0; 26] };
+        let mut starts = 0;
+        let mut start = || {
+            starts += 1;
+            true
+        };
+        let t0 = 1_000;
+        assert_eq!(w.step(2, t0, &mut start), Wake::Wait);
+        let over = t0 + WAKE_WAIT.as_millis() as u64 + 1;
+        assert_eq!(w.step(2, over, &mut start), Wake::GiveUp, "past the window: no waiting");
+        let cooled = t0 + WAKE_RETRY.as_millis() as u64;
+        assert_eq!(w.step(2, cooled, &mut start), Wake::Wait, "the start is tried again after the cooldown");
+        assert_eq!(starts, 2);
+    }
+
+    /// A drive with no task (an unindexed or removable one) must never be waited for: the query gives up at once.
+    #[test]
+    fn a_drive_without_a_task_is_never_waited_for() {
+        let mut w = Wakes { started: [0; 26], retry_at: [0; 26] };
+        let mut starts = 0;
+        let mut start = || {
+            starts += 1;
+            false
+        };
+        assert_eq!(w.step(3, 1_000, &mut start), Wake::GiveUp);
+        assert_eq!(w.step(3, 1_100, &mut start), Wake::GiveUp);
+        assert_eq!(starts, 1, "the failed start is not repeated for every query");
     }
 }

@@ -627,9 +627,83 @@ fn package_pid(family: &str) -> u32 {
     proc::list().into_iter().rev().find_map(|(p, _)| family_of(p).filter(|f| f.eq_ignore_ascii_case(family)).map(|_| p)).unwrap_or(0)
 }
 
+/// Warmer sibling of `track`: polls every 50 ms with 2-decimal timestamps so `uwp.log` shows real activation cost.
+fn track_fast(pid: u32, secs: u32) -> bool {
+    let t0 = std::time::Instant::now();
+    let mut last = String::new();
+    loop {
+        if showing(pid) {
+            return true;
+        }
+        let s = app_state(pid);
+        if s != last {
+            log(&format!("  +{:.2} s process {pid}: {s}", t0.elapsed().as_secs_f32()));
+            last = s;
+        }
+        if t0.elapsed().as_secs() >= u64::from(secs) {
+            return showing(pid);
+        }
+        sleep(Duration::from_millis(50));
+    }
+}
+
+/// Launches `shell:AppsFolder\<aumid>` through explorer.exe (fallback only in warm mode: it wakes Explorer's shell UI).
+fn via_explorer_shell(aumid: &str) -> bool {
+    Command::new(r"C:\Windows\explorer.exe").arg(format!(r"shell:AppsFolder\{aumid}")).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Warm hidden Explorer start: activate straight through IApplicationActivationManager against the already-running
+/// Explorer shell. Never kills the app process, ApplicationFrameHost or Explorer on a slow start; explorer.exe is only
+/// a fallback when direct activation errors or shows no window.
+fn start_app_warm(aumid: &str) -> Started {
+    let family = aumid.split_once('!').map_or("", |p| p.0);
+    let t0 = std::time::Instant::now();
+    log(&format!("warm start {aumid}: direct IApplicationActivationManager (explorer shell pid {:?})", shell_pid()));
+    match activate(aumid) {
+        Ok(pid) => {
+            log(&format!("ActivateApplication returned Ok(pid={pid}) after {:.2} s", t0.elapsed().as_secs_f32()));
+            if pid != 0 && track_fast(pid, 12) {
+                log(&format!("warm {aumid}: window on screen {:.2} s after ActivateApplication", t0.elapsed().as_secs_f32()));
+                return Started { ok: true, pid, hr: 0 };
+            }
+            if pid == 0 && family.is_empty() {
+                return Started { ok: true, pid: 0, hr: 0 };
+            }
+            log(&format!("warm {aumid}: not seen at {:.2} s ({}); trying explorer shell:AppsFolder fallback without killing anything", t0.elapsed().as_secs_f32(), app_state(pid)));
+            let via = via_explorer_shell(aumid);
+            let shown = via && (if family.is_empty() { true } else { track_fast(pid, 8) });
+            Started { ok: shown || pid != 0, pid, hr: if shown { 0 } else { -1 } }
+        }
+        Err(hr) => {
+            log(&format!("warm {aumid}: ActivateApplication failed after {:.2} s: {}; trying explorer shell:AppsFolder fallback", t0.elapsed().as_secs_f32(), hr_text(hr)));
+            let via = via_explorer_shell(aumid);
+            let mut wpid = if family.is_empty() { 0 } else { package_pid(family) };
+            let mut shown = false;
+            if via {
+                let wt0 = std::time::Instant::now();
+                while wt0.elapsed().as_secs() < 10 {
+                    if !family.is_empty() && wpid == 0 {
+                        wpid = package_pid(family);
+                    }
+                    if (wpid != 0 && showing(wpid)) || (family.is_empty() && wt0.elapsed().as_secs() >= 1) {
+                        shown = true;
+                        break;
+                    }
+                    sleep(Duration::from_millis(50));
+                }
+            }
+            log(&format!("warm {aumid}: fallback via_explorer={via} shown={shown} pid={wpid} at {:.2} s total", t0.elapsed().as_secs_f32()));
+            Started { ok: via && (shown || wpid != 0), pid: wpid, hr: if via { 0 } else { hr } }
+        }
+    }
+}
+
 /// Upstream WinRust's route first: explorer.exe shell:AppsFolder\<id>, then the activation manager if it stays hidden.
 /// On 15035 a cloaked process is ended before one retry; there is never a second COM timeout on the user's path.
 fn start_app(aumid: &str) -> Started {
+    if crate::style::warm_shell() {
+        return start_app_warm(aumid);
+    }
     let family = aumid.split_once('!').map_or("", |p| p.0);
     let mut retried = false;
     loop {
@@ -757,12 +831,120 @@ pub fn action_center_watch() {
     }
 }
 
+// ---------- Warm hidden Explorer (kit 77) ----------
+
+fn place_under(h: HWND, after: HWND) {
+    if after.is_null() || h == after || unsafe { GetWindow(h, GW_HWNDPREV) } == after {
+        return;
+    }
+    unsafe { SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING) };
+}
+
+/// Keeps Explorer's own windows underneath WinRust's desktop without hiding the shell window itself (Explorer must
+/// keep its Progman shell window and task manager role so the immersive shell and uncloaking stay healthy).
+fn suppress_explorer_chrome() {
+    let Some(sp) = shell_pid() else { return };
+    let ours = unsafe { FindWindowW(w("Progman").as_ptr(), w("rs-desktop").as_ptr()) };
+    let ours = if !ours.is_null() && pid_of(ours) != sp { ours } else { null_mut() };
+    for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+        for t in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp) {
+            if unsafe { IsWindowVisible(t) } != 0 {
+                unsafe { ShowWindow(t, SW_HIDE) };
+            }
+            place_under(t, ours);
+        }
+    }
+    if !ours.is_null() {
+        for cls in ["Progman", "WorkerW"] {
+            for d in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp && h != ours) {
+                place_under(d, ours);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn warm_service_show(_hook: *mut c_void, _event: u32, h: HWND, object: i32, child: i32, _thread: u32, _time: u32) {
+    if object == OBJID_WINDOW && child == CHILDID_SELF as i32 {
+        suppress_one(h);
+        if !h.is_null() && Some(pid_of(h)) == shell_pid() {
+            let cls = class_of(h);
+            if cls == "Progman" || cls == "WorkerW" || cls.starts_with("Shell_TrayWnd") {
+                suppress_explorer_chrome();
+            }
+        }
+    }
+}
+
+/// Spawns the background watcher that keeps Explorer's taskbar hidden and its desktop below our `rs-desktop` and
+/// suppresses Windows' Action Center (so WinRust's action center / charms never compete with it). Also makes sure a
+/// shell Explorer stays alive: if it ever crashes or exits, one is started again with the user's normal token.
+pub fn start_warm_chrome_watch() {
+    std::thread::spawn(|| unsafe {
+        #[link(name = "user32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn SetWinEventHook(event_min: u32, event_max: u32, module: *mut c_void, callback: Option<unsafe extern "system" fn(*mut c_void, u32, HWND, i32, i32, u32, u32)>, process: u32, thread: u32, flags: u32) -> *mut c_void;
+        }
+        log("warm hidden Explorer chrome watch starting");
+        suppress_explorer_chrome();
+        suppress_chrome();
+        SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(warm_service_show), 0, 0, WINEVENT_OUTOFCONTEXT);
+        SetTimer(null_mut(), 1, 1000, None);
+        let mut msg: windows_sys::Win32::UI::WindowsAndMessaging::MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_TIMER {
+                suppress_explorer_chrome();
+                suppress_chrome();
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+/// Makes sure Explorer is the shell (its window is GetShellWindow()). Only brings it up once if missing: never ends
+/// it, never ends ApplicationFrameHost. When our own desktop is covering the session while Explorer is missing, hides
+/// (not kills) our Progman window for the moment so Explorer takes the shell role instead of becoming a folder host.
+pub fn ensure_warm_shell() -> bool {
+    if explorer_shell() {
+        suppress_explorer_chrome();
+        return true;
+    }
+    log(&format!("warm: no shell Explorer yet; starting one once ({})", shell_roles()));
+    crate::settings::mark_autostart_done();
+    let ours = unsafe { FindWindowW(w("Progman").as_ptr(), w("rs-desktop").as_ptr()) };
+    let hid = !ours.is_null() && unsafe { IsWindowVisible(ours) } != 0;
+    if hid {
+        unsafe { ShowWindow(ours, SW_HIDE) };
+    }
+    let r = proc::start_shell_explorer();
+    let up = wait(200, explorer_shell);
+    if hid && !ours.is_null() {
+        unsafe { ShowWindow(ours, SW_SHOWNA) };
+    }
+    log(&format!("warm: start_shell_explorer {:?}, shell={up}; {}", r.map(|_| ()), shell_roles()));
+    suppress_explorer_chrome();
+    up
+}
+
+fn warm_hosted(what: &str, start: &mut dyn FnMut() -> Started) -> Started {
+    let up = ensure_warm_shell();
+    let before: Vec<HWND> = top_level(FRAME).into_iter().filter(|&f| seen(f)).collect();
+    log(&format!("{what}: warm hosted start (explorer shell={up})"));
+    let s = start();
+    let shown = s.ok && wait_shown(s.pid, &before, 15);
+    log(&format!("{what}: warm hosted finished started={} process={} shown={shown}", s.ok, s.pid));
+    s
+}
+
 /// Native desktop mode keeps Explorer running, so Store apps never need a shell hand-back.
 /// Runs `start` with the immersive shell present, and keeps it present while a Store app shows a window. Blocks until
 /// then when this call is the one that brought Explorer (call it on a thread of a long-lived program: the bar, reshell).
 /// `start` returns what it started; `what` is a name for the log; `always` = also where Windows has its own host for
 /// Store apps (ShellAppRuntime). Returns what `start` returned.
 pub fn hosted(what: &str, always: bool, start: &mut dyn FnMut() -> Started) -> Started {
+    if crate::style::warm_shell() {
+        return warm_hosted(what, start);
+    }
     // Windows 11 24H2 and later: rs-shell runs ShellAppRuntime.exe, which shows Store apps without Explorer. Settings
     // (`always`) still needs Explorer there.
     if !always && !explorer_shell() && !proc::pids("ShellAppRuntime.exe").is_empty() {

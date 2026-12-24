@@ -212,6 +212,8 @@ pub(crate) unsafe fn buttons_page() {
         // the settings stay one right click on the bar away
         fly::MItem::new(t!("Шестерёнка", "Settings gear", ja: "設定の歯車", pt: "Engrenagem", zh: "设置齿轮")).hint(t!("есть по ПКМ", "also on right-click", ja: "右クリックでも可", pt: "também no botão direito", zh: "右键也可打开")).on(crate::opt(Opt::NoGear) == 0),
         fly::MItem::new(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框")).on(crate::opt(Opt::SearchPill) != 0),
+        // winrust-rt: which search the Search button opens
+        fly::MItem::new(t!("Кнопка поиска открывает панель Charm", "Search button opens the Charm search pane", ja: "検索ボタンで Charm の検索ペインを開く", pt: "O botão de pesquisa abre o painel do Charm", zh: "搜索按钮打开 Charm 搜索窗格")).on(crate::opt(Opt::SearchCharm) != 0),
     ];
     gear_page("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些"), items, |i| {
         match i {
@@ -226,6 +228,7 @@ pub(crate) unsafe fn buttons_page() {
             13 => toggle(Opt::NoTaskView),
             14 => toggle(Opt::NoGear),
             15 => toggle(Opt::SearchPill),
+            16 => toggle(Opt::SearchCharm),
             _ => return style_menu(),
         }
         relook(true);
@@ -297,6 +300,7 @@ pub(crate) unsafe fn start_page() {
     // winrust-rt: 8.1 full-screen Start options
     items.push(fly::MItem::head(t!("Начальный экран Windows 8.1", "Windows 8.1 Start screen", ja: "Windows 8.1 のスタート画面", pt: "Tela Inicial do Windows 8.1", zh: "Windows 8.1 开始屏幕")).sep());
     items.push(fly::MItem::new(t!("Показывать рабочий стол за плитками", "Show the desktop behind the tiles", ja: "タイルの背後にデスクトップを表示", pt: "Mostrar a área de trabalho atrás dos blocos", zh: "在磁贴后方显示桌面")).on(st::start81_see_through()));
+    items.push(fly::MItem::new("Use 8.1 Start as the desktop (Start button toggles it)").on(st::start_as_desktop()));
     // the charms (winrust-ui's charms folder reads charms.txt)
     let (c_on, c_edges, c_corners) = st::charms();
     items.push(fly::MItem::head(t!("Чудо-кнопки (Windows 8.1)", "Charms (Windows 8.1)", ja: "チャーム (Windows 8.1)", pt: "Botões (Windows 8.1)", zh: "超级按钮（Windows 8.1）")).sep());
@@ -316,10 +320,11 @@ pub(crate) unsafe fn start_page() {
                 st::set_start_opt(key, !st::start_opt(key));
             }
             i if i == 10 + n => st::set_start81_see_through(!st::start81_see_through()),
-            i if i == 12 + n => st::set_charms(!c_on, c_edges, c_corners),
-            i if i == 13 + n && c_on => st::set_charms(c_on, !c_edges, c_corners),
-            i if i == 14 + n && c_on => st::set_charms(c_on, c_edges, !c_corners),
-            i if i == 15 + n => st::set_fast_edge_prev(!st::fast_edge_prev()),
+            i if i == 11 + n => { st::set_start_as_desktop(!st::start_as_desktop()); fly::sync_start_desktop(); }
+            i if i == 13 + n => st::set_charms(!c_on, c_edges, c_corners),
+            i if i == 14 + n && c_on => st::set_charms(c_on, !c_edges, c_corners),
+            i if i == 15 + n && c_on => st::set_charms(c_on, c_edges, !c_corners),
+            i if i == 16 + n => st::set_fast_edge_prev(!st::fast_edge_prev()),
             _ => {}
         }
         start_page();

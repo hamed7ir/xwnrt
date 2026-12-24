@@ -11,14 +11,15 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::Duration,
 };
 use windows_sys::{
     Win32::{
+        Foundation::HWND,
         System::Com::{CLSCTX_INPROC_HANDLER, CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize},
-        UI::WindowsAndMessaging::{FindWindowW, GWL_STYLE, GetDesktopWindow, GetSystemMetrics, GetWindowLongW, HWND_BROADCAST, PostMessageW, SM_CONVERTIBLESLATEMODE, WS_DISABLED, WS_VISIBLE},
+        UI::WindowsAndMessaging::{FindWindowW, GWL_STYLE, GetDesktopWindow, GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowThreadProcessId, HWND_BROADCAST, PostMessageW, SM_CONVERTIBLESLATEMODE, WS_DISABLED, WS_VISIBLE},
     },
     core::GUID,
 };
@@ -28,6 +29,7 @@ static BACK_AT: AtomicU64 = AtomicU64::new(0);
 static ALL_FIELDS: AtomicU8 = AtomicU8::new(0);
 static ALL_FIELDS_AT: AtomicU64 = AtomicU64::new(0);
 static FIELD_BUSY: AtomicBool = AtomicBool::new(false);
+static SPAWNED: AtomicU32 = AtomicU32::new(0); // the keyboard this process started itself
 static TIP_CALL: Mutex<()> = Mutex::new(()); // a pair of field activations must not show and then hide TabTip
 
 fn now_ms() -> u64 {
@@ -114,6 +116,80 @@ pub fn field_focus() {
     }
 }
 
+/// A field invocation is still settling: the keyboard is starting up or being toggled (up to a few seconds).
+pub fn field_busy() -> bool {
+    FIELD_BUSY.load(Relaxed)
+}
+
+fn window_pid(h: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(h, &mut pid) };
+    pid
+}
+
+/// Whether `h` is a window of the on-screen keyboard. The keyboard is a normal window: on some builds it takes the
+/// activation when it appears, which a surface that closes on deactivation would read as a click outside.
+pub fn is_keyboard_window(h: HWND) -> bool {
+    if h.is_null() {
+        return false;
+    }
+    let pid = window_pid(h);
+    if pid == 0 {
+        return false;
+    }
+    if pid == SPAWNED.load(Relaxed) {
+        return true; // the one this process started
+    }
+    // the keyboard's own processes: TabTip (which also brokers the keyboard on Windows 11), the classic osk, and the
+    // XAML host that draws it on Windows 11 (where TabTip's own window may never show)
+    if crate::proc::exe_name(pid).is_some_and(|n| ["tabtip.exe", "osk.exe", "textinputhost.exe"].iter().any(|k| n.eq_ignore_ascii_case(k))) {
+        return true;
+    }
+    // every window of the process that owns the keyboard's main window is the keyboard's
+    ["IPTip_Main_Window", "OSKMainClass"].iter().any(|c| {
+        let name: Vec<u16> = c.encode_utf16().chain([0]).collect();
+        let main = unsafe { FindWindowW(name.as_ptr(), null()) };
+        !main.is_null() && window_pid(main) == pid
+    })
+}
+
+/// Whether a deactivation (`WM_ACTIVATE`, low word of `wp` = `WA_INACTIVE`) was caused by the on-screen keyboard.
+/// `lp` is the window that took the activation (what Windows names in that message); the foreground is asked too, for
+/// the messages that do not name it. A field invocation that is still settling counts: the keyboard is about to appear.
+pub fn keyboard_took_activation(lp: isize) -> bool {
+    field_busy() || is_keyboard_window(lp as HWND) || is_keyboard_window(unsafe { GetForegroundWindow() })
+}
+
+/// How far apart a surface looks again while the keyboard settles, and how often before it gives up: a keyboard that
+/// never gives the activation back cannot keep a surface open for ever.
+pub const REFOCUS_MS: u32 = 250;
+pub const REFOCUS_TRIES: u32 = 20;
+
+/// What a deactivation the keyboard may have caused means for a surface that closes when it loses the activation (the
+/// Charm search pane, the search card, a flyout panel with a text field).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refocus {
+    /// The surface has the foreground again: nothing left to do.
+    Settled,
+    /// The keyboard is still settling, or sits in front: look again in a moment (and take the activation back once it
+    /// has settled).
+    Again,
+    /// The user really clicked somewhere else: close.
+    Close,
+}
+
+/// `ours`: the surface is in front again. `keyboard`: the window in front is one of the on-screen keyboard's. `busy`:
+/// a keyboard invocation is still settling. `tries`: how often this has been looked at already.
+pub fn refocus_step(ours: bool, keyboard: bool, busy: bool, tries: u32) -> Refocus {
+    if ours {
+        return Refocus::Settled;
+    }
+    if (keyboard || busy) && tries < REFOCUS_TRIES {
+        return Refocus::Again;
+    }
+    Refocus::Close
+}
+
 /// The taskbar / Start keyboard icon: always manual, and a real show/hide toggle rather than a field request.
 pub fn toggle() {
     let _ = std::thread::Builder::new().name("winrust-tip-toggle".into()).spawn(|| unsafe { invoke(true) });
@@ -186,9 +262,13 @@ fn initial_action(manual: bool, visible: Option<bool>, running: bool) -> Action 
 
 fn launch() -> bool {
     let tip = std::env::var_os("CommonProgramFiles").map(|p| PathBuf::from(p).join(r"microsoft shared\ink\TabTip.exe"));
-    match tip.filter(|p| p.is_file()) {
-        Some(exe) => std::process::Command::new(exe).spawn().is_ok(),
-        None => std::process::Command::new("osk.exe").spawn().is_ok(),
+    let exe = tip.filter(|p| p.is_file()).unwrap_or_else(|| PathBuf::from("osk.exe"));
+    match std::process::Command::new(exe).spawn() {
+        Ok(child) => {
+            SPAWNED.store(child.id(), Relaxed); // its windows are the keyboard's even before its main window exists
+            true
+        }
+        Err(_) => false,
     }
 }
 
@@ -256,5 +336,27 @@ mod tests {
         assert_eq!(initial_action(true, Some(true), true), Action::Toggle);
         assert_eq!(initial_action(true, Some(false), true), Action::Toggle);
         assert_eq!(initial_action(true, None, false), Action::Launch);
+    }
+
+    /// Kit 70: the keyboard took the activation when it appeared and every search surface read that as a click outside
+    /// and closed before a key could be typed. A deactivation the keyboard caused must keep the surface open.
+    #[test]
+    fn a_keyboard_that_took_the_activation_does_not_close_the_surface() {
+        assert_eq!(refocus_step(false, false, true, 0), Refocus::Again, "the invocation is still settling");
+        assert_eq!(refocus_step(false, true, false, 0), Refocus::Again, "the keyboard sits in front");
+        assert_eq!(refocus_step(false, true, true, 0), Refocus::Again);
+        assert_eq!(refocus_step(true, false, false, 0), Refocus::Settled, "the surface has the foreground again");
+        assert_eq!(refocus_step(true, true, true, 7), Refocus::Settled, "in front is in front, however often it was looked at");
+        assert_eq!(refocus_step(false, false, false, 0), Refocus::Close, "a real click elsewhere");
+    }
+
+    /// The looking is bounded: a keyboard that never gives the activation back (or an invocation that never returns)
+    /// cannot keep a surface open for ever.
+    #[test]
+    fn the_looking_is_bounded() {
+        assert_eq!(refocus_step(false, true, false, REFOCUS_TRIES - 1), Refocus::Again);
+        assert_eq!(refocus_step(false, true, false, REFOCUS_TRIES), Refocus::Close);
+        assert_eq!(refocus_step(false, false, true, REFOCUS_TRIES), Refocus::Close);
+        assert_eq!(refocus_step(false, false, false, REFOCUS_TRIES), Refocus::Close);
     }
 }

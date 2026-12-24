@@ -204,10 +204,10 @@ impl StartMenu {
     }
     pub fn label(self) -> &'static str {
         match self {
-            StartMenu::Win11 => crate::t!("Как в Windows 11", "Like Windows 11", ja: "Windows 11 風", pt: "Como no Windows 11", zh: "如同 Windows 11"),
-            StartMenu::Win10 => crate::t!("Плитки, как в Windows 10", "Tiles, like Windows 10", ja: "タイル (Windows 10 風)", pt: "Blocos, como no Windows 10", zh: "磁贴，如同 Windows 10"),
-            StartMenu::Win81 => crate::t!("Начальный экран во весь экран, как в Windows 8.1", "Full-screen Start screen, like Windows 8.1", ja: "全画面のスタート画面 (Windows 8.1 風)", pt: "Tela Inicial em tela cheia, como no Windows 8.1", zh: "全屏“开始”屏幕，如同 Windows 8.1"),
-            StartMenu::Win7 => crate::t!("Классическое, как в Windows 7", "Classic, like Windows 7", ja: "クラシック (Windows 7 風)", pt: "Clássico, como no Windows 7", zh: "经典样式，如同 Windows 7"),
+            StartMenu::Win11 => "Windows 11",
+            StartMenu::Win10 => "Windows 10",
+            StartMenu::Win81 => "Windows 8.1",
+            StartMenu::Win7 => "Windows 7",
         }
     }
 }
@@ -345,7 +345,8 @@ pub fn set_start_opt(key: &str, on: bool) {
 /// The Windows 8.1 Start screen's independently recolorable ornament, background and tile accent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Start81Personalization {
-    pub pattern: u8,
+    /// 0 none; 1..7 original 8.1-inspired; 8 custom image; 9..16 original 8-inspired; 30000+ stable DLL resource IDs.
+    pub pattern: u16,
     pub background: u32, // COLORREF, 0x00BBGGRR
     pub accent: u32,     // COLORREF, deliberately independent of the desktop / taskbar accent
     pub desktop: bool,   // use the desktop wallpaper / see-through background instead of the ornament set
@@ -353,6 +354,8 @@ pub struct Start81Personalization {
 
 impl Start81Personalization {
     pub const DEFAULT: Self = Self { pattern: 1, background: 0x0030_2018, accent: 0x00D7_7800, desktop: false };
+    /// Stable imported IDs occupy 30000..34200; this also leaves the original/custom values unchanged.
+    pub const MAX_PATTERN: u16 = 34_200;
 }
 
 fn start81_personalization_file() -> Option<PathBuf> {
@@ -364,7 +367,7 @@ fn start81_personalization_in(s: &str) -> Start81Personalization {
     for (key, value) in s.lines().filter_map(|l| l.split_once('=')) {
         let value = value.trim();
         match key.trim() {
-            "pattern" => p.pattern = value.parse::<u8>().ok().filter(|n| *n <= 8).unwrap_or(p.pattern),
+            "pattern" => p.pattern = value.parse::<u16>().ok().filter(|n| *n <= Start81Personalization::MAX_PATTERN).unwrap_or(p.pattern),
             "background" => p.background = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.background),
             "accent" => p.accent = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.accent),
             "desktop" => p.desktop = value != "0",
@@ -381,7 +384,7 @@ pub fn start81_personalization() -> Start81Personalization {
 pub fn set_start81_personalization(p: Start81Personalization) {
     if let Some(f) = start81_personalization_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(8), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
+        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(Start81Personalization::MAX_PATTERN), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
         let _ = std::fs::write(f, text);
     }
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
@@ -886,7 +889,7 @@ mod tests {
         let p = start81_personalization_in(" pattern = 6\r\nbackground=#123456\r\naccent=ABCDEF\ndesktop=1\nunknown=x\n");
         assert_eq!(p, Start81Personalization { pattern: 6, background: 0x123456, accent: 0xABCDEF, desktop: true });
         // One malformed field never resets the other, independently persisted choices.
-        let q = start81_personalization_in("pattern=9\nbackground=1000000\naccent=0088FF\ndesktop=0\n");
+        let q = start81_personalization_in("pattern=65535\nbackground=1000000\naccent=0088FF\ndesktop=0\n");
         assert_eq!(q.pattern, Start81Personalization::DEFAULT.pattern);
         assert_eq!(start81_personalization_in("pattern=8\n").pattern, 8); // custom user image
         assert_eq!(q.background, Start81Personalization::DEFAULT.background);
@@ -1128,5 +1131,47 @@ pub fn native_desktop() -> bool {
 
 pub fn set_native_desktop(on: bool) {
     let _ = crate::reg::set_dword(r"HKCU\Software\rs-shell", "NativeDesktop", on as u32);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// Kit 77 experiment ("warm hidden Explorer"): Explorer stays the logon shell for the whole session (owning the shell
+/// window, task manager role and immersive shell services Store apps need), while WinRust's own desktop and bar are
+/// drawn above its windows. Explorer is never ended for Store apps and never started through per-launch lending.
+/// HKCU\Software\rs-shell\WarmShell = 0 switches back to the normal behavior; unset means on in this test kit.
+pub fn warm_shell() -> bool {
+    crate::reg::get_dword(r"HKCU\Software\rs-shell", "WarmShell") != Some(0)
+}
+
+pub fn set_warm_shell(on: bool) {
+    let _ = crate::reg::set_dword(r"HKCU\Software\rs-shell", "WarmShell", on as u32);
+    unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
+}
+
+/// Start-as-desktop option (off by default): the 8.1 Start screen fills the desktop itself instead of opening as a
+/// popup menu; the Start button then shows/hides that Start desktop.
+pub fn start_as_desktop() -> bool {
+    crate::reg::get_dword(r"HKCU\Software\rs-shell", "StartAsDesktop") == Some(1)
+}
+
+pub fn set_start_as_desktop(on: bool) {
+    let key = r"HKCU\Software\rs-shell";
+    if on {
+        if crate::reg::get_dword(key, "StartAsDesktop") != Some(1) {
+            let prev = START_MENUS.iter().position(|&x| x == start_menu()).unwrap_or(0) as u32;
+            let _ = crate::reg::set_dword(key, "StartDeskPrevMenu", prev);
+        }
+        let _ = crate::reg::set_dword(key, "StartAsDesktop", 1);
+        if start_menu() != StartMenu::Win81 {
+            set_start_menu(StartMenu::Win81); // also broadcasts msg()
+        }
+    } else {
+        let was = crate::reg::get_dword(key, "StartAsDesktop") == Some(1);
+        let _ = crate::reg::set_dword(key, "StartAsDesktop", 0);
+        if was && start_menu() == StartMenu::Win81 {
+            let prev = crate::reg::get_dword(key, "StartDeskPrevMenu").unwrap_or(0) as usize;
+            let m = START_MENUS.get(prev).copied().unwrap_or(StartMenu::Win11);
+            set_start_menu(m);
+        }
+    }
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };
 }
