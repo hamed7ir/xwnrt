@@ -155,7 +155,7 @@ fn set_topbar_flag(file_name: &str, val: u32, default: u32) {
 }
 
 fn bar_bell_on() -> Option<bool> { Some(!topbar_flag_on("topbar-no-bell.txt", 0)) }
-fn quick_charm_pane_on() -> Option<bool> { Some(topbar_flag_on("topbar-quick-charm-settings.txt", 0)) }
+fn quick_charm_pane_on() -> Option<bool> { Some(topbar_flag_on("topbar-quick-charm-settings.txt", 1)) }
 fn search_charm_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-search-charm.txt", 1)) }
 fn stock_taskview_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-stock-taskview.txt", 0)) }
 fn stock_alttab_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-stock-alttab.txt", 0)) }
@@ -1800,8 +1800,8 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             set_topbar_flag("topbar-no-bell.txt", if cur { 0 } else { 1 }, 0); // bell ON means NoBell = 0
         }
         Op::QuickCharmPane => {
-            let cur = topbar_flag_on("topbar-quick-charm-settings.txt", 0);
-            set_topbar_flag("topbar-quick-charm-settings.txt", if cur { 0 } else { 1 }, 0);
+            let cur = topbar_flag_on("topbar-quick-charm-settings.txt", 1);
+            set_topbar_flag("topbar-quick-charm-settings.txt", if cur { 0 } else { 1 }, 1);
         }
         Op::SearchCharmBtn => {
             let cur = topbar_flag_on("topbar-search-charm.txt", 1);
@@ -2924,7 +2924,7 @@ mod tests {
             let target = |op: Op| -> Option<bool> {
                 match op {
                     Op::BarBell => Some(true),
-                    Op::QuickCharmPane => Some(false),
+                    Op::QuickCharmPane => Some(true),
                     Op::SearchCharmBtn => Some(true),
                     Op::StockTaskViewBtn => Some(false),
                     Op::StockAltTabBtn => Some(false),

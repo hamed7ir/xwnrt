@@ -2425,11 +2425,11 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
         },
     };
-    let dirty_full_start = cache_ready && k == Kind::Start && start::fullscreen() && ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top;
-    if k == Kind::Start && start::fullscreen() && !dirty_full_start {
+    let partial_dc = cache_ready && canvas.is_none() && k == Kind::Start && ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top;
+    if k == Kind::Start && start::fullscreen() && !partial_dc {
         SelectClipRgn(wdc, null_mut()); // BeginPaint may carry the partial request even though this pass paints the first full frame
     }
-    let dirty_clip = if dirty_full_start {
+    let dirty_clip = if partial_dc {
         // Hover invalidates only the old/new entry. This DC and bitmap live beyond WM_PAINT: the clip must not leak into
         // the next paint, or every later frame is intersected with an older hover/content rectangle.
         let saved = SaveDC(dc);
@@ -2949,7 +2949,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
     }
 
     drop(paint_g); // flush and release shared GDI+ graphics into `dc` before RestoreDC / present BitBlt
-    if dirty_full_start {
+    if partial_dc {
         RestoreDC(dc, dirty_clip);
     }
     let present = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Present)).flatten();
@@ -2960,7 +2960,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
             i18n::glass::present(wdc, c, fade);
         }
         None => {
-            let out = if dirty_full_start { ps.rcPaint } else { cr };
+            let out = if partial_dc { ps.rcPaint } else { cr };
             BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, dc, out.left, out.top, SRCCOPY);
         }
     }
@@ -3006,11 +3006,31 @@ unsafe fn invalidate_drag(hw: HWND) {
     }
 }
 
-/// Partial hover invalidation for 8.1 Start (no `hit_rects()` Vec clone per hover change).
+// Tracks whether WM_MOUSELEAVE was armed on this Start window.
+thread_local! {
+    static START_TRACK_LEAVE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn arm_start_leave_tracking(hw: HWND) {
+    if START_TRACK_LEAVE.replace(true) {
+        return;
+    }
+    unsafe {
+        let mut tme = windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<windows_sys::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT>() as u32,
+            dwFlags: windows_sys::Win32::UI::Input::KeyboardAndMouse::TME_LEAVE,
+            hwndTrack: hw,
+            dwHoverTime: 0,
+        };
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::TrackMouseEvent(&mut tme);
+    }
+}
+
+/// Partial hover invalidation for Start (no `hit_rects()` Vec clone per hover change).
 unsafe fn invalidate_hover_pair(hw: HWND, old: Option<Act>, new: Option<Act>) {
     for action in [old, new].into_iter().flatten() {
         if let Some(mut rect) = start::rect_for_act(action) {
-            let pad = sc(4); // include the hover / keyboard stroke outside the hit rectangle
+            let pad = sc(6); // include the hover / keyboard stroke outside the hit rectangle
             rect = RECT { left: rect.left - pad, top: rect.top - pad, right: rect.right + pad, bottom: rect.bottom + pad };
             InvalidateRect(hw, &rect, 0);
         }
@@ -3323,6 +3343,7 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             return 0;
         }
         WM_MOUSEMOVE => {
+            arm_start_leave_tracking(hw);
             if start::pressing() {
                 if wp & 0x0001 == 0 {
                     start::cancel_press();
@@ -3334,6 +3355,14 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let old = OVER.replace(o);
             if old != o {
                 invalidate_hover_pair(hw, old, o);
+            }
+            return 0;
+        }
+        WM_MOUSELEAVE => {
+            START_TRACK_LEAVE.set(false);
+            let old = OVER.take();
+            if old.is_some() {
+                invalidate_hover_pair(hw, old, None);
             }
             return 0;
         }
@@ -3723,7 +3752,23 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 close();
                 return 0;
             }
-            InvalidateRect(hw, null(), 0);
+            if k == Kind::Start {
+                if let Some(r) = start::take_fade_dirty_for_timer() {
+                    InvalidateRect(hw, &r, 0);
+                } else {
+                    InvalidateRect(hw, null(), 0);
+                }
+            } else {
+                InvalidateRect(hw, null(), 0);
+            }
+        }
+        WM_MOUSELEAVE if k == Kind::Start => {
+            START_TRACK_LEAVE.set(false);
+            let old = OVER.take();
+            if old.is_some() {
+                invalidate_hover_pair(hw, old, None);
+            }
+            return 0;
         }
         WM_TIMER => {
             // winrust-rt: Start paints again only when something changed (start::tick); hover, keys and clicks paint
@@ -3809,10 +3854,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     }
                 }
             }
+            if k == Kind::Start {
+                arm_start_leave_tracking(hw);
+            }
             let o = act_at(k, x, y).map(|a| a.1);
             let old = OVER.replace(o);
             if old != o || DRAG.get() != 0 {
-                if k == Kind::Start && start::fullscreen() && DRAG.get() == 0 {
+                if k == Kind::Start && DRAG.get() == 0 {
                     invalidate_hover_pair(hw, old, o);
                 } else {
                     InvalidateRect(hw, null(), 0);

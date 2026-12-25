@@ -105,18 +105,65 @@ fn icon_query(d: &[u8]) -> Option<(u32, isize, u32, [u8; 16])> {
 }
 
 /// Tauri's tray library drops a click when Windows cannot say where the icon is (#316). None = not one of ours.
-// shortcut: answers with a spot at the pointer (the click being handled), not the drawn slot
+/// Packs two signed 16-bit values like MAKELONG (`Shell_NotifyIconGetRect` op 1 = left/top, op 2 = width/height).
+fn pack_pair(a: i32, b: i32) -> LRESULT {
+    (((a as u32) & 0xffff) | (((b as u32) & 0xffff) << 16)) as i32 as LRESULT
+}
+
+fn rect_part(r: RECT, op: u32) -> LRESULT {
+    if op == 1 { pack_pair(r.left, r.top) } else { pack_pair(r.right - r.left, r.bottom - r.top) }
+}
+
+/// Slot offset along the bar from its tray start for bar slot `k` (`chev` chevron cell when visible).
+fn slot_offset(k: usize, chev: i32, pitch: i32) -> i32 {
+    (k as i32 + 1 - chev) * pitch
+}
+
+/// Answers `Shell_NotifyIconGetRect` with the icon's REAL drawn screen rect (in the open overflow flyout when it is there,
+/// else its bar slot, else the chevron slot). Never `GetCursorPos()` as a fake point: apps anchoring their context menu or
+/// custom tray flyout at `rect.bottom` would open it below the bar / dropping down instead of rising above it.
 unsafe fn icon_rect(d: &[u8]) -> Option<LRESULT> {
     let (op, h, uid, guid) = icon_query(d)?;
-    let ours = TAPPS.with_borrow(|t| t.iter().any(|x| if guid != [0; 16] { x.guid == guid } else { x.hwnd as isize == h && x.uid == uid }));
-    if !ours {
+    let idx = TAPPS.with_borrow(|t| t.iter().position(|x| if guid != [0; 16] { x.guid == guid } else { x.hwnd as isize == h && x.uid == uid }))?;
+    if IsWindowVisible(TRAYFLY.get()) != 0 {
+        let over = over_idx();
+        if let Some(n) = over.iter().position(|&k| k == idx) {
+            let fly = TRAYFLY.get();
+            let (cols, _, _) = fly_size();
+            let cols = cols.max(1) as i32;
+            let mut tl = POINT { x: sc(8) + (n as i32 % cols) * sc(FCELL), y: sc(8) + (n as i32 / cols) * sc(FCELL) };
+            let mut br = POINT { x: tl.x + sc(FCELL), y: tl.y + sc(FCELL) };
+            ClientToScreen(fly, &mut tl);
+            ClientToScreen(fly, &mut br);
+            let r = RECT { left: tl.x, top: tl.y, right: br.x, bottom: br.y };
+            return Some(rect_part(r, op));
+        }
+    }
+    let bar = BAR.load(Relaxed) as HWND;
+    if bar.is_null() || IsWindow(bar) == 0 {
         return None;
     }
-    let mut p: POINT = zeroed();
-    GetCursorPos(&mut p);
-    let s = sc(24);
-    let (a, b) = if op == 1 { (p.x - s / 2, p.y - s / 2) } else { (s, s) };
-    Some(((a as u32 & 0xffff) | (b as u32) << 16) as i32 as LRESULT)
+    let l = bar_layout(bar);
+    let bar_list = bar_idx();
+    let chev = chev_hidden();
+    let mut cr: RECT = zeroed();
+    GetClientRect(bar, &mut cr);
+    let pitch = sc(24);
+    let mut r = if let Some(k) = bar_list.iter().position(|&ix| ix == idx) {
+        let along = l.apps.0 + slot_offset(k, chev, pitch);
+        if vert() { RECT { left: 0, top: along, right: cr.right, bottom: along + pitch } } else { RECT { left: along, top: 0, right: along + pitch, bottom: cr.bottom } }
+    } else {
+        if vert() { RECT { left: 0, top: l.apps.0, right: cr.right, bottom: l.apps.0 + pitch } } else { RECT { left: l.apps.0, top: 0, right: l.apps.0 + pitch, bottom: cr.bottom } }
+    };
+    let mut tl = POINT { x: r.left, y: r.top };
+    let mut br = POINT { x: r.right, y: r.bottom };
+    ClientToScreen(bar, &mut tl);
+    ClientToScreen(bar, &mut br);
+    r.left = tl.x;
+    r.top = tl.y;
+    r.right = br.x;
+    r.bottom = br.y;
+    Some(rect_part(r, op))
 }
 
 /// What ITaskbarList asks of the task band, applied to `skip`: DeleteTab (HSHELL_WINDOWDESTROYED for a window that lives
@@ -274,6 +321,20 @@ mod tests {
         assert!(icon_query(&d).is_none());
         d.resize(40, 0);
         assert_eq!(icon_query(&d), Some((2, 0x360210, 7, [0; 16])));
+    }
+
+    #[test]
+    fn icon_rect_parts_pack_signed_coords_and_real_slot_offsets_not_cursor_point() {
+        let r = RECT { left: -40, top: 1000, right: 8, bottom: 1036 };
+        let top_left = rect_part(r, 1);
+        let size = rect_part(r, 2);
+        assert_eq!(top_left as i16 as i32, -40);
+        assert_eq!(((top_left as u32 >> 16) & 0xffff) as u16 as i16 as i32, 1000);
+        assert_eq!(size as u32 & 0xffff, 48);
+        assert_eq!((size as u32 >> 16) & 0xffff, 36);
+        assert_eq!(slot_offset(0, 0, 36), 36);
+        assert_eq!(slot_offset(0, 1, 36), 0);
+        assert_eq!(slot_offset(2, 0, 36), 108);
     }
 
     #[test]

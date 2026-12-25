@@ -223,7 +223,7 @@ pub(crate) unsafe fn buttons_page() {
             5 | 6 => st::set_start_left(i == 6),
             7 => toggle(Opt::StartFirst),
             9 => crate::set_power_shown(!crate::power_shown()),
-            // winrust-rt: keyboard and touchpad are on by default on touch tablets, so "off" is stored as 2
+            // winrust-rt: keyboard and touchpad default to off (stored as 2); explicit on is stored as 1
             10 => crate::set_opt(Opt::Keyboard, if crate::keyboard_shown() { 2 } else { 1 }),
             11 => crate::set_opt(Opt::Touchpad, if crate::touchpad_shown() { 2 } else { 1 }),
             12 => toggle(Opt::NoSearch),

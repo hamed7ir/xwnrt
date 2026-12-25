@@ -438,33 +438,6 @@ pub(crate) fn quick_kind(q: QuickItem) -> gicons::Kind {
     }
 }
 
-thread_local! {
-    // Cached on/off state of radio quick buttons (refreshed on open and on the pane timer; read-only, zero I/O in paint).
-    static QUICK_RADIO_ON: RefCell<Vec<(QuickItem, bool)>> = const { RefCell::new(Vec::new()) };
-}
-
-fn quick_radio_on_cached(q: QuickItem) -> Option<bool> {
-    QUICK_RADIO_ON.with_borrow(|v| v.iter().find(|(item, _)| *item == q).map(|(_, on)| *on))
-}
-
-fn refresh_quick_radio_on() {
-    let bt = crate::quick::bluetooth();
-    let air = crate::quick::airplane();
-    let eco = crate::quick::energy_saver();
-    let night = crate::quick::night_light();
-    let hot = crate::quick::hotspot();
-    QUICK_RADIO_ON.with_borrow_mut(|v| {
-        v.clear();
-        v.extend([
-            (QuickItem::Bluetooth, bt.unwrap_or(false)),
-            (QuickItem::Airplane, air.unwrap_or(false)),
-            (QuickItem::EnergySaver, eco),
-            (QuickItem::NightLight, night.unwrap_or(false)),
-            (QuickItem::Hotspot, hot.unwrap_or(false)),
-        ]);
-    });
-}
-
 /// Pure layout plan (logical y offsets below HEADER_L) for the `QuickActions` editor view.
 pub(crate) struct QuickEditorPlan {
     pub sec_a_cap_top: i32,
@@ -1499,7 +1472,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 let ib = l(27);
                 let ix = (r.left + r.right - ib) / 2;
                 let icon_rc = rc(ix, r.top + l(5), ix + ib, r.top + l(5) + ib);
-                let icon_ink = if quick_radio_on_cached(qi) == Some(true) { style::mix(style::pal().accent, WHITE, 0.22) } else { WHITE };
+                let icon_ink = WHITE; // quick-grid icons all white like Wi-Fi / Volume / Screen
                 let param = if matches!(qi, QuickItem::Wifi) { net_lit } else { 0 };
                 gicons::draw(g, quick_kind(qi), icon_rc, icon_ink, param, scale);
                 let qlbl = quick_label(qi, &ssid, vol_pct);
@@ -1761,7 +1734,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     let isz = l(24);
                     let ix0 = r.left + l(8);
                     let iy0 = r.top + (r.bottom - r.top - isz) / 2;
-                    let icon_ink = if quick_radio_on_cached(q) == Some(true) { style::mix(style::pal().accent, WHITE, 0.22) } else { WHITE };
+                    let icon_ink = WHITE;
                     gicons::draw(g, quick_kind(q), rc(ix0, iy0, ix0 + isz, iy0 + isz), icon_ink, 0, scale);
                     draw::text(dc, quick_full_label(q), rc(r.left + l(40), r.top, r.right - l(76), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     let add_r = rc(r.right - l(66), r.top + l(10), r.right - l(4), r.bottom - l(10));
@@ -2223,7 +2196,6 @@ pub unsafe fn open_root() {
     qcards::close();
     load_tiles_flags_from_disk();
     load_quick_slots_from_disk();
-    refresh_quick_radio_on();
     refresh_model_from_person(View::Settings);
     crate::status::read_volume();
     let vp = crate::status::cached_volume();
@@ -2743,7 +2715,6 @@ unsafe fn activate(h: HWND, hit: Hit) {
                 // Exact same action executor as the topbar Quick flyout tiles.
                 if let Some(tile) = topbar_tile_for(quick_action_kind(q)) {
                     let close_host = unsafe { crate::fly::run_quick_tile(tile) };
-                    refresh_quick_radio_on();
                     if close_host {
                         qcards::close();
                         close();
@@ -2783,7 +2754,6 @@ unsafe fn activate(h: HWND, hit: Hit) {
                     save_quick_slots_runtime(slots);
                 }
             }
-            refresh_quick_radio_on();
             with(|s| { s.hot = Hit::None; s.down = None; });
             InvalidateRect(h, null(), 0);
         }
@@ -3141,7 +3111,6 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 crate::status::read_volume();
                 let vp = crate::status::cached_volume();
                 QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
-                refresh_quick_radio_on();
                 InvalidateRect(h, null(), 0);
             } else if view == Some(View::Networks) {
                 // Keep the switch and list honest if Wi-Fi / Airplane changes outside the pane.
@@ -4625,16 +4594,6 @@ mod k89c_preview_tests {
             assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
             set_en_preview_labels(true);
             QUICK_STATUS.with_borrow_mut(|q| *q = ("Pang O-Guy 2.4".to_string(), 85, 78));
-            refresh_quick_radio_on();
-            QUICK_RADIO_ON.with_borrow_mut(|v| {
-                *v = vec![
-                    (QuickItem::Bluetooth, true),
-                    (QuickItem::Airplane, false),
-                    (QuickItem::NightLight, true),
-                    (QuickItem::EnergySaver, false),
-                    (QuickItem::Hotspot, false),
-                ];
-            });
 
             let (pw, ph) = (486i32, 1080i32);
             let (w1, h1) = (30 + pw + 40 + pw + 30, 30 + 44 + 16 + ph + 28);

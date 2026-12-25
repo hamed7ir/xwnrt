@@ -255,12 +255,12 @@ pub(crate) const OPTS: [(Opt, &str); 16] = [
     (Opt::SearchPill, "topbar-search-pill.txt"),
     (Opt::FontPct, "topbar-font-percent.txt"),
     (Opt::NoToasts, "topbar-no-toasts.txt"),
-    (Opt::Touchpad, "topbar-touchpad.txt"), // winrust-rt: 0 = default (on for touch tablets), 1 = on, 2 = off
+    (Opt::Touchpad, "topbar-touchpad.txt"), // winrust-rt: 0 = legacy default, 1 = on, 2 = off (default now off)
     (Opt::StockTaskView, "topbar-stock-taskview.txt"),
     (Opt::StockAltTab, "topbar-stock-alttab.txt"),
     (Opt::SearchCharm, "topbar-search-charm.txt"), // winrust-rt: the Search button opens the Charm search pane
     (Opt::NoBell, "topbar-no-bell.txt"), // winrust-rt: hides the notification bell beside the clock (default 0 = bell shown)
-    (Opt::QuickCharmSettings, "topbar-quick-charm-settings.txt"), // winrust-rt: quick access opens the Charm Settings pane (default 0 = Quick flyout)
+    (Opt::QuickCharmSettings, "topbar-quick-charm-settings.txt"), // winrust-rt: quick access opens the Charm Settings pane (default 1 = Charm Settings pane, 0 = Quick flyout)
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -268,6 +268,8 @@ fn opt_default(o: Opt) -> u32 {
     match o {
         Opt::StartFirst => 1, // Start is centered and before Search / Task View by default
         Opt::SearchCharm => 1, // winrust-rt: the Search button opens the Charm search pane by default (asked for)
+        Opt::QuickCharmSettings => 1, // winrust-rt: quick access opens the Charm (8.1 quick settings) Settings pane by default
+        Opt::Keyboard | Opt::Touchpad => 2, // winrust-rt: touch keyboard and touchpad bar buttons off by default (user: off by default)
         _ => 0,
     }
 }
@@ -1924,7 +1926,7 @@ pub(crate) fn touch_device() -> bool {
     unsafe { GetSystemMetrics(SM_DIGITIZER) & NID_INTEGRATED_TOUCH != 0 }
 }
 
-/// The option's three values: 0 = the default (on for touch tablets), 1 = on, 2 = off.
+/// The option's three values: 0 = legacy default (touch tablets), 1 = on, 2 = off (opt_default is 2: off by default).
 fn tri(o: Opt) -> bool {
     match opt(o) {
         0 => touch_device(),
@@ -1939,12 +1941,19 @@ pub(crate) fn touchpad_shown() -> bool {
     tri(Opt::Touchpad)
 }
 
+/// Pure interpretation of `topbar-no-power.txt`: explicit `"on"` shows the restart/shut-down pill; missing file or legacy
+/// `"1"` (explicit off before) means OFF — restart and shut down bar buttons are off by default.
+fn power_value_shown(content: Option<&str>) -> bool {
+    matches!(content.map(str::trim), Some("on"))
+}
+
 pub(crate) fn power_shown() -> bool {
-    !power_off_marker().exists()
+    power_value_shown(std::fs::read_to_string(power_off_marker()).ok().as_deref())
 }
 
 pub(crate) fn set_power_shown(on: bool) {
-    let _ = if on { std::fs::remove_file(power_off_marker()) } else { std::fs::write(power_off_marker(), "1") };
+    let val = if on { "on" } else { "1" };
+    let _ = std::fs::write(power_off_marker(), val);
 }
 
 /// Restart or shut down after a confirmation, so a stray click does not end the session.
@@ -2358,6 +2367,7 @@ unsafe fn now_ms() -> u64 {
 /// the painter then schedules another frame. Settled unhovered keys are not kept in the map, so scrolling screens with
 /// position-keyed tiles never grow `HV` without bound.
 unsafe fn hv(key: i32, on: bool) -> f32 {
+    HV_MOVING.set(false);
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
@@ -2376,14 +2386,64 @@ unsafe fn hv(key: i32, on: bool) -> f32 {
     });
     if v != target {
         BUSY.set(true);
+        HV_MOVING.set(true);
     }
     ease(v)
 }
 
+// Union of the rects of hover highlights that were still animating during a Start paint (drives partial fade repaints
+// so a tile hover does not repaint the whole Start screen every 16 ms).
+thread_local! {
+    static HV_MOVING: Cell<bool> = const { Cell::new(false) };
+    static FADE_CAPTURE: Cell<bool> = const { Cell::new(false) };
+    static FADE_DIRTY: RefCell<Option<RECT>> = RefCell::new(None);
+}
+
+fn note_fade_rc(r: RECT) {
+    if !FADE_CAPTURE.get() || r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    FADE_DIRTY.with_borrow_mut(|d| {
+        *d = Some(match *d {
+            Some(u) => union_rect(u, r),
+            None => r,
+        });
+    });
+}
+
+pub(crate) fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+pub(crate) fn begin_fade_capture() {
+    FADE_DIRTY.with_borrow_mut(|d| *d = None);
+    FADE_CAPTURE.set(true);
+}
+
+pub(crate) fn end_fade_capture() -> Option<RECT> {
+    FADE_CAPTURE.set(false);
+    FADE_DIRTY.with_borrow_mut(|d| d.take()).filter(|r| r.right > r.left && r.bottom > r.top)
+}
+
+/// `hv` for a Start highlight: also records `r` when this element's fade is still moving.
+pub(crate) unsafe fn hv_tracked(key: i32, on: bool, r: RECT) -> f32 {
+    HV_MOVING.set(false);
+    let t = hv(key, on);
+    if HV_MOVING.get() {
+        note_fade_rc(r);
+    }
+    t
+}
+
 /// Rounded highlight that fades in and out; `from` is the colour it sits on. A click also flashes it in the accent colour.
 unsafe fn glow(dc: HDC, key: i32, on: bool, r: RECT, from: u32, to: u32, rad: i32) {
+    HV_MOVING.set(false);
     let t = hv(key, on);
+    let moving = HV_MOVING.get();
     let p = press_t(key);
+    if moving || p > 0.0 {
+        note_fade_rc(r);
+    }
     if t > 0.01 || p > 0.0 {
         fill(dc, r, mix(mix(from, to, t), pal().accent, 0.5 * p), rad);
     }
@@ -3438,6 +3498,21 @@ pub(crate) unsafe fn open_start_app(path: &[u16]) {
 
 /// Opens a file, shortcut, URI or program with the desktop user's normal token: the bar itself may run elevated (see the
 /// launcher), and everything started from it must not inherit that.
+/// Pure predicate (aside from `is_dir` for local paths) for targets our installed `rust-explorer` handles natively:
+/// local existing folders plus "This PC". Other `shell:` namespaces (Network, Devices, Recycle Bin), URIs and Settings
+/// addresses stay with the shell's normal open path.
+pub(crate) fn folder_target_for_manager(p: &str) -> bool {
+    let t = p.trim();
+    let low = t.to_ascii_lowercase();
+    if low == "shell:mycomputerfolder" || low == "::{20d04fe0-3aea-1069-a2d8-08002b30309d}" {
+        return true;
+    }
+    if low.starts_with("shell:") || low.starts_with("::") || low.starts_with("ms-") || low.contains("://") {
+        return false;
+    }
+    std::path::Path::new(t).is_dir()
+}
+
 unsafe fn open(path: &[u16]) {
     let n = path.iter().position(|&c| c == 0).unwrap_or(path.len());
     let p = String::from_utf16_lossy(&path[..n]);
@@ -3446,6 +3521,15 @@ unsafe fn open(path: &[u16]) {
     AllowSetForegroundWindow(u32::MAX); // ASFW_ANY
     if p.to_lowercase().ends_with(".lnk") {
         bump(&p);
+    }
+    // A plain folder (Start's Documents / Pictures places, folder pins, folder results) opens in our own file manager
+    // when installed. `explorer.exe <folder>` bypasses the folder "open" verb and always shows Windows Explorer.
+    if folder_target_for_manager(&p) {
+        if let Some(rx) = winrust_common::file_manager() {
+            if Command::new(rx).arg(&p).spawn().is_ok() {
+                return;
+            }
+        }
     }
     // winrust-rt: Settings, Store apps (shell:AppsFolder\<app id>) and addresses a Store app handles (ms-windows-store:)
     // need Explorer as the shell: launch::store starts it for the time the app is open (common/src/uwp.rs). On build
@@ -4956,6 +5040,49 @@ mod pin_match_tests {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn new_button_and_pane_defaults_are_off_for_power_keys_and_on_for_charm_settings() {
+        use super::{opt_default, power_value_shown, Opt};
+        assert_eq!(opt_default(Opt::Keyboard), 2);
+        assert_eq!(opt_default(Opt::Touchpad), 2);
+        assert_eq!(opt_default(Opt::QuickCharmSettings), 1);
+        assert!(!power_value_shown(None));
+        assert!(!power_value_shown(Some("1")));
+        assert!(power_value_shown(Some("on")));
+        assert!(power_value_shown(Some(" on \n")));
+    }
+
+    #[test]
+    fn folder_targets_for_manager_pick_local_dirs_and_this_pc_not_other_shell_namespaces() {
+        use super::folder_target_for_manager;
+        assert!(folder_target_for_manager("shell:MyComputerFolder"));
+        assert!(folder_target_for_manager("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}"));
+        assert!(!folder_target_for_manager("shell:NetworkPlacesFolder"));
+        assert!(!folder_target_for_manager("ms-settings:"));
+        assert!(!folder_target_for_manager("https://example.com"));
+        let base = std::env::temp_dir().join(format!("winrust-folder-target-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&base);
+        assert!(folder_target_for_manager(base.to_str().unwrap()));
+        let f = base.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(!folder_target_for_manager(f.to_str().unwrap()));
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&base);
+    }
+
+    #[test]
+    fn union_rect_covers_disjoint_and_contained_rects() {
+        use super::union_rect;
+        use windows_sys::Win32::Foundation::RECT;
+        let a = RECT { left: 10, top: 20, right: 30, bottom: 40 };
+        let b = RECT { left: 0, top: 50, right: 15, bottom: 60 };
+        let u = union_rect(a, b);
+        assert_eq!((u.left, u.top, u.right, u.bottom), (0, 20, 30, 60));
+        assert_eq!(union_rect(a, a).left, 10);
+        let inside = RECT { left: 12, top: 22, right: 20, bottom: 30 };
+        assert_eq!((union_rect(a, inside).left, union_rect(a, inside).bottom), (10, 40));
+    }
     #[test]
     fn work_area_fights_end() {
         let mut g = (0, 0);

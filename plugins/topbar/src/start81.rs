@@ -2496,9 +2496,13 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
     }
 }
 
+pub(super) fn switching() -> bool {
+    SWITCH.get().is_some()
+}
+
 /// A white highlight that fades in over `rc` while `a` is hovered (the animation key is stable while the area scrolls).
 unsafe fn lit(dc: HDC, cx: &Ctx, a: Act, key: i32, rc: RECT, rad: i32) {
-    let t = hv(key, cx.over == Some(a));
+    let t = hv_tracked(key, cx.over == Some(a), rc);
     if t > 0.01 {
         fill_a(dc, rc, WHITE, (t * 46.0) as u8, rad);
     }

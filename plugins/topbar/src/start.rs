@@ -1093,7 +1093,7 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
     }
     super::livetile::badge(dc, f, rc, &look, size, base, ink, faced);
     // hover: a light veil that fades in and out (the glass shows through), rounded like the tile
-    let t = hv(rc.top * 4096 + rc.left + 2_000_000, on);
+    let t = hv_tracked(rc.top * 4096 + rc.left + 2_000_000, on, rc);
     if t > 0.01 {
         fill_a(dc, rc, pal().text, (t * 36.0) as u8, rad);
     }
@@ -1317,12 +1317,14 @@ pub(super) unsafe fn paint(dc: HDC, cr: RECT, f: &Fonts) {
         confirm: CONFIRM.get(),
         note: NOTE.with_borrow(|n| n.clone()),
     };
+    super::begin_fade_capture();
     let (rects, focus, cols) = match MODEL.get() {
         StartMenu::Win11 => super::start11::paint(dc, &cx, &d, f),
         StartMenu::Win10 => super::start10::paint(dc, &cx, &d, f),
         StartMenu::Win81 => super::start81::paint(dc, &cx, &d, f),
         StartMenu::Win7 => super::start7::paint(dc, &cx, &d, f),
     };
+    FADE_DIRTY.set(super::end_fade_capture());
     RECTS.set(rects);
     PAINTED.set(Some(d));
     AREAS.set(AREAS_NOW.take());
@@ -2024,6 +2026,36 @@ fn cursor() -> (i32, i32) {
     let mut pt = POINT { x: 0, y: 0 };
     unsafe { GetCursorPos(&mut pt) };
     (pt.x, pt.y)
+}
+
+thread_local! {
+    static FADE_DIRTY: Cell<Option<RECT>> = const { Cell::new(None) };
+}
+
+/// Pure policy for hover-fade timer partial repaint: only when no scroll pan, wheel glide, press/drag, view slide or
+/// pending icon budget wants a wider repaint.
+pub(crate) const fn fade_partial_ok(more: bool, personalizing: bool, pan_busy: bool, wheel_busy: bool, pressing: bool, switching: bool) -> bool {
+    !(more || personalizing || pan_busy || wheel_busy || pressing || switching)
+}
+
+/// `Some(rect)` = timer 2 only needs to repaint this union of active hover-fade rects; `None` = full repaint.
+pub(super) fn take_fade_dirty_for_timer() -> Option<RECT> {
+    let pans = PANS.get();
+    let pans_busy = pans.iter().any(Option::is_some);
+    let wheel_busy = WHEEL_ACTIVE.get().iter().any(|&w| w);
+    let ok = fade_partial_ok(
+        MORE.get(),
+        personalizing(),
+        pans_busy,
+        wheel_busy,
+        pressing(),
+        super::start81::switching(),
+    );
+    if !ok {
+        FADE_DIRTY.set(None);
+        return None;
+    }
+    FADE_DIRTY.take().filter(|r| r.right > r.left && r.bottom > r.top)
 }
 
 pub(super) fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
@@ -3033,6 +3065,22 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn hover_fade_partial_repaint_waits_for_all_other_motion_and_work() {
+        assert!(fade_partial_ok(false, false, false, false, false, false));
+        for which in 0..6 {
+            let (a, b, c, d, e, f) = match which {
+                0 => (true, false, false, false, false, false),
+                1 => (false, true, false, false, false, false),
+                2 => (false, false, true, false, false, false),
+                3 => (false, false, false, true, false, false),
+                4 => (false, false, false, false, true, false),
+                _ => (false, false, false, false, false, true),
+            };
+            assert!(!fade_partial_ok(a, b, c, d, e, f), "case {which}");
+        }
+    }
     use super::*;
 
     #[test]
