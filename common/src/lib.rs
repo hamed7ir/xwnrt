@@ -19,6 +19,7 @@ pub mod dpi;
 pub mod glass;
 pub mod eco;
 pub mod fg;
+pub mod first_show;
 pub mod frame;
 pub mod journal;
 pub mod launch;

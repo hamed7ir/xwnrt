@@ -189,7 +189,7 @@ fn main() {
 
     let mut win = nwg::Window::default();
     nwg::Window::builder()
-        .flags(if hidden { nwg::WindowFlags::MAIN_WINDOW } else { nwg::WindowFlags::MAIN_WINDOW | nwg::WindowFlags::VISIBLE })
+        .flags(nwg::WindowFlags::MAIN_WINDOW) // winrust-rt: never WS_VISIBLE at build; revealed once painted via CloakGuard below
         .icon(Some(&icon_big))
         .size((cfg.size.0 as i32, cfg.size.1 as i32))
         .position(cfg.pos)
@@ -435,6 +435,14 @@ fn main() {
             _ => {}
         }
     });
+    if !hidden && let Some(h) = app.win.handle.hwnd() {
+        // winrust-rt: reveal only after client_frame, search box, theme/glass and handlers exist and one full paint ran
+        // (same DWMWA_CLOAK -> RedrawWindow -> DwmFlush -> uncloak treatment as Explorer / WinRust Settings).
+        let h = h as windows_sys::Win32::Foundation::HWND;
+        let guard = unsafe { winrust_common::first_show::CloakGuard::before_show(h) };
+        app.win.set_visible(true);
+        unsafe { guard.reveal() };
+    }
     // started by a hotkey or another process: Windows may keep it behind the app in front (#272)
     if app.win.visible() && let Some(h) = app.win.handle.hwnd() {
         winrust_common::fg::force(h as _);

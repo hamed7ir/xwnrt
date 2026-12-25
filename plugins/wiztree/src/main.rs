@@ -479,11 +479,17 @@ fn main() {
         let (inst, class) = (GetModuleHandleW(null()), wide("WinRustDisk"));
         let wc = WNDCLASSW { style: 0, lpfnWndProc: Some(proc), cbClsExtra: 0, cbWndExtra: 0, hInstance: inst, hIcon: LoadIconW(inst, 1 as _), hCursor: LoadCursorW(null_mut(), IDC_ARROW), hbrBackground: null_mut(), lpszMenuName: null(), lpszClassName: class.as_ptr() };
         RegisterClassW(&wc);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1280, 800, null_mut(), null_mut(), inst, null());
         title_bar(hwnd);
         winrust_common::client_frame::init(hwnd, winrust_common::dpi::system()); // winrust-rt: the settings-style caption
         reglass(hwnd);
         rescan(hwnd, drive);
+        if !hwnd.is_null() {
+            // winrust-rt: show already-reglassed window with its initial status painted (no blank white first frame).
+            let guard = winrust_common::first_show::CloakGuard::before_show(hwnd);
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            guard.reveal();
+        }
         let mut m: MSG = std::mem::zeroed();
         while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
             TranslateMessage(&m);

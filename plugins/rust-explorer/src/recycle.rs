@@ -410,7 +410,12 @@ pub fn run() {
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: inst, lpszClassName: cls.as_ptr(), hCursor: LoadCursorW(ptr::null_mut(), IDC_ARROW), hIcon: LoadIconW(inst, 1 as _), hbrBackground: CreateSolidBrush(ui::pal().bg), ..std::mem::zeroed() });
         let h = CreateWindowExW(0, cls.as_ptr(), w(title()).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, ui::sc(1040), ui::sc(640), ptr::null_mut(), ptr::null_mut(), inst, ptr::null());
         ui::dark_title(h);
-        ShowWindow(h, SW_SHOWNORMAL);
+        if !h.is_null() {
+            // winrust-rt: children were made in WM_CREATE; paint them once while cloaked before DWM reveals the window.
+            let guard = winrust_common::first_show::CloakGuard::before_show(h);
+            ShowWindow(h, SW_SHOWNORMAL);
+            guard.reveal();
+        }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
