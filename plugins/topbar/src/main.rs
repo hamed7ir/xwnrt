@@ -3308,7 +3308,7 @@ unsafe fn win_release(vk: u16) -> bool {
 
 /// WM_CLOSE. A window of an elevated app ignores it from our normal-rights process (UIPI), so then
 /// ask for admin once (UAC) and let an elevated taskkill send the close request.
-unsafe fn close_window(w: HWND) {
+pub(crate) unsafe fn close_window(w: HWND) {
     if PostMessageW(w, WM_CLOSE, 0, 0) == 0 {
         let mut pid = 0u32;
         GetWindowThreadProcessId(w, &mut pid);
@@ -3599,6 +3599,106 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
         }
         InvalidateRect(BAR.load(Relaxed) as HWND, null(), 0);
     });
+}
+
+/// Context menu of an app card in the switcher (right-click or touch-hold): like the bar's app menu plus the
+/// app's own Explorer shell menu (Properties, Run as administrator, its registry verbs, etc.). Synchronous.
+pub(crate) unsafe fn switcher_app_menu(owner: HWND, target: HWND, x: i32, y: i32) {
+    use winrust_common::menu as wm;
+    const ID_OPEN: u32 = 1;
+    const ID_PIN: u32 = 2;
+    const ID_START: u32 = 3;
+    const ID_MON: u32 = 4;
+    const ID_CLOSE: u32 = 5;
+    const ID_KILL: u32 = 6;
+
+    if target.is_null() || IsWindow(target) == 0 {
+        return;
+    }
+    let exe = exe_of(target);
+    let file_name = std::path::Path::new(&exe).file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let pin_hit = if exe.is_empty() { None } else {
+        PINS.with_borrow(|p| p.iter().position(|pin| {
+            let t = lnk_target(&pin.lnk);
+            t == exe || (!t.is_empty() && !file_name.is_empty() && t.ends_with(&format!("\\{file_name}")))
+        }))
+    };
+    let launch = match pin_hit {
+        Some(i) => PINS.with_borrow(|p| p.get(i).map(|x| wstr_of(&x.lnk)).unwrap_or_else(|| exe.clone())),
+        None => exe.clone(),
+    };
+    let mut title: String = {
+        let mut b = [0u16; 256];
+        let n = GetWindowTextW(target, b.as_mut_ptr(), 256).max(0) as usize;
+        String::from_utf16_lossy(&b[..n])
+    };
+    if title.is_empty() {
+        title = std::path::Path::new(&exe).file_stem().unwrap_or_default().to_string_lossy().to_string();
+    }
+    let sub = if file_name.is_empty() { launch.clone() } else { file_name.clone() };
+
+    let mut m = wm::Menu::new();
+    m.head(wm::Icon::None, &title, &sub);
+    if !launch.is_empty() {
+        m.item(ID_OPEN, "\u{E710}", t!("Новое окно", "New window", ja: "新しいウィンドウ", pt: "Nova janela", zh: "新建窗口"));
+    }
+    if !exe.is_empty() {
+        if pin_hit.is_some() {
+            m.item(ID_PIN, "\u{E77A}", t!("Открепить от панели", "Unpin from the bar", ja: "バーから固定を外す", pt: "Desafixar da barra", zh: "从任务栏取消固定"));
+        } else {
+            m.item(ID_PIN, "\u{E734}", t!("Закрепить на панели", "Pin to the bar", ja: "バーに固定する", pt: "Fixar na barra", zh: "固定到任务栏"));
+        }
+        if !launch.is_empty() {
+            let s = fly::start_pinned(&launch);
+            m.item(ID_START, "\u{E180}", if s { t!("Убрать из Пуска", "Remove from Start", ja: "スタートから削除", pt: "Remover do Iniciar", zh: "从开始菜单移除") } else { t!("Добавить в Пуск", "Add to Start", ja: "スタートに追加", pt: "Adicionar ao Iniciar", zh: "添加到开始菜单") });
+        }
+    }
+    if GetSystemMetrics(SM_CMONITORS) > 1 {
+        m.item(ID_MON, "\u{E7F4}", t!("На следующий монитор", "Move to the next monitor", ja: "次のモニターへ移動", pt: "Mover para o próximo monitor", zh: "移到下一个显示器"));
+    }
+    m.sep();
+    m.item(ID_CLOSE, "\u{E8BB}", t!("Закрыть окно", "Close window", ja: "ウィンドウを閉じる", pt: "Fechar janela", zh: "关闭窗口")).hint("Alt+F4");
+    m.item(ID_KILL, "\u{E711}", t!("Завершить процесс", "End process", ja: "プロセスを終了", pt: "Finalizar processo", zh: "结束进程")).danger();
+    if !launch.is_empty() && std::path::Path::new(&launch).exists() {
+        if let Some(sh) = wm::Shell::items(owner, &[launch.as_str()]) {
+            m.sep();
+            m.shell(sh).hide_verbs(&["open"]);
+        }
+    }
+
+    match wm::popup(owner, m, wm::At::Point(x, y)) {
+        wm::Pick::Item(ID_OPEN) if !launch.is_empty() => open(&wide(&launch)),
+        wm::Pick::Item(ID_PIN) => {
+            match pin_hit {
+                Some(p) => unpin(p),
+                None => pin_exe(&exe, &proc_args(switcher_pid_of(target))),
+            }
+            refresh_buttons();
+        }
+        wm::Pick::Item(ID_START) if !launch.is_empty() => fly::start_toggle(&launch),
+        wm::Pick::Item(ID_MON) => next_monitor(target),
+        wm::Pick::Item(ID_CLOSE) => close_window(target),
+        wm::Pick::Item(ID_KILL) => {
+            let pid = switcher_pid_of(target);
+            if pid != 0 {
+                let p = OpenProcess(1, 0, pid); // PROCESS_TERMINATE
+                if p.is_null() || TerminateProcess(p, 1) == 0 {
+                    ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+                }
+                if !p.is_null() {
+                    CloseHandle(p);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline]
+unsafe fn switcher_pid_of(w: HWND) -> u32 {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(w, &mut pid);
+    pid
 }
 
 /// Where a window goes on monitor `to`: the same place as on `from`, pulled in if it would hang over the edge.

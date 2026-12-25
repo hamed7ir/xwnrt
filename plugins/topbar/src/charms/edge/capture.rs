@@ -1,7 +1,7 @@
 use super::{Tracker, START};
 use std::{cell::{Cell, RefCell}, ptr::{null, null_mut}};
 use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
     Graphics::Gdi::{BLACK_BRUSH, GetStockObject},
     System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RegGetValueW},
     UI::{
@@ -96,18 +96,25 @@ pub(in crate::charms) unsafe fn refresh() {
     let bottom = area.bottom.clamp(top, height.max(top));
     let bounds = (config.on && config.edges && crate::charms::open_pane().is_none()
         && width >= 100 && bottom > top).then_some(Bounds { width, top, bottom });
-    if LAYOUT.get() == bounds { return; }
+    if LAYOUT.get() == bounds {
+        if bounds.is_some() {
+            lift(WINDOWS.get());
+        }
+        return;
+    }
 
     TRACKER.with_borrow_mut(|tracker| tracker.c = None);
     let windows = WINDOWS.get();
     if let Some(bounds) = bounds {
-        let strip = (width / 80).clamp(2, 16).min((width as f32 * START) as i32);
+        // Cover the whole START zone: touch-down on a finger starting right on the bezel edge lands inside it.
+        let strip = ((width as f32 * START).round() as i32).clamp(16, 40);
         let placed = windows.into_iter().zip([0, width - strip]).all(|(window, x)| {
             SetWindowPos(window, HWND_TOPMOST, x, top, strip, bottom - top,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW) != 0
         });
         if placed {
             LAYOUT.set(Some(bounds));
+            lift(windows);
             return;
         }
         winrust_common::trace::log("switcher", "edge touch capture: positioning failed");
@@ -171,6 +178,52 @@ unsafe extern "system" fn window_proc(window: HWND, message: u32, wp: WPARAM, lp
             0
         }
         _ => DefWindowProcW(window, message, wp, lp),
+    }
+}
+
+/// Pure predicate for tests: a strip must be re-lifted when its midpoint is covered by another topmost window.
+pub(in crate::charms) fn strip_occluded(hit: HWND, window: HWND) -> bool {
+    if hit == window {
+        return false;
+    }
+    !hit.is_null() && unsafe { IsChild(window, hit) == 0 }
+}
+
+/// Start 8.1 is HWND_TOPMOST too: once it takes the topmost slot above our strips, touch-down lands on Start
+/// while our strips stay "visible" and raw input stays skipped. Drop-then-raise above it when occluded.
+unsafe fn lift(windows: [HWND; 2]) {
+    let mut raised = 0u32;
+    for window in windows {
+        if window.is_null() || IsWindowVisible(window) == 0 {
+            continue;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(window, &mut r) == 0 {
+            continue;
+        }
+        let probe = POINT { x: r.left + (r.right - r.left) / 2, y: (r.top + r.bottom) / 2 };
+        if !strip_occluded(WindowFromPoint(probe), window) {
+            continue;
+        }
+        SetWindowPos(window, HWND_NOTOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        if SetWindowPos(window, HWND_TOPMOST, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW) != 0 {
+            raised += 1;
+        }
+    }
+    if raised > 0 {
+        winrust_common::trace::log("switcher", &format!("edge touch capture: lifted {raised} strip(s) above topmost window"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn strip_needs_lift_only_when_covered_by_other_window() {
+        assert!(!super::strip_occluded(std::ptr::null_mut(), 1 as _));
+        assert!(!super::strip_occluded(7 as _, 7 as _));
+        assert!(super::strip_occluded(8 as _, 7 as _));
     }
 }
 

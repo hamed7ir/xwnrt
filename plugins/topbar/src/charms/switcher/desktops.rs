@@ -1,5 +1,6 @@
 use super::*;
 use std::{collections::HashMap, time::Duration};
+use windows_sys::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::GetCapture};
 use winrust_common::virtual_desktops::Desktops;
 use windows::{core::GUID, Win32::{
     Foundation::HWND as ComWindow,
@@ -13,6 +14,12 @@ pub(super) const LOAD: usize = 11;
 pub(super) const PREVIEW: usize = 12;
 pub(super) const ACTION: usize = 13;
 const SCROLL: usize = 14;
+const HOLD_MENU: usize = 15;
+const CARD_BAND: i32 = 22;
+
+thread_local! {
+    static HOLD_CARD: std::cell::Cell<Option<(usize, i32, i32)>> = const { std::cell::Cell::new(None) };
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View { All, Desk(usize), Add }
@@ -159,7 +166,8 @@ pub(super) fn active() -> bool { BROWSER.with_borrow(Option::is_some) }
 pub(super) fn modal() -> bool { BROWSER.with_borrow(|state| state.as_ref().is_some_and(|state| state.modal)) }
 
 pub(super) unsafe fn reset(window: HWND) {
-    for timer in [LOAD, PREVIEW, SCROLL] { KillTimer(window, timer); }
+    for timer in [LOAD, PREVIEW, SCROLL, HOLD_MENU] { KillTimer(window, timer); }
+    HOLD_CARD.set(None);
     SCROLL_WHEEL_POS.set(None);
     if let Some(state) = BROWSER.take() {
         for entry in state.entries {
@@ -238,7 +246,7 @@ impl Browser {
             let paired = group.len() > 1;
             let columns = if paired { 2 } else { 1 };
             let card_width = (self.width - sc(22) - (columns - 1) * sc(6)) / columns;
-            let card_height = sc(if paired { 69 } else { BOX_H + TITLE_H });
+            let card_height = sc(if paired { 69 + CARD_BAND } else { BOX_H + TITLE_H + CARD_BAND });
             if paired {
                 self.headings.push((group[0], top));
                 top += sc(20);
@@ -280,10 +288,21 @@ impl Browser {
         if y < self.top() { return None; }
         self.cards.iter().find(|(_, rect)| draw::inside(rect, x, y + self.scroll)).map(|(index, _)| *index)
     }
+
+    fn card_close(&self, x: i32, y: i32) -> Option<usize> {
+        if y < self.top() { return None; }
+        self.cards.iter().find(|(_, rect)| draw::inside(&card_close_rect(*rect), x, y + self.scroll)).map(|(index, _)| *index)
+    }
 }
 
 fn close_rect(tile: RECT) -> RECT {
     rc(tile.right - sc(17), tile.top, tile.right, tile.top + sc(17))
+}
+
+/// Top-right close button of an app card; lives in the top band ABOVE the DWM thumbnail destination so Windows'
+/// live preview never paints over it.
+fn card_close_rect(card: RECT) -> RECT {
+    rc(card.right - sc(24), card.top + sc(1), card.right - sc(2), card.top + sc(CARD_BAND - 1))
 }
 
 pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
@@ -296,7 +315,7 @@ pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
             rect.top -= state.scroll;
             rect.bottom -= state.scroll;
             if rect.bottom > top - margin && rect.top < state.height + margin {
-                nearby[index] = Some(rc(rect.left + sc(3), rect.top + sc(3), rect.right - sc(3), rect.bottom - sc(19)));
+                nearby[index] = Some(rc(rect.left + sc(3), rect.top + sc(CARD_BAND + 3), rect.right - sc(3), rect.bottom - sc(19)));
             }
         }
         for (entry, rect) in state.entries.iter_mut().zip(nearby) {
@@ -388,17 +407,23 @@ pub(super) unsafe fn paint(dc: HDC) {
                 draw::round(dc, rect, if state.active == Some(index) { colors.active } else { colors.hover }, sc(6));
                 #[cfg(test)]
                 if entry.window.is_null() {
-                    screenshot::sample_card(dc, index, rc(rect.left + sc(3), rect.top + sc(3), rect.right - sc(3), rect.bottom - sc(19)));
+                    screenshot::sample_card(dc, index, rc(rect.left + sc(3), rect.top + sc(CARD_BAND + 3), rect.right - sc(3), rect.bottom - sc(19)));
                 }
                 if entry.thumb.is_none_or(|(thumb, _)| thumb == 0) && IsIconic(entry.window) != 0 {
-                    draw::text(dc, "Preview unavailable", rc(rect.left, rect.top, rect.right, rect.bottom - sc(18)),
+                    draw::text(dc, "Preview unavailable", rc(rect.left, rect.top + sc(CARD_BAND), rect.right, rect.bottom - sc(18)),
                         colors.dim, font, DT_CENTER | DT_END_ELLIPSIS);
                 } else if !entry.window.is_null() && entry.thumb.is_none_or(|(thumb, _)| thumb == 0) {
                     let size = sc(25);
                     let icon = if entry.icon.is_null() { LoadIconW(null_mut(), IDI_APPLICATION) } else { entry.icon };
                     DrawIconEx(dc, (rect.left + rect.right - size) / 2,
-                        (rect.top + rect.bottom - size - sc(18)) / 2, icon, size, size, 0, null_mut(), DI_NORMAL);
+                        (rect.top + sc(CARD_BAND) + rect.bottom - size - sc(18)) / 2, icon, size, size, 0, null_mut(), DI_NORMAL);
                 }
+                let cr = card_close_rect(rect);
+                draw::text(dc, &entry.label, rc(rect.left + sc(8), rect.top, cr.left - sc(4), rect.top + sc(CARD_BAND)),
+                    colors.dim, font, DT_LEFT | DT_END_ELLIPSIS);
+                draw::round(dc, cr, if state.active == Some(index) { colors.active } else { colors.bg }, sc(4));
+                draw::text(dc, "×", cr, colors.text, font, DT_CENTER);
+                draw::fill(dc, rc(rect.left + sc(6), rect.top + sc(CARD_BAND), rect.right - sc(6), rect.top + sc(CARD_BAND) + 1), colors.line);
                 let mut title_right = rect.right - sc(4);
                 if state.view() == View::All {
                     let badge = rc(rect.right - sc(32), rect.bottom - sc(17), rect.right - sc(4), rect.bottom - sc(2));
@@ -458,6 +483,50 @@ unsafe fn same_window(window: HWND, pid: u32) -> bool {
     let mut actual = 0;
     GetWindowThreadProcessId(window, &mut actual);
     actual != 0 && actual == pid
+}
+
+/// Closes one app window and removes its card right away (so the next tap cannot hit a closing window); LOAD re-syncs.
+unsafe fn close_card(window: HWND, index: usize) {
+    let target = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| state.entries.get(index)).map(|entry| (entry.window, entry.pid)));
+    let Some((hwnd, pid)) = target else { return };
+    if hwnd.is_null() || (pid != 0 && !same_window(hwnd, pid)) { return; }
+    crate::close_window(hwnd);
+    if let Some(removed) = BROWSER.with_borrow_mut(|state| {
+        let state = state.as_mut()?;
+        if index >= state.entries.len() { return None; }
+        let removed = state.entries.remove(index);
+        state.active = None;
+        state.alt_order = None;
+        state.layout();
+        Some(removed)
+    }) {
+        if let Some((thumb, _)) = removed.thumb.filter(|(thumb, _)| *thumb != 0) {
+            DwmUnregisterThumbnail(thumb);
+        }
+    }
+    SetTimer(window, LOAD, 900, None);
+    refresh(window);
+}
+
+/// Opens the topbar-style app menu for one card at client `(x, y)` and keeps the switcher open afterwards.
+unsafe fn open_card_menu(window: HWND, index: usize, x: i32, y: i32) {
+    KillTimer(window, HOLD_MENU);
+    HOLD_CARD.set(None);
+    KillTimer(window, PREVIEW);
+    let target = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| state.entries.get(index)).map(|entry| (entry.window, entry.pid)));
+    let Some((hwnd, pid)) = target else { return };
+    if hwnd.is_null() || (pid != 0 && !same_window(hwnd, pid)) { return; }
+    BROWSER.with_borrow_mut(|state| if let Some(state) = state {
+        state.press = None; // a later finger-up after the modal menu must not activate the card
+        state.modal = true;
+    });
+    if GetCapture() == window { ReleaseCapture(); }
+    let mut pt = POINT { x, y };
+    ClientToScreen(window, &mut pt);
+    crate::switcher_app_menu(window, hwnd, pt.x, pt.y);
+    BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.modal = false; });
+    SetTimer(window, LOAD, 500, None);
+    refresh(window);
 }
 
 unsafe fn queue(window: HWND, target: GUID, goal: Goal) {
@@ -653,6 +722,12 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             refresh(window);
         }
         WM_TIMER if wp == LOAD => { KillTimer(window, LOAD); load(window); }
+        WM_TIMER if wp == HOLD_MENU => {
+            KillTimer(window, HOLD_MENU);
+            if let Some((card, hx, hy)) = HOLD_CARD.take() {
+                open_card_menu(window, card, hx, hy);
+            }
+        }
         WM_TIMER if wp == PREVIEW => {
             KillTimer(window, PREVIEW);
             let view = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| state.hover));
@@ -663,6 +738,8 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 let state = state.as_mut().unwrap();
                 if let Some((origin, start, moved)) = state.press {
                     if moved || (y - origin).abs() >= sc(8) {
+                        KillTimer(window, HOLD_MENU);
+                        HOLD_CARD.set(None);
                         state.press = Some((origin, start, true));
                         SCROLL_WHEEL_POS.set(None);
                         state.scroll = start + origin - y;
@@ -687,6 +764,12 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 }
             }
             if dragging { schedule_scroll(window); } else if hover_changed { InvalidateRect(window, null(), 0); }
+            if let Some((_, hx, hy)) = HOLD_CARD.get() {
+                if (x - hx).abs() + (y - hy).abs() > sc(12) {
+                    KillTimer(window, HOLD_MENU);
+                    HOLD_CARD.set(None);
+                }
+            }
             TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 });
         }
         0x02A3 => {
@@ -697,14 +780,31 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         WM_LBUTTONDOWN => {
             BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = Some((y, state.scroll, false)); });
             SetCapture(window);
+            let holdable = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| {
+                let card = state.card(x, y)?;
+                if state.card_close(x, y).is_some() { None } else { Some(card) }
+            }));
+            if let Some(card) = holdable {
+                HOLD_CARD.set(Some((card, x, y)));
+                SetTimer(window, HOLD_MENU, 550, None);
+            } else {
+                KillTimer(window, HOLD_MENU);
+                HOLD_CARD.set(None);
+            }
         }
-        WM_CAPTURECHANGED => { BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = None; }); }
+        WM_CAPTURECHANGED => {
+            KillTimer(window, HOLD_MENU);
+            HOLD_CARD.set(None);
+            BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = None; });
+        }
         WM_LBUTTONUP | WM_RBUTTONUP => {
-            let (pressed, tile, card) = BROWSER.with_borrow_mut(|state| {
+            KillTimer(window, HOLD_MENU);
+            HOLD_CARD.set(None);
+            let (pressed, tile, card, close_hit) = BROWSER.with_borrow_mut(|state| {
                 let state = state.as_mut().unwrap();
                 let tile = state.tiles().find(|(_, rect)| draw::inside(rect, x, y))
                     .map(|(view, rect)| (view, draw::inside(&close_rect(rect), x, y) && (state.hover == Some(view) || state.selected == view)));
-                (state.press.take(), tile, state.card(x, y))
+                (state.press.take(), tile, state.card(x, y), state.card_close(x, y))
             });
             if message == WM_LBUTTONUP {
                 ReleaseCapture();
@@ -716,7 +816,14 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 Some((View::Desk(index), _)) if message == WM_LBUTTONUP => switch_desktop(window, index),
                 Some((View::Add, _)) if message == WM_LBUTTONUP => add_desktop(),
                 Some((view, _)) if message == WM_LBUTTONUP => selection(window, Some(view), true),
-                None if message == WM_LBUTTONUP => if let Some(card) = card { activate(window, card); },
+                None if message == WM_RBUTTONUP => if let Some(card) = card { open_card_menu(window, card, x, y); },
+                None if message == WM_LBUTTONUP => {
+                    if let Some(ci) = close_hit {
+                        close_card(window, ci);
+                    } else if let Some(card) = card {
+                        activate(window, card);
+                    }
+                },
                 _ => {}
             }
         }
@@ -890,4 +997,30 @@ pub(super) fn sample(width: i32, height: i32, all: bool) {
     assert_eq!(state.badge(&state.entries[5]), "D4");
     assert!(state.cards.iter().all(|(_, rect)| rect.top >= state.top()));
     BROWSER.set(Some(state));
+}
+
+#[cfg(test)]
+mod card_close_tests {
+    use super::*;
+
+    #[test]
+    fn app_cards_have_a_close_button_above_the_thumbnail() {
+        sample(600, 1100, true);
+        let ok = BROWSER.with_borrow(|state| {
+            let state = state.as_ref().unwrap();
+            let all_cards_ok = state.cards.iter().all(|&(index, rect)| {
+                let cr = card_close_rect(rect);
+                let mx = (cr.left + cr.right) / 2;
+                let my = (cr.top + cr.bottom) / 2 - state.scroll;
+                state.card(mx, my) == Some(index)
+                    && state.card_close(mx, my) == Some(index)
+                    && cr.left >= rect.left && cr.right <= rect.right && cr.bottom <= rect.top + sc(CARD_BAND)
+            });
+            let first = state.cards[0].1;
+            let thumb_y = (first.top + first.bottom) / 2 - state.scroll;
+            all_cards_ok && state.card_close(first.left + sc(40), thumb_y).is_none()
+        });
+        BROWSER.take();
+        assert!(ok);
+    }
 }

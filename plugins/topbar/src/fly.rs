@@ -908,8 +908,8 @@ fn esc(s: &str) -> String {
 }
 
 /// Saves a profile for a new network and connects. shortcut: only open and WPA/WPA2/WPA3 personal (password) networks; enterprise ones go to Windows settings.
-unsafe fn wifi_join(n: &Net, pass: &str) {
-    let (auth, key) = match n.auth {
+pub(crate) fn build_profile_xml(ssid: &str, auth_code: i32, pass: &str, auto: bool) -> String {
+    let (auth, key) = match auth_code {
         1 => ("open", String::new()),
         4 => ("WPAPSK", pass.into()),
         7 => ("WPA2PSK", pass.into()),
@@ -920,8 +920,48 @@ unsafe fn wifi_join(n: &Net, pass: &str) {
     } else {
         format!("<authEncryption><authentication>{auth}</authentication><encryption>AES</encryption><useOneX>false</useOneX></authEncryption><sharedKey><keyType>passPhrase</keyType><protected>false</protected><keyMaterial>{}</keyMaterial></sharedKey>", esc(&key))
     };
-    let name = esc(&n.ssid);
-    let xml = format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>auto</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>");
+    let name = esc(ssid);
+    let mode = if auto { "auto" } else { "manual" };
+    format!("<?xml version=\"1.0\"?><WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\"><name>{name}</name><SSIDConfig><SSID><name>{name}</name></SSID></SSIDConfig><connectionType>ESS</connectionType><connectionMode>{mode}</connectionMode><MSM><security>{sec}</security></MSM></WLANProfile>")
+}
+
+/// Pure `Connect automatically` checkbox toggle on an existing WLAN profile's XML (`<connectionMode>`).
+pub(crate) fn profile_with_auto(xml: &str, auto: bool) -> String {
+    let want = if auto { "auto" } else { "manual" };
+    if let Some(s) = xml.find("<connectionMode>") {
+        if let Some(e_rel) = xml[s..].find("</connectionMode>") {
+            let inner = s + "<connectionMode>".len();
+            return format!("{}{}{}", &xml[..inner], want, &xml[s + e_rel..]);
+        }
+    }
+    let tag = format!("<connectionMode>{want}</connectionMode>");
+    // XSD sequence: name, SSIDConfig, connectionType, connectionMode, MSM
+    if let Some(end) = xml.find("</connectionType>") {
+        let at = end + "</connectionType>".len();
+        return format!("{}{}{}", &xml[..at], tag, &xml[at..]);
+    }
+    if let Some(msm) = xml.find("<MSM>") {
+        return format!("{}{}{}", &xml[..msm], tag, &xml[msm..]);
+    }
+    if let Some(end) = xml.find("</SSIDConfig>") {
+        let at = end + "</SSIDConfig>".len();
+        return format!("{}{}{}", &xml[..at], tag, &xml[at..]);
+    }
+    format!("{xml}{tag}")
+}
+
+/// Pure reader of `<connectionMode>` (default `true` when absent, as Windows profiles default to auto-connect).
+pub(crate) fn profile_auto_connect(xml: &str) -> bool {
+    let Some(s) = xml.find("<connectionMode>") else { return true };
+    let rest = &xml[s + "<connectionMode>".len()..];
+    match rest.find("</connectionMode>") {
+        Some(e) => rest[..e].trim() != "manual",
+        None => true,
+    }
+}
+
+unsafe fn wifi_join(n: &Net, pass: &str) {
+    let xml = build_profile_xml(&n.ssid, n.auth, pass, true);
     let x = wide(&xml);
     let mut reason = 0u32;
     let ok = with_iface(&n.g, |h, g| WlanSetProfile(h, g, 0, x.as_ptr(), null(), 1, null_mut(), &mut reason) == 0).unwrap_or(false);
@@ -1899,6 +1939,7 @@ pub use winrust_common::power::sleep_now;
 // ---- Windows 8.1 Settings charm bridges (runtime only except in-memory snapshots; never run side effects in tests) ----
 
 pub(crate) const WM_CHARM_NETS: u32 = WM_APP + 0x79;
+pub(crate) const WM_CHARM_NET_DETAIL: u32 = WM_APP + 0x7A;
 /// (ssid, signal quality 0..100, connected, secure)
 pub(crate) type CharmNet = (String, i32, bool, bool);
 
@@ -1975,32 +2016,202 @@ pub(crate) unsafe fn charm_wifi_set_radio(on: bool) {
     wifi_radio(on);
 }
 
-/// Current Airplane mode state (`None` unknown -> `false` display state, exact bit preserved for mapping).
-pub(crate) fn charm_airplane_on() -> bool {
-    crate::quick::airplane().unwrap_or(false)
+/// Detail state of one Wi-Fi network for the Settings charm's Networks pane detail page.
+/// Posted to the pane window via `WM_CHARM_NET_DETAIL` (`lp` = `Box<CharmNetDetail>`).
+#[derive(Clone, Debug)]
+pub(crate) struct CharmNetDetail {
+    pub ssid: String,
+    pub connected: bool,
+    pub secure: bool,
+    pub has_profile: bool,
+    pub auto_connect: bool,
+    pub q: i32,
+    pub note: String,
 }
 
-/// Toggles Airplane mode via the existing quick-toggle implementation. Runtime only.
-pub(crate) fn charm_airplane_toggle() {
-    crate::quick::set(true, !crate::quick::airplane().unwrap_or(false));
-}
-
-/// Joins or opens settings for a network by SSID without opening a context menu (Networks sub-page tap). Runtime only.
-pub(crate) unsafe fn charm_net_activate(ssid: &str) {
-    let n = NETS.with_borrow(|l| l.iter().find(|x| x.ssid == ssid).map(|x| (x.connected, x.profile.clone(), x.auth, x.secure, x.g)));
-    let Some((connected, profile, auth, secure, iface)) = n else { return };
-    if connected {
-        return;
-    } else if let Some(p) = profile {
-        wifi_connect(&p, &iface);
-        start_connecting(ssid);
-    } else if !secure {
-        let net = Net { ssid: ssid.to_string(), q: 0, secure, profile: None, connected: false, auth, g: iface };
-        wifi_join(&net, "");
-    } else {
-        open(&wide("ms-settings:network-wifi"));
+unsafe fn wlan_profile_xml(h: HANDLE, g: &windows_sys::core::GUID, name: &str) -> Option<String> {
+    let mut xml_ptr: *mut u16 = null_mut();
+    let mut flags = 0u32;
+    if WlanGetProfile(h, g, wide(name).as_ptr(), null(), &mut xml_ptr, &mut flags, null_mut()) != 0 || xml_ptr.is_null() {
+        return None;
     }
-    read_nets(false); // refresh cached NETS in the background (best effort if the flyout window exists)
+    let mut n = 0usize;
+    while n < 32768 && *xml_ptr.add(n) != 0 { n += 1; }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(xml_ptr, n));
+    WlanFreeMemory(xml_ptr as *const _);
+    Some(text)
+}
+
+/// Reads one network's state (connected, saved profile, auto-connect) on a worker thread. Read-only.
+unsafe fn read_net_detail_worker(ssid: &str) -> CharmNetDetail {
+    let mut out = CharmNetDetail {
+        ssid: ssid.to_string(), connected: false, secure: true, has_profile: false, auto_connect: true, q: 0, note: String::new(),
+    };
+    let mut matched = false;
+    for_each_wlan(|h, g| {
+        let (nets, conn) = read_one(h, g);
+        for n in &nets {
+            if n.ssid == ssid && (!matched || n.connected) {
+                out.secure = n.secure;
+                out.connected = n.connected;
+                out.q = n.q;
+                matched = true;
+            }
+        }
+        if let Some(c) = &conn {
+            if c.ssid == ssid {
+                out.connected = true;
+                out.q = c.q;
+                out.secure = c.auth != 1;
+                matched = true;
+            }
+        }
+        let pn = nets.iter().find(|n| n.ssid == ssid).and_then(|n| n.profile.clone()).unwrap_or_else(|| ssid.to_string());
+        if let Some(xml) = wlan_profile_xml(h, g, &pn).or_else(|| wlan_profile_xml(h, g, ssid)) {
+            out.has_profile = true;
+            out.auto_connect = profile_auto_connect(&xml);
+        }
+    });
+    out
+}
+
+unsafe fn post_net_detail(notify: HWND, detail: CharmNetDetail) {
+    let raw = Box::into_raw(Box::new(detail));
+    if PostMessageW(notify, WM_CHARM_NET_DETAIL, 1, raw as isize) == 0 {
+        drop(Box::from_raw(raw));
+    }
+}
+
+unsafe fn post_nets_to(notify: HWND) {
+    for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+    let (nets, _) = read_nets_worker();
+    let list: Vec<CharmNet> = nets.into_iter().map(|x| (x.ssid, x.q, x.connected, x.secure)).collect();
+    let raw = Box::into_raw(Box::new(list));
+    if PostMessageW(notify, WM_CHARM_NETS, 1, raw as isize) == 0 {
+        drop(Box::from_raw(raw));
+    }
+}
+
+/// Worker wrapper for network actions: refreshes detail and list after a short settle delay, never on server safe mode.
+fn charm_net_spawn(notify: HWND, f: impl FnOnce() -> String + Send + 'static, ssid: String) {
+    if notify.is_null() || !winrust_common::wlan_api() || crate::quick::safe_server_mode() {
+        return;
+    }
+    let target = notify as usize;
+    std::thread::spawn(move || unsafe {
+        let note = f();
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        let mut detail = read_net_detail_worker(&ssid);
+        detail.note = note;
+        let hwnd = target as HWND;
+        post_net_detail(hwnd, detail);
+        post_nets_to(hwnd);
+    });
+}
+
+pub(crate) fn charm_net_query(ssid: &str, notify: HWND) {
+    if notify.is_null() || !winrust_common::wlan_api() {
+        return;
+    }
+    let target = notify as usize;
+    let ssid = ssid.to_string();
+    std::thread::spawn(move || unsafe {
+        let detail = read_net_detail_worker(&ssid);
+        post_net_detail(target as HWND, detail);
+    });
+}
+
+unsafe fn set_profile_auto(g: &windows_sys::core::GUID, profile_name: &str, auto: bool) -> bool {
+    let Some(xml) = with_iface(g, |h, gi| wlan_profile_xml(h, gi, profile_name)).flatten() else { return false };
+    let next = profile_with_auto(&xml, auto);
+    let w = wide(&next);
+    with_iface(g, |h, gi| {
+        let mut reason = 0u32;
+        WlanSetProfile(h, gi, 0, w.as_ptr(), null(), 1, null_mut(), &mut reason) == 0
+    }).unwrap_or(false)
+}
+
+unsafe fn do_charm_connect(ssid: &str, pass: &str, auto: bool) -> String {
+    let (nets, _) = read_nets_worker();
+    let n = nets.into_iter().find(|n| n.ssid == ssid);
+    if let Some(net) = &n {
+        if let Some(p) = &net.profile {
+            if let Some(xml) = with_iface(&net.g, |h, gi| wlan_profile_xml(h, gi, p)).flatten() {
+                if profile_auto_connect(&xml) != auto {
+                    set_profile_auto(&net.g, p, auto);
+                }
+            }
+            wifi_connect(p, &net.g);
+            return t!("Подключение", "Connecting", ja: "接続中", pt: "A ligar", zh: "正在连接").to_string();
+        }
+    }
+    let (auth, secure, iface) = match &n {
+        Some(net) => (net.auth, net.secure, net.g),
+        None => {
+            let mut found: Option<windows_sys::core::GUID> = None;
+            for_each_wlan(|_, g| if found.is_none() { found = Some(*g); });
+            let Some(g) = found else { return String::new() };
+            (if pass.is_empty() { 1 } else { 7 }, !pass.is_empty(), g)
+        }
+    };
+    if secure && pass.trim().is_empty() {
+        return t!("Введите пароль", "Enter the network security key", ja: "セキュリティ キーを入力してください", pt: "Introduza a chave de segurança", zh: "请输入网络安全密钥").to_string();
+    }
+    let xml = wide(&build_profile_xml(ssid, auth, pass, auto));
+    let ok = with_iface(&iface, |h, gi| {
+        let mut reason = 0u32;
+        WlanSetProfile(h, gi, 0, xml.as_ptr(), null(), 1, null_mut(), &mut reason) == 0
+    }).unwrap_or(false);
+    if ok {
+        wifi_connect(ssid, &iface);
+        t!("Подключение", "Connecting", ja: "接続中", pt: "A ligar", zh: "正在连接").to_string()
+    } else {
+        t!("Не удалось сохранить сеть", "Could not save the network (check password)", ja: "ネットワークを保存できませんでした", pt: "Não foi possível guardar a rede", zh: "无法保存网络").to_string()
+    }
+}
+
+/// Connects to `ssid` (saved profile or new profile from `pass`) on a worker; never touches radios directly.
+pub(crate) fn charm_net_connect(ssid: &str, pass: &str, auto: bool, notify: HWND) {
+    let (s, p) = (ssid.to_string(), pass.to_string());
+    charm_net_spawn(notify, move || unsafe { do_charm_connect(&s, &p, auto) }, ssid.to_string());
+}
+
+pub(crate) fn charm_net_disconnect(ssid: &str, notify: HWND) {
+    charm_net_spawn(notify, move || unsafe {
+        for_each_wlan(|h, g| _ = WlanDisconnect(h, g, null()));
+        t!("Отключено", "Disconnected", ja: "切断", pt: "Desligado", zh: "已断开").to_string()
+    }, ssid.to_string());
+}
+
+pub(crate) fn charm_net_forget(ssid: &str, notify: HWND) {
+    let s = ssid.to_string();
+    charm_net_spawn(notify, move || unsafe {
+        let w = wide(&s);
+        for_each_wlan(|h, g| _ = WlanDeleteProfile(h, g, w.as_ptr(), null()));
+        t!("Сеть забыта", "Forgot network", ja: "ネットワークを削除しました", pt: "Rede esquecida", zh: "已忘记此网络").to_string()
+    }, ssid.to_string());
+}
+
+pub(crate) fn charm_net_set_auto(ssid: &str, auto: bool, notify: HWND) {
+    let s = ssid.to_string();
+    charm_net_spawn(notify, move || unsafe {
+        let (nets, _) = read_nets_worker();
+        if let Some(p) = nets.into_iter().find(|n| n.ssid == s).and_then(|n| n.profile) {
+            for_each_wlan(|h, g| {
+                let w = wide(&p);
+                let mut xml_ptr: *mut u16 = null_mut();
+                let mut flags = 0u32;
+                if WlanGetProfile(h, g, w.as_ptr(), null(), &mut xml_ptr, &mut flags, null_mut()) == 0 && !xml_ptr.is_null() {
+                    WlanFreeMemory(xml_ptr as *const _);
+                    let xml2 = wlan_profile_xml(h, g, &p).unwrap_or_default();
+                    let next = wide(&profile_with_auto(&xml2, auto));
+                    let mut reason = 0u32;
+                    WlanSetProfile(h, g, 0, next.as_ptr(), null(), 1, null_mut(), &mut reason);
+                }
+            });
+        }
+        String::new()
+    }, ssid.to_string());
 }
 
 /// Executes one explicit 8.1 Power flyout choice immediately: 0 = Sleep, 1 = Shut down (`shutdown /s /t 0`), 2 = Restart
@@ -3948,5 +4159,33 @@ mod tile_tests {
         assert_eq!(moved(o, 0, 2), [1, 2, 0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(moved(o, 8, 0), [8, 0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(moved(o, 4, 4), o);
+    }
+}
+
+#[cfg(test)]
+mod profile_auto_tests {
+    use super::*;
+
+    #[test]
+    fn profile_xml_auto_matches_wifi_join_shape_and_honours_checkbox() {
+        let auto_xml = build_profile_xml("Home & Net", 7, "s3cr3t\"pass", true);
+        assert!(auto_xml.contains("<connectionMode>auto</connectionMode>"));
+        assert!(auto_xml.contains("<name>Home &amp; Net</name>"));
+        assert!(auto_xml.contains("<keyMaterial>s3cr3t&quot;pass</keyMaterial>"));
+        assert!(profile_auto_connect(&auto_xml));
+        let manual = profile_with_auto(&auto_xml, false);
+        assert!(manual.contains("<connectionMode>manual</connectionMode>"));
+        assert!(!profile_auto_connect(&manual));
+        let back = profile_with_auto(&manual, true);
+        assert_eq!(back, auto_xml, "round-trip must restore exact XML");
+        let open_manual = build_profile_xml("Cafe", 1, "", false);
+        assert!(open_manual.contains("<connectionMode>manual</connectionMode>"));
+        assert!(open_manual.contains("<encryption>none</encryption>"));
+        assert!(!open_manual.contains("sharedKey"));
+        // Schema order preserved when inserting missing element
+        let no_mode = auto_xml.replace("<connectionMode>auto</connectionMode>", "");
+        assert!(profile_auto_connect(&no_mode), "absent connectionMode defaults to auto");
+        assert_eq!(profile_auto_connect(&profile_with_auto(&no_mode, false)), false);
+        assert!(profile_with_auto(&no_mode, false).contains("</connectionType><connectionMode>manual</connectionMode><MSM>"));
     }
 }

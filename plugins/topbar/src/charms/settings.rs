@@ -26,7 +26,7 @@ use windows_sys::Win32::{
         },
     },
     UI::{
-        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE},
+        Input::KeyboardAndMouse::{GetCapture, GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE, VK_RETURN},
         WindowsAndMessaging::*,
     },
 };
@@ -275,14 +275,6 @@ fn yes_no(on: bool) -> &'static str {
     }
 }
 
-fn on_off(on: bool) -> &'static str {
-    if on {
-        lbl("On", t!("Вкл.", "On", ja: "オン", pt: "Ligado", zh: "开"))
-    } else {
-        lbl("Off", t!("Выкл.", "Off", ja: "オフ", pt: "Desligado", zh: "关"))
-    }
-}
-
 /// Pure Start Apps view row pitch driven by `Show more apps in Apps view`.
 pub(crate) fn apps_row_pitch(more_apps: bool) -> i32 {
     if more_apps { 38 } else { 46 }
@@ -338,10 +330,25 @@ pub(crate) struct NetRow {
     pub ssid: String,
     pub q: i32,
     pub connected: bool,
+    pub secure: bool,
+}
+
+/// In-pane per-network page shown when tapping a Wi-Fi row in Networks (mirrors WinRust's Wi-Fi flyout actions).
+#[derive(Clone, Debug)]
+struct NetDetail {
+    ssid: String,
+    connected: bool,
+    secure: bool,
+    has_profile: bool,
+    auto_connect: bool,
+    pass: String,
+    note: String,
 }
 
 thread_local! {
     static NET_ROWS: RefCell<Vec<NetRow>> = const { RefCell::new(Vec::new()) };
+    static NET_DETAIL: RefCell<Option<NetDetail>> = const { RefCell::new(None) };
+    static NET_PASS_FOCUS: Cell<bool> = const { Cell::new(false) };
     static QUICK_STATUS: RefCell<(String, i32, i32)> = const { RefCell::new((String::new(), 0, 50)) }; // (ssid, wifi_q, vol_pct)
 }
 
@@ -355,9 +362,13 @@ enum Hit {
     TileToggle(usize),
     ClearTiles,
     ViewConnSettings,
-    AirToggle,
     WifiToggle,
     NetRow(usize),
+    NetAuto,
+    NetPass,
+    NetConn,
+    NetDisc,
+    NetForget,
     Slot(usize),
     PatTab(u8),
     PatPrev,
@@ -390,7 +401,6 @@ struct Model {
     ctx: Ctx,
     tiles: TilesFlags,
     tiles_cleared: bool,
-    air_on: bool,
     wifi_on: bool,
     global_accent: bool,
     pat_tab: u8,
@@ -408,7 +418,6 @@ impl Model {
             ctx: Ctx::Desktop,
             tiles: TilesFlags::DEFAULT,
             tiles_cleared: false,
-            air_on: false,
             wifi_on: true,
             global_accent: true, // pure default; runtime model refreshes read winaccent::global_accent_enabled()
             pat_tab: initial_pat_tab(&p),
@@ -637,6 +646,42 @@ fn stop_wheel_chase(h: HWND) {
 
 /// Pure layout: all item rects (`(rect, Hit)`) and viewport metrics in scaled pixels. Painter and hit testing both use
 /// these exact rects so draw and click never diverge. Scroll is applied to body items only; sub-page header stays fixed.
+/// Logical body Y layout of the Networks list, mirroring `fly::wifi_rows()`: connected rows 60px tall (74px pitch),
+/// other rows 46px tall, `Other networks` heading taking 26px above the first non-connected row.
+/// Returns `(row_tops, other_networks_label_y, settings_link_y, content_bottom)`.
+fn net_list_rows_y(conn_flags: &[bool]) -> (Vec<i32>, Option<i32>, i32, i32) {
+    let mut y = 78i32;
+    let mut tops = Vec::with_capacity(conn_flags.len());
+    let mut label = None;
+    for &conn in conn_flags {
+        if conn {
+            tops.push(y);
+            y += 74;
+        } else {
+            if label.is_none() {
+                label = Some(y);
+                y += 26;
+            }
+            tops.push(y);
+            y += 46;
+        }
+    }
+    let link_y = y + if conn_flags.is_empty() { 64 } else { 12 };
+    (tops, label, link_y, link_y + 44)
+}
+
+/// Logical body Y layout of the network detail page:
+/// `(auto_row_y, password_row_y, connect_button_y, disconnect_button_y, forget_button_y, content_bottom)`.
+fn net_detail_rows_y(needs_password: bool, connected: bool, can_forget: bool) -> (i32, Option<i32>, Option<i32>, Option<i32>, Option<i32>, i32) {
+    let auto_y = 50;
+    let pass_y = if needs_password { Some(100) } else { None };
+    let primary_y = pass_y.map_or(100, |py| py + 62);
+    let (conn_y, disc_y) = if connected { (None, Some(primary_y)) } else { (Some(primary_y), None) };
+    let forget_y = if can_forget { Some(primary_y + 56) } else { None };
+    let content_bottom = forget_y.map_or(primary_y + 58, |fy| fy + 56);
+    (auto_y, pass_y, conn_y, disc_y, forget_y, content_bottom)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, scroll: i32, bg_hue: usize, acc_hue: usize, pg: PatGeom, out: &mut Vec<(RECT, Hit)>) -> Meta {
     let l = |v: i32| -> i32 { (v as f32 * scale).round() as i32 };
@@ -672,14 +717,36 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             }
             body.push((rc(mx, by(232), mx + l(100), by(264)), Hit::ClearTiles));
             content_bottom_l = 280;
-        } else {
-            body.push((rc(mx, by(4), right, by(36)), Hit::ViewConnSettings));
-            body.push((rc(mx, by(48), right, by(118)), Hit::AirToggle));
-            body.push((rc(mx, by(126), right, by(196)), Hit::WifiToggle));
-            for i in 0..net_count {
-                body.push((rc(mx, by(210 + i as i32 * 56), right, by(260 + i as i32 * 56)), Hit::NetRow(i)));
+        } else if let Some(detail) = NET_DETAIL.with_borrow(|d| d.clone()) {
+            // Detail page for one network: Connect automatically, password (new secured network), Connect / Disconnect, Forget.
+            let needs_pass = detail.secure && !detail.has_profile && !detail.connected;
+            let can_forget = detail.has_profile || detail.connected;
+            let (auto_y, pass_y, conn_y, disc_y, forget_y, bottom) = net_detail_rows_y(needs_pass, detail.connected, can_forget);
+            body.push((rc(mx, by(auto_y), right, by(auto_y + 40)), Hit::NetAuto));
+            if let Some(py) = pass_y {
+                body.push((rc(mx, by(py), right, by(py + 44)), Hit::NetPass));
             }
-            content_bottom_l = 218 + net_count as i32 * 56 + 8;
+            if let Some(cy) = conn_y {
+                body.push((rc(mx, by(cy), right, by(cy + 44)), Hit::NetConn));
+            }
+            if let Some(dy) = disc_y {
+                body.push((rc(mx, by(dy), right, by(dy + 44)), Hit::NetDisc));
+            }
+            if let Some(fy) = forget_y {
+                body.push((rc(mx, by(fy), right, by(fy + 44)), Hit::NetForget));
+            }
+            content_bottom_l = bottom;
+        } else {
+            // Flyout replica: Wi-Fi switch card at top, connected card + "Other networks" rows, Wi-Fi settings link below.
+            body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
+            let conn_flags: Vec<bool> = NET_ROWS.with_borrow(|n| (0..net_count).map(|i| n.get(i).is_some_and(|r| r.connected)).collect());
+            let (tops, _, link_y, bottom) = net_list_rows_y(&conn_flags);
+            for (i, &t) in tops.iter().enumerate() {
+                let h = if conn_flags.get(i).copied().unwrap_or(false) { 60 } else { 46 };
+                body.push((rc(mx, by(t), right, by(t + h)), Hit::NetRow(i)));
+            }
+            body.push((rc(mx, by(link_y), right, by(link_y + 36)), Hit::ViewConnSettings));
+            content_bottom_l = bottom;
         }
         let max_s = (l(HEADER_L + content_bottom_l) - h).max(0);
         let s = scroll.clamp(0, max_s);
@@ -1077,52 +1144,151 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         draw::text(dc, lbl("Tiles", t!("Плитки", "Tiles", ja: "タイル", pt: "Mosaicos", zh: "磁贴")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
     } else if m.view == View::Networks {
         let nets = NET_ROWS.with_borrow(|n| n.clone());
+        let detail = NET_DETAIL.with_borrow(|d| d.clone());
+        let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
         for &(r, hit) in items.iter() {
             if !in_view(&r) {
                 continue;
             }
             match hit {
+                Hit::WifiToggle => {
+                    gicons::fill_alpha(g, r, WHITE, if m.wifi_on { 38 } else { 22 });
+                    let sub = if !m.wifi_on {
+                        lbl("Turned off", t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭")).to_string()
+                    } else if let Some(conn) = nets.iter().find(|n| n.connected) {
+                        format!("{}: {}", lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")), conn.ssid)
+                    } else if nets.is_empty() {
+                        lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
+                    } else {
+                        lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
+                    };
+                    draw::text(dc, lbl("Wi-Fi", t!("Wi-Fi", "Wi-Fi", ja: "Wi-Fi", pt: "Wi-Fi", zh: "Wi-Fi")), rc(r.left + l(16), r.top + l(7), r.right - l(66), r.top + l(33)), WHITE, fonts.mid, DT_LEFT);
+                    draw::text(dc, &sub, rc(r.left + l(16), r.top + l(36), r.right - l(66), r.bottom - l(5)), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+                    let sr = tile_switch_rect(scale, r.right - l(10), r.top, 23);
+                    paint_switch_anim(g, 2u32, sr, m.wifi_on, p.accent, scale);
+                }
                 Hit::ViewConnSettings => {
-                    draw::text(dc, lbl("View Connection Settings", t!("Просмотр параметров подключения", "View Connection Settings", ja: "接続設定の表示", pt: "Ver definições de ligação", zh: "查看连接设置")), rc(r.left + l(2), r.top, r.right, r.bottom), WHITE, fonts.body, DT_LEFT);
                     if hot == hit {
                         gicons::fill_alpha(g, r, WHITE, 22);
                     }
-                }
-                Hit::AirToggle | Hit::WifiToggle => {
-                    let on = if hit == Hit::AirToggle { m.air_on } else { m.wifi_on };
-                    let cap = if hit == Hit::AirToggle {
-                        lbl("Airplane mode", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo de avião", zh: "飞行模式"))
-                    } else {
-                        lbl("Wi-Fi", t!("Wi-Fi", "Wi-Fi", ja: "Wi-Fi", pt: "Wi-Fi", zh: "Wi-Fi"))
-                    };
-                    draw::text(dc, cap, rc(r.left + l(2), r.top, r.right - l(62), r.top + l(34)), WHITE, fonts.mid, DT_LEFT);
-                    draw::text(dc, on_off(on), rc(r.left + l(2), r.top + l(36), r.right - l(62), r.bottom - l(4)), WHITE, fonts.label, DT_LEFT);
-                    let sr = tile_switch_rect(scale, r.right, r.top, 42);
-                    let sw_key = if hit == Hit::AirToggle { 1u32 } else { 2u32 };
-                    paint_switch_anim(g, sw_key, sr, on, p.accent, scale);
+                    draw::text(dc, lbl("Wi-Fi settings", t!("Параметры Wi-Fi", "Wi-Fi settings", ja: "Wi-Fi の設定", pt: "Definições de Wi-Fi", zh: "Wi-Fi 设置")), rc(r.left + l(16), r.top, r.right - l(24), r.bottom), WHITE, fonts.body, DT_LEFT);
+                    draw::text(dc, "\u{203A}", rc(r.right - l(26), r.top, r.right - l(8), r.bottom), MUTED_TEXT, fonts.mid, DT_CENTER);
                 }
                 Hit::NetRow(i) => {
                     if let Some(n) = nets.get(i) {
-                        if hot == hit {
-                            gicons::fill_alpha(g, r, WHITE, 22);
+                        if n.connected || hot == hit {
+                            gicons::fill_alpha(g, r, WHITE, if n.connected { 42 } else { 22 });
                         }
                         let lit = gicons::wifi_lit_bars(n.q);
-                        let ib = rc(r.left + l(4), r.top + l(2), r.left + l(30), r.top + l(28));
+                        let cy = (r.top + r.bottom) / 2;
+                        let ib = rc(r.left + l(14), cy - l(12), r.left + l(38), cy + l(12));
                         gicons::draw(g, gicons::Kind::Wifi, ib, WHITE, lit, scale);
-                        draw::text(dc, &n.ssid, rc(r.left + l(38), r.top, r.right - l(4), r.top + l(26)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                        let tx = r.left + l(48);
                         if n.connected {
-                            draw::text(dc, lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")), rc(r.left + l(38), r.top + l(24), r.right - l(4), r.bottom), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+                            draw::text(dc, &n.ssid, rc(tx, r.top + l(7), r.right - l(8), r.top + l(31)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                            draw::text(dc, lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")), rc(tx, r.top + l(30), r.right - l(8), r.bottom - l(4)), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+                        } else if !n.secure {
+                            draw::text(dc, &n.ssid, rc(tx, r.top + l(2), r.right - l(8), cy + l(1)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                            draw::text(dc, lbl("Open network", t!("Открытая сеть", "Open network", ja: "オープン", pt: "Rede aberta", zh: "开放网络")), rc(tx, cy - l(1), r.right - l(8), r.bottom - l(3)), MUTED_TEXT, fonts.tiny, DT_LEFT | DT_END_ELLIPSIS);
+                        } else {
+                            draw::text(dc, &n.ssid, rc(tx, r.top, r.right - l(8), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                         }
                     }
                 }
+                Hit::NetAuto => {
+                    if hot == hit {
+                        gicons::fill_alpha(g, r, WHITE, 18);
+                    }
+                    let cy = (r.top + r.bottom) / 2;
+                    let side = l(20);
+                    let bx = rc(r.left + l(4), cy - side / 2, r.left + l(4) + side, cy + side / 2);
+                    if let Some(d) = &detail {
+                        if d.auto_connect {
+                            gicons::fill_alpha(g, bx, p.accent, 255);
+                            checkmark(g, pen_check, pen_ring, bx, scale * 0.55);
+                        } else {
+                            gicons::stroke_alpha(g, bx, WHITE, 180, scale.max(1.0));
+                        }
+                    }
+                    draw::text(dc, lbl("Connect automatically", t!("Подключаться автоматически", "Connect automatically", ja: "自動的に接続", pt: "Ligar automaticamente", zh: "自动连接")), rc(bx.right + l(10), r.top, r.right - l(2), r.bottom), WHITE, fonts.body, DT_LEFT);
+                }
+                Hit::NetPass => {
+                    let focused = NET_PASS_FOCUS.get();
+                    gicons::fill_alpha(g, r, WHITE, 30);
+                    gicons::stroke_alpha(g, r, p.accent, if focused { 255 } else { 120 }, scale.max(1.0));
+                    let dots = detail.as_ref().map(|d| "\u{2022}".repeat(d.pass.chars().count())).unwrap_or_default();
+                    if dots.is_empty() {
+                        draw::text(dc, lbl("Password", t!("Пароль", "Password", ja: "パスワード", pt: "Palavra-passe", zh: "密码")), rc(r.left + l(12), r.top, r.right - l(12), r.bottom), MUTED_TEXT, fonts.body, DT_LEFT);
+                    } else {
+                        draw::text(dc, &dots, rc(r.left + l(12), r.top, r.right - l(12), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    }
+                }
+                Hit::NetConn | Hit::NetDisc | Hit::NetForget => {
+                    let (cap, fill_a) = match hit {
+                        Hit::NetConn => (lbl("Connect", t!("Подключиться", "Connect", ja: "接続", pt: "Ligar", zh: "连接")), 255),
+                        Hit::NetDisc => (lbl("Disconnect", t!("Отключиться", "Disconnect", ja: "切断", pt: "Desligar", zh: "断开连接")), 48),
+                        _ => (lbl("Forget network", t!("Забыть сеть", "Forget network", ja: "ネットワークを削除", pt: "Esquecer rede", zh: "忘记网络")), 24),
+                    };
+                    if hit == Hit::NetConn {
+                        gicons::fill_alpha(g, r, p.accent, fill_a);
+                        gicons::stroke_alpha(g, r, p.accent, 255, scale.max(1.0));
+                    } else {
+                        gicons::fill_alpha(g, r, WHITE, if hot == hit { fill_a + 18 } else { fill_a });
+                        gicons::stroke_alpha(g, r, WHITE, 95, scale.max(1.0));
+                    }
+                    draw::text(dc, cap, r, WHITE, fonts.body, DT_CENTER);
+                }
                 _ => {}
+            }
+        }
+        if let Some(d) = &detail {
+            // Status text above the buttons; shows transient action notes or current connection state.
+            let status_txt = if NET_PASS_FOCUS.get() {
+                lbl("Enter — connect · Esc — back", t!("Enter — подключиться · Esc — назад", "Enter — connect · Esc — back", ja: "Enter で接続 · Esc で戻る", pt: "Enter — ligar · Esc — voltar", zh: "Enter 连接 · Esc 返回")).to_string()
+            } else if !d.note.is_empty() {
+                d.note.clone()
+            } else if d.connected {
+                lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")).to_string()
+            } else {
+                lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
+            };
+            let sr = rc(mx + l(2), by(6), right, by(44));
+            if in_view(&sr) {
+                draw::text(dc, &status_txt, sr, WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+            }
+        } else {
+            // List-only static labels: "Other networks" heading and empty-state message like the flyout.
+            let conn_flags: Vec<bool> = nets.iter().map(|n| n.connected).collect();
+            let (_, label_y, _, _) = net_list_rows_y(&conn_flags);
+            if let Some(ly) = label_y {
+                if m.wifi_on {
+                    let lr = rc(mx + l(6), by(ly), right, by(ly + 22));
+                    if in_view(&lr) {
+                        draw::text(dc, lbl("Other networks", t!("Другие сети", "Other networks", ja: "その他のネットワーク", pt: "Outras redes", zh: "其他网络")), lr, MUTED_TEXT, fonts.small, DT_LEFT);
+                    }
+                }
+            }
+            if nets.is_empty() || !m.wifi_on {
+                let msg = if m.wifi_on {
+                    lbl("No networks nearby", t!("Рядом нет сетей", "No networks nearby", ja: "近くにネットワークがありません", pt: "Sem redes próximas", zh: "附近没有网络"))
+                } else {
+                    lbl("Turn Wi-Fi on to see networks", t!("Включите Wi-Fi, чтобы увидеть сети", "Turn Wi-Fi on to see networks", ja: "Wi-Fi をオンにしてネットワークを表示", pt: "Ative o Wi-Fi para ver as redes", zh: "打开 Wi-Fi 以查看网络"))
+                };
+                let mr = rc(mx + l(4), by(88), right, by(126));
+                if in_view(&mr) {
+                    draw::text(dc, msg, mr, MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                }
             }
         }
         RestoreDC(dc, saved);
         if let Some(br) = find_item(items, Hit::Back) {
             ring_arrow(g, pen_ring, pen_line, br, scale);
         }
-        draw::text(dc, lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
+        if let Some(d) = &detail {
+            draw::text(dc, &d.ssid, rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.title, DT_LEFT | DT_END_ELLIPSIS);
+        } else {
+            draw::text(dc, lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
+        }
     } else {
         let mut strip = 0isize;
         for &(r, hit) in items.iter() {
@@ -1463,6 +1629,65 @@ pub unsafe fn owns(w: HWND) -> bool {
     (!own.is_null() && IsWindow(own) != 0 && (w == own || root == own || GetWindow(root, GW_OWNER) == own)) || qcards::owns(w)
 }
 
+unsafe fn net_pass_focus_set(h: HWND, on: bool) {
+    if h.is_null() || IsWindow(h) == 0 {
+        return;
+    }
+    let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+    if on {
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
+        SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        SetForegroundWindow(h);
+        let _ = SetFocus(h);
+        winrust_common::touch::field_focus();
+    } else {
+        if GetFocus() == h {
+            let _ = SetFocus(null_mut());
+        }
+        SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
+        SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+fn net_scroll_reset(h: HWND) {
+    with(|s| {
+        s.scroll = 0;
+        s.scroll_target = 0;
+        s.scroll_from = 0;
+        s.scroll_t0 = None;
+    });
+    unsafe {
+        KillTimer(h, T_SCROLL);
+    }
+}
+
+fn net_leave_detail(h: HWND) {
+    NET_DETAIL.with_borrow_mut(|d| *d = None);
+    NET_PASS_FOCUS.set(false);
+    unsafe { net_pass_focus_set(h, false); }
+}
+
+unsafe fn net_detail_connect(h: HWND) {
+    let data = NET_DETAIL.with_borrow(|d| d.as_ref().map(|d| (d.ssid.clone(), d.pass.clone(), d.auto_connect, d.secure, d.has_profile)));
+    let Some((ssid, pass, auto, secure, has_profile)) = data else { return };
+    if secure && !has_profile && pass.trim().is_empty() {
+        NET_PASS_FOCUS.set(true);
+        net_pass_focus_set(h, true);
+        NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() {
+            d.note = t!("Введите пароль", "Enter the network security key", ja: "セキュリティ キーを入力", pt: "Introduza a chave", zh: "请输入密码").to_string();
+        });
+        InvalidateRect(h, null(), 0);
+        return;
+    }
+    NET_PASS_FOCUS.set(false);
+    net_pass_focus_set(h, false);
+    NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() {
+        d.note = t!("Подключение…", "Connecting…", ja: "接続中…", pt: "A ligar…", zh: "正在连接…").to_string();
+    });
+    crate::fly::charm_net_connect(&ssid, &pass, auto, h);
+    InvalidateRect(h, null(), 0);
+}
+
 fn refresh_model_from_person(view: View) {
     start81::reload_person_from_store();
     let p = start81::person_snapshot();
@@ -1474,7 +1699,6 @@ fn refresh_model_from_person(view: View) {
         s.model.custom_accent = custom_accent;
         s.model.ctx = ctx;
         s.model.tiles = tf;
-        s.model.air_on = crate::fly::charm_airplane_on();
         s.model.wifi_on = crate::fly::charm_wifi_on();
         s.model.global_accent = winaccent::global_accent_enabled();
         s.scroll = 0;
@@ -1486,7 +1710,7 @@ fn refresh_model_from_person(view: View) {
 
 /// Pure sync of NET_ROWS and connected quick-grid SSID from a network tuple list (in-memory only).
 fn set_net_rows(list: Vec<crate::fly::CharmNet>) {
-    let rows: Vec<NetRow> = list.into_iter().map(|(ssid, q, connected, _secure)| NetRow { ssid, q, connected }).collect();
+    let rows: Vec<NetRow> = list.into_iter().map(|(ssid, q, connected, secure)| NetRow { ssid, q, connected, secure }).collect();
     let connected_ssid = rows.iter().find(|r| r.connected).map(|r| r.ssid.clone()).unwrap_or_default();
     let conn_q = rows.iter().find(|r| r.connected).map(|r| r.q).unwrap_or(-1);
     QUICK_STATUS.with_borrow_mut(|q| { q.0 = connected_ssid; q.1 = conn_q; });
@@ -1500,9 +1724,13 @@ pub unsafe fn open_root() {
     crate::status::read_volume();
     let vp = crate::status::cached_volume();
     QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
+    NET_DETAIL.with_borrow_mut(|d| *d = None);
+    NET_PASS_FOCUS.set(false);
     let snap = crate::fly::charm_nets_snapshot();
-    if !snap.is_empty() {
+    if !snap.is_empty() && crate::fly::charm_wifi_on() {
         set_net_rows(snap);
+    } else if !crate::fly::charm_wifi_on() {
+        set_net_rows(Vec::new());
     }
     if open_impl(View::Settings, true) {
         let wnd = with(|s| s.wnd as HWND);
@@ -1893,12 +2121,21 @@ unsafe fn switch_view_in_pane(h: HWND, view: View) {
         s.down = None;
         s.slider = None;
     });
+    NET_DETAIL.with_borrow_mut(|d| *d = None);
+    NET_PASS_FOCUS.set(false);
+    net_pass_focus_set(h, false);
     KillTimer(h, T_SCROLL);
     if view == View::Settings {
         SetTimer(h, T_QUICK, 2000, None);
         KillTimer(h, T_NOTE);
         crate::status::read_volume();
         QUICK_STATUS.with_borrow_mut(|q| q.2 = crate::status::cached_volume());
+    } else if view == View::Networks {
+        let wifi_on = crate::fly::charm_wifi_on();
+        with(|s| s.model.wifi_on = wifi_on);
+        if wifi_on { crate::fly::charm_nets_refresh(h); } else { set_net_rows(Vec::new()); }
+        SetTimer(h, T_QUICK, 2500, None);
+        KillTimer(h, T_NOTE);
     } else {
         KillTimer(h, T_QUICK);
     }
@@ -1909,7 +2146,14 @@ unsafe fn activate(h: HWND, hit: Hit) {
         Hit::None => {}
         Hit::Back => {
             qcards::close();
-            switch_view_in_pane(h, View::Settings);
+            let in_detail = NET_DETAIL.with_borrow(|d| d.is_some()) && with(|s| s.model.view == View::Networks);
+            if in_detail {
+                net_leave_detail(h);
+                net_scroll_reset(h);
+                if with(|s| s.model.wifi_on) { crate::fly::charm_nets_refresh(h); }
+            } else {
+                switch_view_in_pane(h, View::Settings);
+            }
             InvalidateRect(h, null(), 0);
         }
         Hit::PcSettings => {
@@ -1946,19 +2190,30 @@ unsafe fn activate(h: HWND, hit: Hit) {
         Hit::Quick(q) => match quick_action_kind(q) {
             QuickActionKind::NetworksSubpage => {
                 qcards::close();
+                let wifi_on = crate::fly::charm_wifi_on();
                 with(|s| {
                     s.model.view = View::Networks;
-                    s.model.air_on = crate::fly::charm_airplane_on();
-                    s.model.wifi_on = crate::fly::charm_wifi_on();
+                    s.model.wifi_on = wifi_on;
                     s.model.tiles_cleared = false;
                     s.scroll = 0;
+                    s.scroll_target = 0;
+                    s.scroll_t0 = None;
                     s.hot = Hit::None;
                 });
-                KillTimer(h, T_QUICK);
+                NET_DETAIL.with_borrow_mut(|d| *d = None);
+                NET_PASS_FOCUS.set(false);
+                net_pass_focus_set(h, false);
+                KillTimer(h, T_SCROLL);
+                SetTimer(h, T_QUICK, 2500, None);
                 KillTimer(h, T_NOTE);
                 crate::quick::refresh(); // warm quick::wifi() radio cache in the background
-                set_net_rows(crate::fly::charm_nets_snapshot());
-                crate::fly::charm_nets_refresh(h);
+                if wifi_on {
+                    let snap = crate::fly::charm_nets_snapshot();
+                    if !snap.is_empty() { set_net_rows(snap); }
+                    crate::fly::charm_nets_refresh(h);
+                } else {
+                    set_net_rows(Vec::new());
+                }
                 InvalidateRect(h, null(), 0);
             }
             QuickActionKind::VolumePopup | QuickActionKind::BrightnessPopup | QuickActionKind::PowerPopup => {
@@ -2006,25 +2261,81 @@ unsafe fn activate(h: HWND, hit: Hit) {
             super::try_open_uri(NETWORK_SETTINGS_URI);
             close();
         }
-        Hit::AirToggle => {
-            crate::fly::charm_airplane_toggle();
-            with(|s| s.model.air_on = crate::fly::charm_airplane_on());
-            InvalidateRect(h, null(), 0);
-        }
         Hit::WifiToggle => {
             let next = !with(|s| s.model.wifi_on);
             crate::fly::charm_wifi_set_radio(next);
             with(|s| s.model.wifi_on = next);
-            crate::fly::charm_nets_refresh(h);
+            net_leave_detail(h);
+            net_scroll_reset(h);
+            // Turning Wi-Fi off clears the list immediately (no stale networks while off); turning on drops stale rows until scan lands.
+            set_net_rows(Vec::new());
+            if next {
+                crate::fly::charm_nets_refresh(h);
+            }
+            crate::quick::refresh();
             // Radio driver transitions take a moment to settle: re-read real radio state at ~0.8s/1.6s/2.4s.
             WIFI_SETTLE_COUNT.set(1);
             SetTimer(h, T_WIFI_SETTLE, 800, None);
             InvalidateRect(h, null(), 0);
         }
         Hit::NetRow(i) => {
-            let ssid = NET_ROWS.with_borrow(|n| n.get(i).map(|r| r.ssid.clone()));
+            if !with(|s| s.model.wifi_on) {
+                return;
+            }
+            let row = NET_ROWS.with_borrow(|n| n.get(i).map(|r| (r.ssid.clone(), r.secure, r.connected)));
+            if let Some((ssid, secure, connected)) = row {
+                NET_PASS_FOCUS.set(false);
+                net_pass_focus_set(h, false);
+                NET_DETAIL.with_borrow_mut(|d| {
+                    *d = Some(NetDetail {
+                        ssid: ssid.clone(), connected, secure, has_profile: false, auto_connect: true, pass: String::new(),
+                        note: t!("Проверка…", "Checking…", ja: "確認中…", pt: "A verificar…", zh: "正在检查…").to_string(),
+                    });
+                });
+                net_scroll_reset(h);
+                crate::fly::charm_net_query(&ssid, h);
+            }
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::NetAuto => {
+            let upd = NET_DETAIL.with_borrow_mut(|d| {
+                let d = d.as_mut()?;
+                d.auto_connect = !d.auto_connect;
+                Some((d.ssid.clone(), d.auto_connect, d.has_profile))
+            });
+            if let Some((ssid, auto, has_profile)) = upd {
+                if has_profile {
+                    crate::fly::charm_net_set_auto(&ssid, auto, h);
+                }
+            }
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::NetPass => {
+            NET_PASS_FOCUS.set(true);
+            net_pass_focus_set(h, true);
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::NetConn => {
+            net_detail_connect(h);
+        }
+        Hit::NetDisc => {
+            let ssid = NET_DETAIL.with_borrow(|d| d.as_ref().map(|d| d.ssid.clone()));
             if let Some(ssid) = ssid {
-                crate::fly::charm_net_activate(&ssid);
+                NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() {
+                    d.note = t!("Отключение…", "Disconnecting…", ja: "切断中…", pt: "A desligar…", zh: "正在断开…").to_string();
+                });
+                crate::fly::charm_net_disconnect(&ssid, h);
+            }
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::NetForget => {
+            let ssid = NET_DETAIL.with_borrow(|d| d.as_ref().map(|d| d.ssid.clone()));
+            if let Some(ssid) = ssid {
+                net_leave_detail(h);
+                net_scroll_reset(h);
+                crate::fly::charm_net_forget(&ssid, h);
+                WIFI_SETTLE_COUNT.set(1);
+                SetTimer(h, T_WIFI_SETTLE, 800, None);
             }
             InvalidateRect(h, null(), 0);
         }
@@ -2135,12 +2446,46 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
     if m == crate::fly::WM_CHARM_NETS {
         if lp != 0 {
             let list = *Box::from_raw(lp as *mut Vec<crate::fly::CharmNet>);
-            set_net_rows(list);
-            with(|s| {
-                s.model.wifi_on = crate::fly::charm_wifi_on();
-                s.model.air_on = crate::fly::charm_airplane_on();
-            });
+            let wifi_on = crate::fly::charm_wifi_on();
+            let detail_conn: Option<(String, bool)> = if wifi_on {
+                NET_DETAIL.with_borrow(|d| d.as_ref().map(|d| {
+                    let c = list.iter().any(|(s, _, c, _)| *s == d.ssid && *c);
+                    (d.ssid.clone(), c)
+                }))
+            } else { None };
+            if wifi_on {
+                set_net_rows(list);
+            } else {
+                set_net_rows(Vec::new());
+            }
+            if let Some((ssid, c)) = detail_conn {
+                NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut().filter(|d| d.ssid == ssid) {
+                    d.connected = c;
+                });
+            } else if !wifi_on {
+                NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.connected = false; });
+            }
+            with(|s| s.model.wifi_on = wifi_on);
             InvalidateRect(h, null(), 0);
+        }
+        return 0;
+    }
+    if m == crate::fly::WM_CHARM_NET_DETAIL {
+        if lp != 0 {
+            let info = *Box::from_raw(lp as *mut crate::fly::CharmNetDetail);
+            let applied = NET_DETAIL.with_borrow_mut(|d| {
+                let Some(d) = d.as_mut().filter(|d| d.ssid == info.ssid) else { return false };
+                d.connected = info.connected;
+                d.secure = info.secure;
+                d.has_profile = info.has_profile;
+                d.auto_connect = info.auto_connect;
+                d.note = info.note;
+                true
+            });
+            if applied {
+                with(|s| s.model.wifi_on = crate::fly::charm_wifi_on());
+                InvalidateRect(h, null(), 0);
+            }
         }
         return 0;
     }
@@ -2196,13 +2541,22 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_TIMER if wp == T_WIFI_SETTLE => {
+            crate::quick::refresh();
             let real = crate::fly::charm_wifi_on();
             with(|s| s.model.wifi_on = real);
+            if !real {
+                set_net_rows(Vec::new());
+            } else if NET_DETAIL.with_borrow(|d| d.is_none()) {
+                crate::fly::charm_nets_refresh(h);
+            }
             let n = WIFI_SETTLE_COUNT.get();
             if n >= 3 {
                 KillTimer(h, T_WIFI_SETTLE);
                 WIFI_SETTLE_COUNT.set(0);
                 crate::quick::refresh();
+                if real {
+                    crate::fly::charm_nets_refresh(h);
+                }
             } else {
                 WIFI_SETTLE_COUNT.set(n + 1);
             }
@@ -2216,12 +2570,33 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_TIMER if wp == T_QUICK => {
-            let on_root = with(|s| s.open && s.model.view == View::Settings);
-            if on_root {
+            let view = with(|s| if s.open { Some(s.model.view) } else { None });
+            if view == Some(View::Settings) {
                 crate::status::read_volume();
                 let vp = crate::status::cached_volume();
                 QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
                 InvalidateRect(h, null(), 0);
+            } else if view == Some(View::Networks) {
+                // Keep the switch and list honest if Wi-Fi / Airplane changes outside the pane.
+                crate::quick::refresh();
+                let real = crate::fly::charm_wifi_on();
+                let changed = with(|s| {
+                    let c = s.model.wifi_on != real;
+                    s.model.wifi_on = real;
+                    c
+                });
+                if !real {
+                    set_net_rows(Vec::new());
+                    NET_DETAIL.with_borrow_mut(|d| *d = None);
+                    NET_PASS_FOCUS.set(false);
+                    net_pass_focus_set(h, false);
+                    InvalidateRect(h, null(), 0);
+                } else if changed {
+                    if NET_DETAIL.with_borrow(|d| d.is_none()) {
+                        crate::fly::charm_nets_refresh(h);
+                    }
+                    InvalidateRect(h, null(), 0);
+                }
             } else {
                 KillTimer(h, T_QUICK);
             }
@@ -2354,11 +2729,53 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            close();
+            let in_detail = with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some());
+            if in_detail {
+                NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.pass.clear(); });
+                if NET_PASS_FOCUS.get() {
+                    NET_PASS_FOCUS.set(false);
+                    net_pass_focus_set(h, false);
+                    InvalidateRect(h, null(), 0);
+                } else {
+                    activate(h, Hit::Back);
+                }
+            } else {
+                close();
+            }
             0
+        }
+        WM_KEYDOWN if wp as u16 == VK_RETURN => {
+            if with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some()) {
+                net_detail_connect(h);
+                0
+            } else {
+                DefWindowProcW(h, m, wp, lp)
+            }
+        }
+        WM_CHAR => {
+            let c = wp as u32;
+            if with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some()) {
+                if c == 8 {
+                    NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.pass.pop(); });
+                    InvalidateRect(h, null(), 0);
+                } else if c >= 32 && NET_PASS_FOCUS.get() {
+                    if let Some(ch) = char::from_u32(c) {
+                        NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() {
+                            if d.pass.chars().count() < 63 {
+                                d.pass.push(ch);
+                            }
+                        });
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                return 0;
+            }
+            DefWindowProcW(h, m, wp, lp)
         }
         WM_DESTROY => {
             qcards::close();
+            NET_DETAIL.with_borrow_mut(|d| *d = None);
+            NET_PASS_FOCUS.set(false);
             KillTimer(h, T_ANIM);
             KillTimer(h, T_NOTE);
             KillTimer(h, T_QUICK);
@@ -3034,12 +3451,24 @@ mod phase4_tests {
             NET_ROWS.with_borrow_mut(|n| {
                 n.clear();
                 for i in 0..5 {
-                    n.push(NetRow { ssid: format!("Net {i}"), q: 80, connected: i == 0 });
+                    n.push(NetRow { ssid: format!("Net {i}"), q: 80, connected: i == 0, secure: i != 4 });
                 }
             });
             let mut ni = Vec::new();
             let nm = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut ni);
-            assert_eq!(hit_at(&ni, &nm, w / 2, nm.body_top + (92.0 * scale).round() as i32), Hit::AirToggle);
+            assert_eq!(hit_at(&ni, &nm, w / 2, nm.body_top + (34.0 * scale).round() as i32), Hit::WifiToggle);
+            NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
+                ssid: "Net 0".to_string(), connected: true, secure: true, has_profile: true, auto_connect: true, pass: String::new(), note: String::new(),
+            }));
+            let mut di = Vec::new();
+            let _ = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut di);
+            for (i, &(a, _)) in di.iter().enumerate() {
+                for &(b, _) in di.iter().skip(i + 1) {
+                    assert!(!overlaps(&a, &b), "Network detail items {i} overlap");
+                }
+            }
+            assert_eq!(find_item(&di, Hit::NetAuto).is_some() && find_item(&di, Hit::NetDisc).is_some() && find_item(&di, Hit::NetForget).is_some(), true);
+            NET_DETAIL.with_borrow_mut(|d| *d = None);
             for (i, &(a, _)) in ni.iter().enumerate() {
                 for &(b, _) in ni.iter().skip(i + 1) {
                     assert!(!overlaps(&a, &b), "Networks items {i} overlap");
@@ -3145,11 +3574,11 @@ mod phase4_tests {
             QUICK_STATUS.with_borrow_mut(|q| *q = ("Pang O-Guy 2.4".to_string(), 85, 78));
             NET_ROWS.with_borrow_mut(|n| {
                 *n = vec![
-                    NetRow { ssid: "Pang O-Guy 2.4".to_string(), q: 92, connected: true },
-                    NetRow { ssid: "Bordbar".to_string(), q: 70, connected: false },
-                    NetRow { ssid: "[LG_Refrigerator]5380".to_string(), q: 52, connected: false },
-                    NetRow { ssid: "alireza1".to_string(), q: 44, connected: false },
-                    NetRow { ssid: "TP-LINK_A2E890".to_string(), q: 78, connected: false },
+                    NetRow { ssid: "Pang O-Guy 2.4".to_string(), q: 92, connected: true, secure: true },
+                    NetRow { ssid: "Bordbar".to_string(), q: 70, connected: false, secure: true },
+                    NetRow { ssid: "[LG_Refrigerator]5380".to_string(), q: 52, connected: false, secure: false },
+                    NetRow { ssid: "alireza1".to_string(), q: 44, connected: false, secure: true },
+                    NetRow { ssid: "TP-LINK_A2E890".to_string(), q: 78, connected: false, secure: true },
                 ];
             });
 
@@ -3173,7 +3602,6 @@ mod phase4_tests {
                 let mut m = Model::from_person(person, view);
                 m.ctx = ctx;
                 m.tiles = tiles;
-                m.air_on = false;
                 m.wifi_on = true;
                 let mut items = Vec::new();
                 paint_content(c.dc, pw, ph, scale, &m, hot, 0, &mut items);
@@ -3222,6 +3650,15 @@ mod phase4_tests {
             let pane_root_desktop = render_pane(View::Settings, Ctx::Desktop, TilesFlags::DEFAULT, Hit::None);
             let pane_tiles = render_pane(View::Tiles, Ctx::Start, TilesFlags::DEFAULT, Hit::TileToggle(1));
             let pane_networks = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
+            NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
+                ssid: "Pang O-Guy 2.4".to_string(), connected: true, secure: true, has_profile: true, auto_connect: true, pass: String::new(), note: String::new(),
+            }));
+            let pane_net_detail = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
+            NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
+                ssid: "Bordbar".to_string(), connected: false, secure: true, has_profile: false, auto_connect: false, pass: "hunter2".to_string(), note: String::new(),
+            }));
+            let pane_net_connect = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
+            NET_DETAIL.with_borrow_mut(|d| *d = None);
 
             assert!(pane_root_start.iter().filter(|&&p| p >> 24 == 255).count() > 6000, "text/icons on root painted opaque");
             assert!(pane_root_start.iter().filter(|&&p| p >> 24 < 255).count() > (pw * ph) as usize / 3, "majority of root stays glass");
@@ -3232,6 +3669,8 @@ mod phase4_tests {
                 write_bmp_w32(dir, "pane_settings_root_desktop_glass", pw, ph, &pane_root_desktop);
                 write_bmp_w32(dir, "pane_tiles_subpage_glass", pw, ph, &pane_tiles);
                 write_bmp_w32(dir, "pane_networks_subpage_glass", pw, ph, &pane_networks);
+                write_bmp_w32(dir, "pane_networks_detail_glass", pw, ph, &pane_net_detail);
+                write_bmp_w32(dir, "pane_networks_connect_glass", pw, ph, &pane_net_connect);
             }
 
             // Compose popup cards using the exact production card_window_rect helper on a 1920x1080 pane.
@@ -3292,5 +3731,30 @@ mod phase4_tests {
             NET_ROWS.with_borrow_mut(|n| n.clear());
             set_en_preview_labels(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod net_pane_layout_tests {
+    use super::*;
+
+    #[test]
+    fn list_and_detail_rows_are_ordered_and_never_overlap() {
+        let flags = [true, false, false, false];
+        let (tops, label, link_y, bottom) = net_list_rows_y(&flags);
+        assert_eq!(tops[0], 78);
+        assert!(label.is_some());
+        assert!(link_y > tops[3] + 46);
+        assert!(bottom > link_y + 36);
+        for i in 0..tops.len() - 1 {
+            let hi = if flags[i] { 60 } else { 46 };
+            assert!(tops[i] + hi <= tops[i + 1], "list rows overlap at {i}");
+        }
+        let (auto_y, pass_y, conn_y, disc_y, forget_y, db) = net_detail_rows_y(true, false, true);
+        assert!(conn_y.is_some() && disc_y.is_none());
+        assert!(pass_y.unwrap() > auto_y + 40);
+        assert!(conn_y.unwrap() > pass_y.unwrap() + 44);
+        assert!(forget_y.unwrap() > conn_y.unwrap() + 44);
+        assert!(db > forget_y.unwrap() + 44);
     }
 }

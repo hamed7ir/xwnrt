@@ -15,6 +15,9 @@ use windows_sys::{
 static BT: AtomicI8 = AtomicI8::new(-2);
 static AIR: AtomicI8 = AtomicI8::new(-2);
 static WIFI_RADIO: AtomicI8 = AtomicI8::new(-2);
+// Wi-Fi / BT states remembered on entering airplane mode (-2 not read yet, 0 off, 1 on) so leaving airplane restores them.
+static AIR_WAS_WIFI: AtomicI8 = AtomicI8::new(-2);
+static AIR_WAS_BT: AtomicI8 = AtomicI8::new(-2);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ACC: AtomicI8 = AtomicI8::new(-2);
 static ECO: AtomicI8 = AtomicI8::new(-2);
@@ -82,21 +85,60 @@ pub fn safe_server_mode() -> bool {
     std::env::var_os("WINRUST_SAFE_SERVER").is_some()
 }
 
-/// Switches Bluetooth, or airplane mode (everything off; back from it Wi-Fi and Bluetooth come on).
+/// Pure decision: what leaving airplane mode does to Wi-Fi (or BT) given the state remembered before airplane mode.
+pub(crate) fn airplane_restore_wifi(remembered: i8) -> bool {
+    remembered != 0
+}
+
+/// Switches Bluetooth, or airplane mode (everything off; leaving it restores Wi-Fi and Bluetooth to what they were).
 pub fn set(air: bool, on: bool) {
     if safe_server_mode() {
         return;
     }
     if air {
         AIR.store(on as i8, Relaxed); // the tile follows the click at once; refresh() corrects it
+        if on {
+            // Optimistic pre-cache so a second quick click still remembers the right pre-airplane state.
+            let (w, b) = (WIFI_RADIO.load(Relaxed), BT.load(Relaxed));
+            if w >= 0 { AIR_WAS_WIFI.store(w, Relaxed); }
+            if b >= 0 { AIR_WAS_BT.store(b, Relaxed); }
+            WIFI_RADIO.store(0, Relaxed);
+            BT.store(0, Relaxed);
+        }
     } else {
         BT.store(on as i8, Relaxed);
     }
     std::thread::spawn(move || {
-        for r in radios() {
+        let rs = radios();
+        let (was_wifi, was_bt) = if air && on {
+            let is_on = |r: &Radio| r.State().is_ok_and(|s| s == RadioState::On);
+            let wf = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)).any(|r| is_on(r));
+            let bt = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).any(|r| is_on(r));
+            AIR_WAS_WIFI.store(wf as i8, Relaxed);
+            AIR_WAS_BT.store(bt as i8, Relaxed);
+            (wf, bt)
+        } else {
+            (airplane_restore_wifi(AIR_WAS_WIFI.load(Relaxed)), airplane_restore_wifi(AIR_WAS_BT.load(Relaxed)))
+        };
+        for r in rs {
             let kind = r.Kind().ok();
-            let (hit, state) = if air { (on || matches!(kind, Some(RadioKind::WiFi | RadioKind::Bluetooth)), if on { RadioState::Off } else { RadioState::On }) } else { (kind == Some(RadioKind::Bluetooth), if on { RadioState::On } else { RadioState::Off }) };
-            if hit {
+            if air {
+                if on {
+                    let _ = r.SetStateAsync(RadioState::Off).and_then(|a| a.join());
+                } else {
+                    // Do not force Wi-Fi (or BT) on when it was off before airplane mode.
+                    let want = match kind {
+                        Some(RadioKind::WiFi) => Some(was_wifi),
+                        Some(RadioKind::Bluetooth) => Some(was_bt),
+                        _ => None,
+                    };
+                    if let Some(restore) = want {
+                        let state = if restore { RadioState::On } else { RadioState::Off };
+                        let _ = r.SetStateAsync(state).and_then(|a| a.join());
+                    }
+                }
+            } else if kind == Some(RadioKind::Bluetooth) {
+                let state = if on { RadioState::On } else { RadioState::Off };
                 let _ = r.SetStateAsync(state).and_then(|a| a.join());
             }
         }
@@ -121,6 +163,9 @@ pub fn set_wifi(on: bool, fallback: impl FnOnce() + Send + 'static) {
         });
         if done != Some(true) {
             fallback();
+        }
+        if AIR.load(Relaxed) == 1 {
+            AIR_WAS_WIFI.store(on as i8, Relaxed);
         }
         WIFI_TOGGLE_BUSY.store(false, Relaxed);
         refresh();
