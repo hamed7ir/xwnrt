@@ -81,6 +81,8 @@ pub enum View {
     Personalize,
     Tiles,
     Networks,
+    QuickActions,
+    Features,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -163,9 +165,26 @@ pub(crate) enum QuickItem {
     Notifications,
     Power,
     Keyboard,
+    Bluetooth,
+    Airplane,
+    EnergySaver,
+    NightLight,
+    Hotspot,
+    Accessibility,
+    Project,
+    LiveCaptions,
 }
 
+/// The default 3x2 Settings charm quick grid (unchanged default; customizable via `quick_slots`).
 pub(crate) const QUICK_ITEMS: [QuickItem; 6] = [QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen, QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard];
+/// Every quick button the user can add to the Settings charm grid — the native Settings 6 plus the topbar Quick tile set.
+pub(crate) const QUICK_POOL: [QuickItem; 14] = [
+    QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen, QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard,
+    QuickItem::Bluetooth, QuickItem::Airplane, QuickItem::EnergySaver, QuickItem::NightLight,
+    QuickItem::Hotspot, QuickItem::Accessibility, QuickItem::Project, QuickItem::LiveCaptions,
+];
+/// Grid holds 1..=9 buttons (one to three 3-column rows; default 6 = 2 rows).
+pub(crate) const MAX_QUICK_SLOTS: usize = 9;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum QuickActionKind {
@@ -175,6 +194,14 @@ pub(crate) enum QuickActionKind {
     NotificationsPane,
     PowerPopup,
     TouchKeyboard,
+    ToggleBluetooth,
+    ToggleAirplane,
+    ToggleEnergySaver,
+    ToggleNightLight,
+    ToggleHotspot,
+    AccessibilityMenu,
+    ProjectDisplay,
+    LiveCaptions,
 }
 
 pub(crate) fn quick_action_kind(q: QuickItem) -> QuickActionKind {
@@ -185,6 +212,128 @@ pub(crate) fn quick_action_kind(q: QuickItem) -> QuickActionKind {
         QuickItem::Notifications => QuickActionKind::NotificationsPane,
         QuickItem::Power => QuickActionKind::PowerPopup,
         QuickItem::Keyboard => QuickActionKind::TouchKeyboard,
+        QuickItem::Bluetooth => QuickActionKind::ToggleBluetooth,
+        QuickItem::Airplane => QuickActionKind::ToggleAirplane,
+        QuickItem::EnergySaver => QuickActionKind::ToggleEnergySaver,
+        QuickItem::NightLight => QuickActionKind::ToggleNightLight,
+        QuickItem::Hotspot => QuickActionKind::ToggleHotspot,
+        QuickItem::Accessibility => QuickActionKind::AccessibilityMenu,
+        QuickItem::Project => QuickActionKind::ProjectDisplay,
+        QuickItem::LiveCaptions => QuickActionKind::LiveCaptions,
+    }
+}
+
+/// Index into the topbar Quick 9-tile set (`fly::run_quick_tile`) for shared-action kinds; None for native Settings actions.
+pub(crate) fn topbar_tile_for(kind: QuickActionKind) -> Option<u8> {
+    match kind {
+        QuickActionKind::ToggleBluetooth => Some(1),
+        QuickActionKind::ToggleAirplane => Some(2),
+        QuickActionKind::AccessibilityMenu => Some(3),
+        QuickActionKind::ToggleEnergySaver => Some(4),
+        QuickActionKind::LiveCaptions => Some(5),
+        QuickActionKind::ToggleHotspot => Some(6),
+        QuickActionKind::ToggleNightLight => Some(7),
+        QuickActionKind::ProjectDisplay => Some(8),
+        _ => None,
+    }
+}
+
+fn quick_token(q: QuickItem) -> &'static str {
+    match q {
+        QuickItem::Wifi => "wifi",
+        QuickItem::Volume => "volume",
+        QuickItem::Screen => "screen",
+        QuickItem::Notifications => "notifications",
+        QuickItem::Power => "power",
+        QuickItem::Keyboard => "keyboard",
+        QuickItem::Bluetooth => "bluetooth",
+        QuickItem::Airplane => "airplane",
+        QuickItem::EnergySaver => "energy",
+        QuickItem::NightLight => "night",
+        QuickItem::Hotspot => "hotspot",
+        QuickItem::Accessibility => "access",
+        QuickItem::Project => "project",
+        QuickItem::LiveCaptions => "captions",
+    }
+}
+
+fn quick_from_token(s: &str) -> Option<QuickItem> {
+    let s = s.trim();
+    QUICK_POOL.iter().copied().find(|&q| quick_token(q).eq_ignore_ascii_case(s))
+}
+
+/// Pure text serialization of the chosen grid slots (comma-separated stable tokens).
+pub(crate) fn format_quick_slots(slots: &[QuickItem]) -> String {
+    slots.iter().map(|&q| quick_token(q)).collect::<Vec<_>>().join(",")
+}
+
+/// Pure parser: keeps known unique tokens in order, capped at `MAX_QUICK_SLOTS`; None if no valid token found.
+pub(crate) fn parse_quick_slots(text: &str) -> Option<Vec<QuickItem>> {
+    let mut out = Vec::new();
+    for tok in text.split(|c: char| c == ',' || c.is_whitespace()).filter(|t| !t.is_empty()) {
+        if let Some(q) = quick_from_token(tok) {
+            if !out.contains(&q) {
+                out.push(q);
+            }
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        out.truncate(MAX_QUICK_SLOTS);
+        Some(out)
+    }
+}
+
+/// Pure reducer: appends a pool item if not already on the grid and grid has fewer than MAX_QUICK_SLOTS buttons.
+pub(crate) fn quick_slots_add(slots: &mut Vec<QuickItem>, q: QuickItem) -> bool {
+    if slots.len() >= MAX_QUICK_SLOTS || slots.contains(&q) {
+        return false;
+    }
+    slots.push(q);
+    true
+}
+
+/// Pure reducer: removes a grid item, always keeping at least one button on the grid.
+pub(crate) fn quick_slots_remove(slots: &mut Vec<QuickItem>, q: QuickItem) -> bool {
+    if slots.len() <= 1 {
+        return false;
+    }
+    let before = slots.len();
+    slots.retain(|&x| x != q);
+    slots.len() != before
+}
+
+static QUICK_SLOTS_SHARED: Mutex<Vec<QuickItem>> = Mutex::new(Vec::new());
+
+/// Current grid items (memory snapshot; empty shared cache means the unchanged default 6). Never touches disk.
+pub(crate) fn quick_slots() -> Vec<QuickItem> {
+    let v = QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if v.is_empty() { QUICK_ITEMS.to_vec() } else { v }
+}
+
+fn quick_slots_file() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").map(|d| std::path::PathBuf::from(d).join(r"WinRust\charm-quick-slots.txt"))
+}
+
+/// Runtime-only load of custom grid slots from `%ProgramData%\WinRust\charm-quick-slots.txt`. Never called in tests.
+pub(crate) fn load_quick_slots_from_disk() {
+    let loaded = quick_slots_file()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| parse_quick_slots(&t))
+        .unwrap_or_else(|| QUICK_ITEMS.to_vec());
+    *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
+}
+
+/// Runtime-only persistence from a real Settings quick-editor tap. Never called in tests.
+fn save_quick_slots_runtime(slots: Vec<QuickItem>) {
+    let slots = if slots.is_empty() { QUICK_ITEMS.to_vec() } else { slots };
+    *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = slots.clone();
+    if let Some(p) = quick_slots_file() {
+        if let Some(dir) = p.parent() {
+            std::fs::create_dir_all(dir).ok();
+        }
+        std::fs::write(p, format_quick_slots(&slots)).ok();
     }
 }
 
@@ -192,6 +341,7 @@ pub(crate) fn quick_action_kind(q: QuickItem) -> QuickActionKind {
 
 /// Quick-grid label strings (icon drawn above label by `paint_content`): SSID (fallback `Networks`), volume % number,
 /// `Screen` / `Notifications`, `Power`, `Keyboard`. Pure string mapping, no endpoint reads.
+#[cfg(test)]
 pub(crate) fn quick_labels(ssid: &str, vol_pct: i32) -> [String; 6] {
     let net_lbl = if ssid.trim().is_empty() {
         lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")).to_string()
@@ -207,6 +357,226 @@ pub(crate) fn quick_labels(ssid: &str, vol_pct: i32) -> [String; 6] {
         lbl("Power", t!("Питание", "Power", ja: "電源", pt: "Alimentação", zh: "电源")).to_string(),
         lbl("Keyboard", t!("Клавиатура", "Keyboard", ja: "キーボード", pt: "Teclado", zh: "键盘")).to_string(),
     ]
+}
+
+/// Short label under a grid icon for any of the 14 pool items (same labels as the default 6 for default items).
+pub(crate) fn quick_label(q: QuickItem, ssid: &str, vol_pct: i32) -> String {
+    match q {
+        QuickItem::Wifi => {
+            if ssid.trim().is_empty() { lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")).to_string() } else { ssid.trim().to_string() }
+        }
+        QuickItem::Volume => {
+            if vol_pct < 0 { "--".to_string() } else { vol_pct.clamp(0, 100).to_string() }
+        }
+        QuickItem::Screen => lbl("Screen", t!("Экран", "Screen", ja: "画面", pt: "Ecrã", zh: "屏幕")).to_string(),
+        QuickItem::Notifications => lbl("Notifications", t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知")).to_string(),
+        QuickItem::Power => lbl("Power", t!("Питание", "Power", ja: "電源", pt: "Alimentação", zh: "电源")).to_string(),
+        QuickItem::Keyboard => lbl("Keyboard", t!("Клавиатура", "Keyboard", ja: "キーボード", pt: "Teclado", zh: "键盘")).to_string(),
+        QuickItem::Bluetooth => lbl("Bluetooth", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙")).to_string(),
+        QuickItem::Airplane => lbl("Airplane", t!("Авиарежим", "Airplane", ja: "機内モード", pt: "Avião", zh: "飞行模式")).to_string(),
+        QuickItem::EnergySaver => lbl("Energy saver", t!("Энергосбережение", "Energy saver", ja: "省エネ", pt: "Poupança", zh: "节能")).to_string(),
+        QuickItem::NightLight => lbl("Night light", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式")).to_string(),
+        QuickItem::Hotspot => lbl("Hotspot", t!("Мобильный хот-спот", "Hotspot", ja: "モバイルホットスポット", pt: "Hotspot móvel", zh: "移动热点")).to_string(),
+        QuickItem::Accessibility => lbl("Accessibility", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能")).to_string(),
+        QuickItem::Project => lbl("Project", t!("Проецировать", "Project", ja: "表示", pt: "Projetar", zh: "投影")).to_string(),
+        QuickItem::LiveCaptions => lbl("Captions", t!("Субтитры", "Captions", ja: "ライブキャプション", pt: "Legendas", zh: "实时字幕")).to_string(),
+    }
+}
+
+/// Full descriptive name used on the quick-action editor rows.
+pub(crate) fn quick_full_label(q: QuickItem) -> &'static str {
+    match q {
+        QuickItem::Wifi => lbl("Wi-Fi & networks", t!("Wi-Fi и сети", "Wi-Fi & networks", ja: "Wi-Fi とネットワーク", pt: "Wi-Fi e redes", zh: "Wi-Fi 和网络")),
+        QuickItem::Volume => lbl("Volume", t!("Громкость", "Volume", ja: "音量", pt: "Volume", zh: "音量")),
+        QuickItem::Screen => lbl("Screen brightness", t!("Яркость экрана", "Screen brightness", ja: "画面の明るさ", pt: "Brilho do ecrã", zh: "屏幕亮度")),
+        QuickItem::Notifications => lbl("Notifications", t!("Уведомления", "Notifications", ja: "通知", pt: "Notificações", zh: "通知")),
+        QuickItem::Power => lbl("Power", t!("Питание", "Power", ja: "電源", pt: "Alimentação", zh: "电源")),
+        QuickItem::Keyboard => lbl("Touch keyboard", t!("Сенсорная клавиатура", "Touch keyboard", ja: "タッチキーボード", pt: "Teclado virtual", zh: "触摸键盘")),
+        QuickItem::Bluetooth => lbl("Bluetooth", t!("Bluetooth", "Bluetooth", ja: "Bluetooth", pt: "Bluetooth", zh: "蓝牙")),
+        QuickItem::Airplane => lbl("Airplane mode", t!("Авиарежим", "Airplane mode", ja: "機内モード", pt: "Modo avião", zh: "飞行模式")),
+        QuickItem::EnergySaver => lbl("Energy saver", t!("Энергосбережение", "Energy saver", ja: "省エネ", pt: "Poupança de energia", zh: "节能模式")),
+        QuickItem::NightLight => lbl("Night light", t!("Ночной свет", "Night light", ja: "夜間モード", pt: "Luz noturna", zh: "夜间模式")),
+        QuickItem::Hotspot => lbl("Mobile hotspot", t!("Мобильная точка доступа", "Mobile hotspot", ja: "モバイルホットスポット", pt: "Hotspot móvel", zh: "移动热点")),
+        QuickItem::Accessibility => lbl("Accessibility", t!("Спец. возможности", "Accessibility", ja: "アクセシビリティ", pt: "Acessibilidade", zh: "辅助功能")),
+        QuickItem::Project => lbl("Project (display)", t!("Проецировать экран", "Project (display)", ja: "画面の投影", pt: "Projetar (ecrã)", zh: "投影 (显示器)")),
+        QuickItem::LiveCaptions => lbl("Live captions", t!("Субтитры (live captions)", "Live captions", ja: "ライブキャプション", pt: "Legendas ao vivo", zh: "实时字幕")),
+    }
+}
+
+/// Segoe icon-font glyph for the extra topbar-style quick items; None = drawn with the Settings vector `gicons` icons.
+pub(crate) fn quick_glyph(q: QuickItem) -> Option<&'static str> {
+    match q {
+        QuickItem::Wifi | QuickItem::Volume | QuickItem::Screen | QuickItem::Notifications | QuickItem::Power | QuickItem::Keyboard => None,
+        QuickItem::Bluetooth => Some("\u{E702}"),
+        QuickItem::Airplane => Some("\u{E709}"),
+        QuickItem::EnergySaver => Some("\u{E945}"),
+        QuickItem::NightLight => Some("\u{E708}"),
+        QuickItem::Hotspot => Some("\u{E704}"),
+        QuickItem::Accessibility => Some("\u{E776}"),
+        QuickItem::Project => Some("\u{E7F4}"),
+        QuickItem::LiveCaptions => Some("\u{E7F0}"),
+    }
+}
+
+thread_local! {
+    // Cached on/off state of radio quick buttons (refreshed on open and on the pane timer; read-only, zero I/O in paint).
+    static QUICK_RADIO_ON: RefCell<Vec<(QuickItem, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn quick_radio_on_cached(q: QuickItem) -> Option<bool> {
+    QUICK_RADIO_ON.with_borrow(|v| v.iter().find(|(item, _)| *item == q).map(|(_, on)| *on))
+}
+
+fn refresh_quick_radio_on() {
+    let bt = crate::quick::bluetooth();
+    let air = crate::quick::airplane();
+    let eco = crate::quick::energy_saver();
+    let night = crate::quick::night_light();
+    let hot = crate::quick::hotspot();
+    QUICK_RADIO_ON.with_borrow_mut(|v| {
+        v.clear();
+        v.extend([
+            (QuickItem::Bluetooth, bt.unwrap_or(false)),
+            (QuickItem::Airplane, air.unwrap_or(false)),
+            (QuickItem::EnergySaver, eco),
+            (QuickItem::NightLight, night.unwrap_or(false)),
+            (QuickItem::Hotspot, hot.unwrap_or(false)),
+        ]);
+    });
+}
+
+/// Custom switches gathered on the touch-friendly `View::Features` page (defaults preserve current behavior).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FeatureToggle {
+    Bell,
+    QuickCharmPane,
+    SearchCharm,
+    WinTaskView,
+    WinAltTab,
+    WarmShell,
+    CharmsOn,
+    StartDesktop,
+}
+
+pub(crate) const FEATURE_LIST: [FeatureToggle; 8] = [
+    FeatureToggle::Bell,
+    FeatureToggle::QuickCharmPane,
+    FeatureToggle::SearchCharm,
+    FeatureToggle::WinTaskView,
+    FeatureToggle::WinAltTab,
+    FeatureToggle::WarmShell,
+    FeatureToggle::CharmsOn,
+    FeatureToggle::StartDesktop,
+];
+
+pub(crate) fn feature_label(t: FeatureToggle) -> &'static str {
+    match t {
+        FeatureToggle::Bell => lbl("Notification bell on the bar", t!("Колокольчик уведомлений на панели", "Notification bell on the bar", ja: "タスクバーの通知ベル", pt: "Sino de notificações na barra", zh: "任务栏通知铃铛")),
+        FeatureToggle::QuickCharmPane => lbl("Quick access opens Settings pane", t!("Быстрый доступ открывает Параметры", "Quick access opens Settings pane", ja: "クイックアクセスで設定を開く", pt: "Acesso rápido abre Definições", zh: "快速访问打开设置面板")),
+        FeatureToggle::SearchCharm => lbl("Search button opens Search charm", t!("Поиск открывает Charm поиска", "Search button opens Search charm", ja: "検索で検索チャームを開く", pt: "Pesquisa abre Charm de pesquisa", zh: "搜索按钮打开搜索超级按钮")),
+        FeatureToggle::WinTaskView => lbl("Windows Task View instead of ours", t!("Представление задач Windows", "Windows Task View instead of ours", ja: "Windows のタスク ビュー", pt: "Vista de Tarefas do Windows", zh: "使用 Windows 任务视图")),
+        FeatureToggle::WinAltTab => lbl("Windows Alt+Tab instead of ours", t!("Alt+Tab Windows вместо нашего", "Windows Alt+Tab instead of ours", ja: "Windows の Alt+Tab", pt: "Alt+Tab do Windows", zh: "使用 Windows Alt+Tab")),
+        FeatureToggle::WarmShell => lbl("Kit 77 warm Explorer shell", t!("Тёплая оболочка Explorer (Kit 77)", "Kit 77 warm Explorer shell", ja: "Kit 77 warm Explorer シェル", pt: "Shell Explorer quente (Kit 77)", zh: "Kit 77 热驻留 Explorer 外壳")),
+        FeatureToggle::CharmsOn => lbl("Charms bar and edge gestures", t!("Панель чудо-кнопок и свайпы", "Charms bar and edge gestures", ja: "チャーム バーと端のスワイプ", pt: "Barra de Charms e gestos", zh: "超级按钮栏和边缘手势")),
+        FeatureToggle::StartDesktop => lbl("8.1 Start as the desktop", t!("Начальный экран 8.1 как рабочий стол", "8.1 Start as the desktop", ja: "8.1 スタートをデスクトップに", pt: "Início 8.1 como ambiente de trabalho", zh: "将 8.1 开始屏幕用作桌面")),
+    }
+}
+
+/// Explains what turning the switch off reverts to (and defaults).
+pub(crate) fn feature_hint(t: FeatureToggle) -> &'static str {
+    match t {
+        FeatureToggle::Bell => lbl("Off hides bell icon (default: on)", t!("Выкл. скрывает колокольчик (по умолчанию: вкл.)", "Off hides the bell (default: on)", ja: "オフでベルを非表示 (既定: オン)", pt: "Desl. oculta o sino (padrão: sim)", zh: "关闭隐藏铃铛 (默认: 开)")),
+        FeatureToggle::QuickCharmPane => lbl("Off = original Quick flyout (default: off)", t!("Выкл. = исходный блок быстрых настроек (по умолчанию: выкл.)", "Off = original Quick flyout (default: off)", ja: "オフで元のクイック設定 (既定: オフ)", pt: "Desl. = painel original (padrão: não)", zh: "关闭 = 原快捷设置弹窗 (默认: 关)")),
+        FeatureToggle::SearchCharm => lbl("Off = launcher search (default: on)", t!("Выкл. = исходный поиск (по умолчанию: вкл.)", "Off = original launcher search (default: on)", ja: "オフで元の検索 (既定: オン)", pt: "Desl. = pesquisa original (padrão: sim)", zh: "关闭 = 原搜索启动器 (默认: 开)")),
+        FeatureToggle::WinTaskView => lbl("Off = WinRust switcher (default: off)", t!("Выкл. = наш диспетчер окон (по умолчанию: выкл.)", "Off = WinRust switcher (default: off)", ja: "オフで WinRust スイッチャー (既定: オフ)", pt: "Desl. = alternador WinRust (padrão: não)", zh: "关闭 = WinRust 窗口切换器 (默认: 关)")),
+        FeatureToggle::WinAltTab => lbl("Off = WinRust Alt+Tab grid (default: off)", t!("Выкл. = наш Alt+Tab (по умолчанию: выкл.)", "Off = WinRust Alt+Tab (default: off)", ja: "オフで WinRust Alt+Tab (既定: オフ)", pt: "Desl. = Alt+Tab WinRust (padrão: não)", zh: "关闭 = WinRust Alt+Tab (默认: 关)")),
+        FeatureToggle::WarmShell => lbl("Off reverts to classic shell lending (next sign-in)", t!("Выкл. возвращает прежнюю схему (после перезахода)", "Off reverts to classic shell lending (next sign-in)", ja: "オフで元のシェル方式に戻す (次回サインイン)", pt: "Desl. reverte ao modo clássico (próximo início)", zh: "关闭恢复原外壳借用模式 (下次登录生效)")),
+        FeatureToggle::CharmsOn => lbl("Off disables Charm bar (default: on)", t!("Выкл. отключает панель и жесты чудо-кнопок", "Off disables the Charm bar and swipes (default: on)", ja: "オフでチャーム バーを無効化 (既定: オン)", pt: "Desl. desativa Charms (padrão: sim)", zh: "关闭禁用超级按钮栏和手势 (默认: 开)")),
+        FeatureToggle::StartDesktop => lbl("8.1 Start replaces desktop (default: off)", t!("Вкл. делает Пуск 8.1 рабочим столом (по умолчанию: выкл.)", "On makes 8.1 Start the desktop (default: off)", ja: "オンで 8.1 スタートをデスクトップに (既定: オフ)", pt: "Sim usa o Início 8.1 como ambiente (padrão: não)", zh: "开启将 8.1 开始屏幕作为桌面 (默认: 关)")),
+    }
+}
+
+#[cfg(test)]
+static FEATURE_ON_OVERRIDE: Mutex<Option<Vec<bool>>> = Mutex::new(None);
+
+fn feature_on_for_paint(t: FeatureToggle) -> bool {
+    #[cfg(test)]
+    {
+        let ov = FEATURE_ON_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = ov.as_ref() {
+            if let Some(&b) = FEATURE_LIST.iter().position(|&x| x == t).and_then(|i| v.get(i)) {
+                return b;
+            }
+        }
+    }
+    feature_is_on(t)
+}
+
+fn feature_is_on(t: FeatureToggle) -> bool {
+    use crate::Opt;
+    match t {
+        FeatureToggle::Bell => crate::opt(Opt::NoBell) == 0,
+        FeatureToggle::QuickCharmPane => crate::opt(Opt::QuickCharmSettings) != 0,
+        FeatureToggle::SearchCharm => crate::opt(Opt::SearchCharm) != 0,
+        FeatureToggle::WinTaskView => crate::opt(Opt::StockTaskView) != 0,
+        FeatureToggle::WinAltTab => crate::opt(Opt::StockAltTab) != 0,
+        FeatureToggle::WarmShell => style::warm_shell(),
+        FeatureToggle::CharmsOn => style::charms().0,
+        FeatureToggle::StartDesktop => style::start_as_desktop(),
+    }
+}
+
+/// Runtime-only toggle application (never called in unit tests). Broadcasts style msg so the bar repaints immediately.
+fn toggle_feature(t: FeatureToggle) {
+    use crate::Opt;
+    fn flip_opt(o: Opt) {
+        let target = crate::opt(o) == 0;
+        crate::set_opt(o, target as u32);
+    }
+    match t {
+        FeatureToggle::Bell => flip_opt(Opt::NoBell),
+        FeatureToggle::QuickCharmPane => flip_opt(Opt::QuickCharmSettings),
+        FeatureToggle::SearchCharm => flip_opt(Opt::SearchCharm),
+        FeatureToggle::WinTaskView => flip_opt(Opt::StockTaskView),
+        FeatureToggle::WinAltTab => flip_opt(Opt::StockAltTab),
+        FeatureToggle::WarmShell => style::set_warm_shell(!style::warm_shell()),
+        FeatureToggle::CharmsOn => { let (on, e, c) = style::charms(); style::set_charms(!on, e, c); }
+        FeatureToggle::StartDesktop => { style::set_start_as_desktop(!style::start_as_desktop()); crate::fly::sync_start_desktop(); }
+    }
+    unsafe { PostMessageW(HWND_BROADCAST, style::msg(), 0, 0) };
+}
+
+/// Pure layout plan (logical y offsets below HEADER_L) for the `QuickActions` editor view.
+pub(crate) struct QuickEditorPlan {
+    pub sec_a_cap_top: i32,
+    pub remove_tops: Vec<i32>,
+    pub sec_b_cap_top: i32,
+    pub add_rows: Vec<(usize, i32)>,
+    pub full_hint: bool,
+    pub reset_top: i32,
+    pub reset_bottom: i32,
+    pub content_bottom: i32,
+}
+
+pub(crate) fn quick_editor_plan(slots: &[QuickItem]) -> QuickEditorPlan {
+    let n = slots.len();
+    let sec_a_cap_top = 6;
+    let remove_tops: Vec<i32> = (0..n).map(|i| 34 + i as i32 * 58).collect();
+    let after_a = 34 + n as i32 * 58;
+    let sec_b_cap_top = after_a + 12;
+    let full_hint = n >= MAX_QUICK_SLOTS;
+    let add_rows: Vec<(usize, i32)> = if full_hint {
+        Vec::new()
+    } else {
+        QUICK_POOL.iter().enumerate().filter(|(_, q)| !slots.contains(q)).enumerate().map(|(k, (pi, _))| (pi, sec_b_cap_top + 34 + k as i32 * 56)).collect()
+    };
+    let reset_top = match add_rows.last() {
+        Some(&(_, t)) => t + 48 + 16,
+        None => sec_b_cap_top + 36,
+    };
+    let reset_bottom = reset_top + 44;
+    let content_bottom = reset_bottom + 18;
+    QuickEditorPlan { sec_a_cap_top, remove_tops, sec_b_cap_top, add_rows, full_hint, reset_top, reset_bottom, content_bottom }
 }
 
 // ---- Tiles sub-page flags & persistence (pure parse/format/reducers; file IO is runtime-only) ----
@@ -361,6 +731,12 @@ enum Hit {
     PcSettings,
     Root(RootItem),
     Quick(QuickItem),
+    QuickEdit,
+    FeaturesLink,
+    QuickSlotRemove(usize),
+    QuickPoolAdd(usize),
+    QuickReset,
+    Feature(FeatureToggle),
     TileToggle(usize),
     ClearTiles,
     ViewConnSettings,
@@ -593,11 +969,16 @@ struct Meta {
 
 /// Root menu row geometry bottom (`div_y` separator above the 3x2 quick grid): anchored near the bottom like Shots 4/36
 /// and pushed below the menu rows if a very short screen would collide.
+fn root_grid_rows(slot_count: usize) -> i32 {
+    ((slot_count.clamp(1, MAX_QUICK_SLOTS) + 2) / 3) as i32
+}
+
 fn root_div_y(scale: f32, h: i32, ctx: Ctx) -> i32 {
     let l = |v: i32| (v as f32 * scale).round() as i32;
     let n = root_items(ctx).len() as i32;
     let menu_bottom = l(116 + n * 48 - 12);
-    (h - l(264)).max(menu_bottom + l(12))
+    // 2 rows reserve the exact historical 264 logical px; a 3rd row shifts the grid block up so links + PC settings still fit.
+    (h - l(112 + root_grid_rows(quick_slots().len()) * 76)).max(menu_bottom + l(12))
 }
 
 pub(crate) fn tile_switch_rect(scale: f32, right: i32, row_top: i32, offset_y: i32) -> RECT {
@@ -755,18 +1136,23 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
         }
         let div_y = root_div_y(scale, h, ctx);
         let col_w = ((right - mx) / 3).max(1);
-        for q in 0..6usize {
+        let slots = quick_slots();
+        for (q, &qi) in slots.iter().take(MAX_QUICK_SLOTS).enumerate() {
             let (row, col) = (q / 3, q % 3);
             let y0 = div_y + l(28 + row as i32 * 76);
             let x0 = mx + col as i32 * col_w;
             let x1 = if col == 2 { right } else { mx + (col as i32 + 1) * col_w };
-            out.push((rc(x0, y0, x1, y0 + l(60)), Hit::Quick(QUICK_ITEMS[q])));
+            out.push((rc(x0, y0, x1, y0 + l(60)), Hit::Quick(qi)));
         }
+        let link_y = div_y + l(20 + root_grid_rows(slots.len()) * 76);
+        let mid = mx + (right - mx) / 2;
+        out.push((rc(mx, link_y, mid - l(4), link_y + l(26)), Hit::QuickEdit));
+        out.push((rc(mid + l(4), link_y, right, link_y + l(26)), Hit::FeaturesLink));
         out.push((rc(mx, h - l(52), right, h - l(26)), Hit::PcSettings));
         return Meta { header_h: 0, body_top: 0, body_bottom: h, scroll: 0 };
     }
     out.push((rc(mx, l(20), mx + l(36), l(56)), Hit::Back));
-    if view == View::Tiles || view == View::Networks {
+    if matches!(view, View::Tiles | View::Networks | View::QuickActions | View::Features) {
         let header_h = l(HEADER_L);
         let by = |y: i32| -> i32 { l(HEADER_L + y) };
         let mut body: Vec<(RECT, Hit)> = Vec::new();
@@ -777,7 +1163,7 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             }
             body.push((rc(mx, by(232), mx + l(100), by(264)), Hit::ClearTiles));
             content_bottom_l = 280;
-        } else {
+        } else if view == View::Networks {
             // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
             let detail = NET_DETAIL.with_borrow(|d| d.clone());
@@ -806,6 +1192,23 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             }
             body.push((rc(mx, by(plan.link_y), right, by(plan.link_y + 36)), Hit::ViewConnSettings));
             content_bottom_l = plan.content_bottom;
+        } else if view == View::QuickActions {
+            let slots = quick_slots();
+            let plan = quick_editor_plan(&slots);
+            for (i, &t) in plan.remove_tops.iter().enumerate().take(slots.len()) {
+                body.push((rc(mx, by(t), right, by(t + 50)), Hit::QuickSlotRemove(i)));
+            }
+            for &(pi, t) in &plan.add_rows {
+                body.push((rc(mx, by(t), right, by(t + 48)), Hit::QuickPoolAdd(pi)));
+            }
+            body.push((rc(mx, by(plan.reset_top), mx + l(140), by(plan.reset_bottom)), Hit::QuickReset));
+            content_bottom_l = plan.content_bottom;
+        } else {
+            for (i, &ft) in FEATURE_LIST.iter().enumerate() {
+                let t = 12 + i as i32 * 64;
+                body.push((rc(mx, by(t), right, by(t + 56)), Hit::Feature(ft)));
+            }
+            content_bottom_l = 12 + FEATURE_LIST.len() as i32 * 64 + 14;
         }
         let max_s = (l(HEADER_L + content_bottom_l) - h).max(0);
         let s = scroll.clamp(0, max_s);
@@ -927,6 +1330,21 @@ thread_local! {
     // Per-thread cache of the 7 paint fonts by scale: creating and DeleteObject-ing 7 HFONTs on every paint frame churned
     // the GDI heap; one cached set per thread is bounded memory and reused across frames.
     static FONT_CACHE: RefCell<Option<(u32, Fonts)>> = const { RefCell::new(None) };
+    static GLYPH_FONT_CACHE: RefCell<Option<(u32, isize)>> = const { RefCell::new(None) };
+}
+
+/// Cached MDL2 / Fluent icon font for the current scale (owned by thread_local, never leaks per paint).
+fn small_glyph_font(_dc: HDC, scale: f32) -> HFONT {
+    let key = scale.to_bits();
+    if let Some((k, h)) = GLYPH_FONT_CACHE.with(|c| *c.borrow()) {
+        if k == key {
+            return h as HFONT;
+        }
+        unsafe { DeleteObject(h as _) };
+    }
+    let h = unsafe { draw::font(19, 400, style::icon_face()) } as isize;
+    GLYPH_FONT_CACHE.with(|c| *c.borrow_mut() = Some((key, h)));
+    h as HFONT
 }
 
 impl Fonts {
@@ -1126,10 +1544,10 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
     let pen_sel_halo = pen_of(0x0018_1818, (1.5 * scale).max(1.0));
 
     let fonts = Fonts::new(scale);
-    let body_tint = winaccent::dark_accent_surface(p.accent, 0.34);
+    let body_tint = style::pal().bg;
 
     // Crisp accent left seam.
-    draw::fill(dc, rc(0, 0, l(2), h), style::mix(p.accent, WHITE, 0.3));
+    draw::fill(dc, rc(0, 0, l(2), h), style::mix(style::pal().accent, WHITE, 0.3));
 
     // Scrollable / context body clipped below the header.
     let saved = SaveDC(dc);
@@ -1151,26 +1569,41 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         gicons::fill_alpha(g, rc(mx, div_y, right, div_y + l(1).max(1)), WHITE, 85);
         let (ssid, net_lit) = QUICK_STATUS.with_borrow(|q| (q.0.clone(), gicons::wifi_lit_bars(q.1)));
         let vol_pct = QUICK_STATUS.with_borrow(|q| q.2);
-        let qlabels = quick_labels(&ssid, vol_pct);
         for &(r, hit) in items.iter() {
             if let Hit::Quick(qi) = hit {
                 if hot == hit {
                     gicons::fill_alpha(g, r, WHITE, 22);
                 }
-                let idx = QUICK_ITEMS.iter().position(|&x| x == qi).unwrap_or(0);
-                let (kind, param) = match qi {
-                    QuickItem::Wifi => (gicons::Kind::Wifi, net_lit),
-                    QuickItem::Volume => (gicons::Kind::Speaker, 0),
-                    QuickItem::Screen => (gicons::Kind::Screen, 0),
-                    QuickItem::Notifications => (gicons::Kind::Notifications, 0),
-                    QuickItem::Power => (gicons::Kind::Power, 0),
-                    QuickItem::Keyboard => (gicons::Kind::Keyboard, 0),
-                };
                 let ib = l(27);
                 let ix = (r.left + r.right - ib) / 2;
-                gicons::draw(g, kind, rc(ix, r.top + l(5), ix + ib, r.top + l(5) + ib), WHITE, param, scale);
-                draw::text(dc, &qlabels[idx], rc(r.left + l(1), r.top + l(35), r.right - l(1), r.bottom - l(1)), WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
+                let icon_rc = rc(ix, r.top + l(5), ix + ib, r.top + l(5) + ib);
+                let icon_ink = if quick_radio_on_cached(qi) == Some(true) { style::mix(style::pal().accent, WHITE, 0.22) } else { WHITE };
+                if let Some(glyph) = quick_glyph(qi) {
+                    draw::text(dc, glyph, icon_rc, icon_ink, small_glyph_font(dc, scale), DT_CENTER);
+                } else {
+                    let (kind, param) = match qi {
+                        QuickItem::Wifi => (gicons::Kind::Wifi, net_lit),
+                        QuickItem::Volume => (gicons::Kind::Speaker, 0),
+                        QuickItem::Screen => (gicons::Kind::Screen, 0),
+                        QuickItem::Notifications => (gicons::Kind::Notifications, 0),
+                        QuickItem::Power => (gicons::Kind::Power, 0),
+                        _ => (gicons::Kind::Keyboard, 0),
+                    };
+                    gicons::draw(g, kind, icon_rc, icon_ink, param, scale);
+                }
+                let qlbl = quick_label(qi, &ssid, vol_pct);
+                draw::text(dc, &qlbl, rc(r.left + l(1), r.top + l(35), r.right - l(1), r.bottom - l(1)), WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
             }
+        }
+        for &(r, hit) in items.iter() {
+            let cap = match hit {
+                Hit::QuickEdit => lbl("Edit quick actions", t!("Изменить быстрые кнопки", "Edit quick actions", ja: "クイック操作の編集", pt: "Editar ações rápidas", zh: "编辑快速操作")),
+                Hit::FeaturesLink => lbl("Bar switches", t!("Кнопки панели", "Bar switches", ja: "バーのスイッチ", pt: "Switches da barra", zh: "任务栏开关")),
+                _ => continue,
+            };
+            gicons::fill_alpha(g, r, WHITE, if hot == hit { 38 } else { 16 });
+            gicons::stroke_alpha(g, r, WHITE, 80, scale.max(1.0));
+            draw::text(dc, cap, r, WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
         }
         if let Some(pc) = find_item(items, Hit::PcSettings) {
             let label = lbl("Change PC settings", t!("Изменение параметров компьютера", "Change PC settings", ja: "PC 設定の変更", pt: "Alterar as definições do PC", zh: "更改电脑设置"));
@@ -1368,6 +1801,88 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             ring_arrow(g, pen_ring, pen_line, br, scale);
         }
         draw::text(dc, lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
+    } else if m.view == View::QuickActions {
+        let slots = quick_slots();
+        let plan = quick_editor_plan(&slots);
+        let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
+        let cap_a = by(plan.sec_a_cap_top);
+        if cap_a + l(24) > meta.body_top && cap_a < meta.body_bottom {
+            draw::text(dc, lbl("In the quick grid — tap a row to remove", t!("В сетке быстрых кнопок — коснитесь, чтобы убрать", "In the quick grid — tap a row to remove", ja: "グリッド内 — タップで削除", pt: "Na grelha — toque para remover", zh: "在快速网格中 — 点击移除")), rc(mx, cap_a, right, cap_a + l(24)), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        let cap_b = by(plan.sec_b_cap_top);
+        if cap_b + l(24) > meta.body_top && cap_b < meta.body_bottom {
+            let cap_b_text = if plan.full_hint {
+                lbl("Grid is full (9 max) — remove a button above to swap", t!("Сетка заполнена (макс. 9) — уберите кнопку выше", "Grid is full (9 max) — remove a button above to swap", ja: "グリッド満杯 (最大9) — 上の項目を削除", pt: "Grelha cheia (máx. 9) — remova acima", zh: "网格已满 (最多 9 个) — 请先移除上方按钮"))
+            } else {
+                lbl("Add a button (same actions as topbar Quick)", t!("Добавить кнопку (как в быстрых настройках панели)", "Add a button (same actions as topbar Quick)", ja: "ボタンを追加 (上部バーのクイックと同じ)", pt: "Adicionar botão (igual ao Quick da barra)", zh: "添加按钮 (与顶栏快捷操作相同)"))
+            };
+            draw::text(dc, cap_b_text, rc(mx, cap_b, right, cap_b + l(24)), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+        }
+        for &(r, hit) in items.iter() {
+            if !in_view(&r) {
+                continue;
+            }
+            match hit {
+                Hit::QuickSlotRemove(i) => {
+                    let Some(&q) = slots.get(i) else { continue };
+                    if hot == hit {
+                        gicons::fill_alpha(g, r, WHITE, 20);
+                    }
+                    draw::text(dc, quick_full_label(q), rc(r.left + l(6), r.top, r.right - l(88), r.top + l(25)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, yes_no(true), rc(r.left + l(6), r.top + l(25), r.right - l(88), r.bottom), MUTED_TEXT, fonts.tiny, DT_LEFT);
+                    let sr = tile_switch_rect(scale, right, r.top, 14);
+                    paint_switch_anim(g, 200 + i as u32, sr, true, style::pal().accent, scale);
+                }
+                Hit::QuickPoolAdd(pi) => {
+                    let Some(&q) = QUICK_POOL.get(pi) else { continue };
+                    if hot == hit {
+                        gicons::fill_alpha(g, r, WHITE, 22);
+                    } else {
+                        gicons::fill_alpha(g, r, WHITE, 10);
+                    }
+                    if let Some(glyph) = quick_glyph(q) {
+                        draw::text(dc, glyph, rc(r.left + l(8), r.top, r.left + l(36), r.bottom), WHITE, small_glyph_font(dc, scale), DT_CENTER);
+                    }
+                    draw::text(dc, quick_full_label(q), rc(r.left + l(40), r.top, r.right - l(76), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    let add_r = rc(r.right - l(66), r.top + l(10), r.right - l(4), r.bottom - l(10));
+                    gicons::fill_alpha(g, add_r, style::pal().accent, 200);
+                    draw::text(dc, lbl("Add", t!("Добавить", "Add", ja: "追加", pt: "Adicionar", zh: "添加")), add_r, WHITE, fonts.tiny, DT_CENTER);
+                }
+                Hit::QuickReset => {
+                    gicons::fill_alpha(g, r, WHITE, if hot == hit { 52 } else { 30 });
+                    gicons::stroke_alpha(g, r, WHITE, 110, scale.max(1.0));
+                    draw::text(dc, lbl("Reset to default 6", t!("Сбросить по умолчанию", "Reset to default 6", ja: "既定の 6 個に戻す", pt: "Repor predefinição 6", zh: "恢复默认 6 个")), r, WHITE, fonts.body, DT_CENTER | DT_END_ELLIPSIS);
+                }
+                _ => {}
+            }
+        }
+        RestoreDC(dc, saved);
+        if let Some(br) = find_item(items, Hit::Back) {
+            ring_arrow(g, pen_ring, pen_line, br, scale);
+        }
+        draw::text(dc, lbl("Quick actions", t!("Быстрые действия", "Quick actions", ja: "クイック操作", pt: "Ações rápidas", zh: "快速操作")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT | DT_END_ELLIPSIS);
+    } else if m.view == View::Features {
+        for &(r, hit) in items.iter() {
+            if !in_view(&r) {
+                continue;
+            }
+            if let Hit::Feature(ft) = hit {
+                let idx = FEATURE_LIST.iter().position(|&x| x == ft).unwrap_or(0);
+                let on = feature_on_for_paint(ft);
+                if hot == hit {
+                    gicons::fill_alpha(g, r, WHITE, 18);
+                }
+                draw::text(dc, feature_label(ft), rc(r.left + l(4), r.top, r.right - l(66), r.top + l(26)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                draw::text(dc, feature_hint(ft), rc(r.left + l(4), r.top + l(26), r.right - l(66), r.bottom - l(1)), MUTED_TEXT, fonts.tiny, DT_LEFT | DT_END_ELLIPSIS);
+                let sr = tile_switch_rect(scale, right, r.top, 17);
+                paint_switch_anim(g, 260 + idx as u32, sr, on, style::pal().accent, scale);
+            }
+        }
+        RestoreDC(dc, saved);
+        if let Some(br) = find_item(items, Hit::Back) {
+            ring_arrow(g, pen_ring, pen_line, br, scale);
+        }
+        draw::text(dc, lbl("WinRust switches", t!("Переключатели WinRust", "WinRust switches", ja: "WinRust スイッチ", pt: "Switches WinRust", zh: "WinRust 开关")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT | DT_END_ELLIPSIS);
     } else {
         let mut strip = 0isize;
         for &(r, hit) in items.iter() {
@@ -1809,6 +2324,8 @@ fn set_net_rows(list: Vec<crate::fly::CharmNet>) {
 pub unsafe fn open_root() {
     qcards::close();
     load_tiles_flags_from_disk();
+    load_quick_slots_from_disk();
+    refresh_quick_radio_on();
     refresh_model_from_person(View::Settings);
     crate::status::read_volume();
     let vp = crate::status::cached_volume();
@@ -1870,8 +2387,7 @@ unsafe fn open_impl(view: View, reset_scroll: bool) -> bool {
     }
     SetWindowPos(wnd, HWND_TOPMOST, rest.left + w, rest.top, w, h, SWP_NOACTIVATE);
     draw::keep_above_start(wnd);
-    let tint = winaccent::dark_accent_surface(start81::person_snapshot().accent, 0.34);
-    let own = draw::glass_on_tinted(wnd, rest, tint);
+    let own = draw::glass_on(wnd, rest);
     if GetCapture() == wnd {
         ReleaseCapture();
     }
@@ -1983,10 +2499,9 @@ unsafe fn step() {
 unsafe fn paint(h: HWND, wdc: HDC) {
     let _part = glass::scope(glass::Part::Panels);
     let (own, rest, fade, m, hot, scroll) = with(|s| (s.own, s.rest, s.fade, s.model, s.hot, s.scroll));
-    let body_tint = winaccent::dark_accent_surface(m.p.accent, 0.34);
-    let header_tint = winaccent::dark_accent_surface(m.p.accent, 0.62);
-    let body_a = glass::panel_glass_alpha().max(60);
-    let header_a = body_a.saturating_add(14);
+    let body_tint = style::pal().bg;
+    let header_tint = body_tint;
+    let body_a = glass::panel_glass_alpha();
 
     let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     GetClientRect(h, &mut cr);
@@ -2009,7 +2524,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
         return;
     }
     let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp as _) };
-    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, body_tint, false);
+    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, body_tint, style::style().light());
     if !blurred {
         draw::fill(dc, rc(0, 0, w, ht), body_tint);
     }
@@ -2037,7 +2552,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
 
     match canvas.as_mut() {
         Some(c) => {
-            c.matte_tinted(body_a, body_tint, header_px, header_a);
+            c.matte(body_a);
             glass::present(wdc, c, fade);
         }
         None => {
@@ -2319,7 +2834,67 @@ unsafe fn activate(h: HWND, hit: Hit) {
             QuickActionKind::TouchKeyboard => {
                 crate::fly::touch_keyboard();
             }
+            QuickActionKind::ToggleBluetooth
+            | QuickActionKind::ToggleAirplane
+            | QuickActionKind::ToggleEnergySaver
+            | QuickActionKind::ToggleNightLight
+            | QuickActionKind::ToggleHotspot
+            | QuickActionKind::AccessibilityMenu
+            | QuickActionKind::ProjectDisplay
+            | QuickActionKind::LiveCaptions => {
+                // Exact same action executor as the topbar Quick flyout tiles.
+                if let Some(tile) = topbar_tile_for(quick_action_kind(q)) {
+                    let close_host = unsafe { crate::fly::run_quick_tile(tile) };
+                    refresh_quick_radio_on();
+                    if close_host {
+                        qcards::close();
+                        close();
+                    } else {
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+            }
         },
+        Hit::QuickEdit => {
+            qcards::close();
+            switch_view_in_pane(h, View::QuickActions);
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::FeaturesLink => {
+            qcards::close();
+            switch_view_in_pane(h, View::Features);
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::QuickSlotRemove(i) => {
+            let mut slots = quick_slots();
+            let changed = slots.get(i).copied().map(|q| quick_slots_remove(&mut slots, q)).unwrap_or(false);
+            if changed {
+                save_quick_slots_runtime(slots);
+            }
+            with(|s| { s.hot = Hit::None; s.down = None; });
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::QuickPoolAdd(pi) => {
+            if let Some(&q) = QUICK_POOL.get(pi) {
+                let mut slots = quick_slots();
+                if quick_slots_add(&mut slots, q) {
+                    save_quick_slots_runtime(slots);
+                }
+            }
+            refresh_quick_radio_on();
+            with(|s| { s.hot = Hit::None; s.down = None; });
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::QuickReset => {
+            save_quick_slots_runtime(QUICK_ITEMS.to_vec());
+            with(|s| { s.hot = Hit::None; s.down = None; });
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::Feature(ft) => {
+            toggle_feature(ft);
+            with(|s| s.hot = Hit::None);
+            InvalidateRect(h, null(), 0);
+        }
         Hit::TileToggle(i) => {
             // Runtime-only file persistence of toggled flags; pure reducer toggles in-memory flags only.
             let tf = with(|s| {
@@ -2668,6 +3243,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 crate::status::read_volume();
                 let vp = crate::status::cached_volume();
                 QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
+                refresh_quick_radio_on();
                 InvalidateRect(h, null(), 0);
             } else if view == Some(View::Networks) {
                 // Keep the switch and list honest if Wi-Fi / Airplane changes outside the pane.
@@ -3241,10 +3817,10 @@ mod tests {
 
             // 1) Per-pixel glass path through the real Canvas + matte_tinted (in-memory DIB sections, no windows).
             let screen_dc = GetDC(null_mut());
-            let body_tint = winaccent::dark_accent_surface(0x00B4_1746, 0.34);
-            let header_tint = winaccent::dark_accent_surface(0x00B4_1746, 0.62);
-            let body_a = glass::panel_glass_alpha().max(60);
-            let header_a = body_a.saturating_add(14);
+            let body_tint = style::pal().bg;
+            let header_tint = body_tint;
+            let body_a = glass::panel_glass_alpha();
+            let header_a = body_a;
             let base_header_px = (HEADER_L as f32 * scale).round() as i32;
 
             for (view, sc_in, custom_acc, label) in [
@@ -3270,7 +3846,7 @@ mod tests {
                     let mut items = Vec::new();
                     let meta = paint_content(c.dc, w, h, scale, &m, Hit::Slot(2), sc_in, &mut items);
                     assert_eq!(meta.header_h, header_px);
-                    c.matte_tinted(body_a, body_tint, header_px, header_a);
+                    c.matte(body_a);
 
                     // Read exact premultiplied 0xAARRGGBB pixels from the canvas (BitBlt to a GDI DIB drops alpha).
                     let cpx = c.raw_pixels();
@@ -3494,7 +4070,7 @@ mod phase4_tests {
                 let mut items = Vec::new();
                 let meta = geometry(scale, w, h, View::Settings, ctx, 0, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut items);
                 assert_eq!(meta.header_h, 0, "root Settings has no separate header band");
-                assert_eq!(items.len(), root_items(ctx).len() + 7);
+                assert_eq!(items.len(), root_items(ctx).len() + quick_slots().len() + 3);
                 for (i, &(ri, rh)) in items.iter().enumerate() {
                     assert!(ri.left >= 0 && ri.right <= w && ri.top >= 0 && ri.bottom <= h);
                     let cx = (ri.left + ri.right) / 2;
@@ -3663,10 +4239,10 @@ mod phase4_tests {
             let accent = 0x00B4_1746; // #4617B4 purple (COLORREF)
             let accent_hex = start81::person_snapshot().accent;
             let _ = accent_hex;
-            let body_tint = winaccent::dark_accent_surface(accent, 0.34);
-            let header_tint = winaccent::dark_accent_surface(accent, 0.62);
-            let body_a = glass::panel_glass_alpha().max(60);
-            let header_a = body_a.saturating_add(14);
+            let body_tint = style::pal().bg;
+            let header_tint = body_tint;
+            let body_a = glass::panel_glass_alpha();
+            let header_a = body_a;
             let header_px = (HEADER_L as f32 * scale).round() as i32;
 
             QUICK_STATUS.with_borrow_mut(|q| *q = ("Pang O-Guy 2.4".to_string(), 85, 78));
@@ -3852,5 +4428,451 @@ mod net_pane_layout_tests {
         assert!(au.1 <= pw.0 && pw.1 <= cr.0);
         assert!(cr.1 <= expanded.tops[2], "next row pushed below inline controls");
         assert!(expanded.link_y > expanded.tops[3]);
+    }
+}
+
+#[cfg(test)]
+mod pre_pgo_feature_tests {
+    use super::*;
+
+    fn overlaps(a: &RECT, b: &RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn custom_quick_slots_reducers_and_persistence_text_are_pure_and_exact() {
+        assert_eq!(QUICK_ITEMS, [QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen, QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard]);
+        assert_eq!(QUICK_POOL.len(), 14);
+        for &q in &QUICK_POOL {
+            assert_eq!(quick_from_token(quick_token(q)), Some(q));
+        }
+        let def_txt = format_quick_slots(&QUICK_ITEMS);
+        assert_eq!(def_txt, "wifi,volume,screen,notifications,power,keyboard");
+        assert_eq!(parse_quick_slots(&def_txt), Some(QUICK_ITEMS.to_vec()));
+
+        let custom = [QuickItem::Bluetooth, QuickItem::Airplane, QuickItem::NightLight, QuickItem::EnergySaver, QuickItem::Hotspot, QuickItem::Wifi];
+        let txt = format_quick_slots(&custom);
+        assert_eq!(parse_quick_slots(&txt), Some(custom.to_vec()));
+        assert_eq!(parse_quick_slots("BLUETOOTH, bluetooth wifi, ??? power\n"), Some(vec![QuickItem::Bluetooth, QuickItem::Wifi, QuickItem::Power]));
+        assert_eq!(parse_quick_slots("??? ---"), None);
+        assert_eq!(parse_quick_slots(""), None);
+        let many = "wifi,volume,screen,notifications,power,keyboard,bluetooth,airplane,energy,night,hotspot,project";
+        assert_eq!(parse_quick_slots(many).unwrap().len(), MAX_QUICK_SLOTS);
+
+        let mut s = QUICK_ITEMS.to_vec();
+        assert!(quick_slots_add(&mut s, QuickItem::Bluetooth), "7th button (e.g. Bluetooth) can be added directly to default 6");
+        assert_eq!(s.len(), 7);
+        assert!(!quick_slots_add(&mut s, QuickItem::Bluetooth), "no duplicate buttons on the grid");
+        for q in [QuickItem::Airplane, QuickItem::NightLight] {
+            assert!(quick_slots_add(&mut s, q));
+        }
+        assert_eq!(s.len(), MAX_QUICK_SLOTS);
+        assert!(!quick_slots_add(&mut s, QuickItem::Project), "cannot exceed 9 slots");
+        assert!(quick_slots_remove(&mut s, QuickItem::Volume));
+        assert_eq!(s.len(), 8);
+        while s.len() > 1 {
+            let first = s[0];
+            assert!(quick_slots_remove(&mut s, first));
+        }
+        let last_item = s[0];
+        assert!(!quick_slots_remove(&mut s, last_item), "last remaining button is never removed");
+
+        // Shared-action mapping matches the exact topbar Quick 9-tile indices.
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Bluetooth)), Some(1));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Airplane)), Some(2));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Accessibility)), Some(3));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::EnergySaver)), Some(4));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::LiveCaptions)), Some(5));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Hotspot)), Some(6));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::NightLight)), Some(7));
+        assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Project)), Some(8));
+        for &q in &[QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen, QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard] {
+            assert_eq!(topbar_tile_for(quick_action_kind(q)), None);
+            assert!(quick_glyph(q).is_none());
+        }
+        for &q in &QUICK_POOL[6..] {
+            assert!(quick_glyph(q).is_some(), "{q:?} has an icon glyph");
+        }
+        assert_eq!(quick_label(QuickItem::Volume, "x", 64), "64");
+        assert_eq!(quick_label(QuickItem::Wifi, "", 50), lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")));
+    }
+
+    #[test]
+    fn editor_and_features_geometry_nonoverlap_and_labels_present() {
+        set_en_preview_labels(true);
+        for t in FEATURE_LIST {
+            assert!(!feature_label(t).is_empty());
+            assert!(!feature_hint(t).is_empty());
+        }
+        assert_eq!(root_grid_rows(6), 2);
+        assert_eq!(root_grid_rows(7), 3);
+        assert_eq!(root_grid_rows(9), 3);
+        assert_eq!(root_grid_rows(3), 1);
+
+        for (scale, w, h) in [(1.0f32, 324i32, 720i32), (1.5f32, 486i32, 1080i32)] {
+            for slots in [QUICK_ITEMS.to_vec(), vec![QuickItem::Wifi, QuickItem::Bluetooth, QuickItem::Airplane, QuickItem::NightLight, QuickItem::EnergySaver, QuickItem::Volume, QuickItem::Power, QuickItem::Hotspot, QuickItem::Project]] {
+                let expected_rows = root_grid_rows(slots.len());
+                *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = slots.clone();
+                let mut root_items_out = Vec::new();
+                let meta = geometry(scale, w, h, View::Settings, Ctx::Desktop, 0, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut root_items_out);
+                assert_eq!(root_items_out.len(), root_items(Ctx::Desktop).len() + slots.len() + 3);
+                for (i, &(ri, rh)) in root_items_out.iter().enumerate() {
+                    assert!(ri.left >= 0 && ri.right <= w && ri.top >= 0 && ri.bottom <= h);
+                    for &(rj, _) in root_items_out.iter().skip(i + 1) {
+                        assert!(!overlaps(&ri, &rj), "root 9-slot layout overlap between item rects");
+                    }
+                    if !matches!(rh, Hit::QuickEdit | Hit::FeaturesLink) {
+                        assert_eq!(hit_at(&root_items_out, &meta, (ri.left + ri.right) / 2, (ri.top + ri.bottom) / 2), rh);
+                    }
+                }
+                let _ = expected_rows;
+
+                for view in [View::QuickActions, View::Features] {
+                    for scr in [0i32, 999_999i32] {
+                        let mut items = Vec::new();
+                        let m = geometry(scale, w, h, view, Ctx::Desktop, 0, scr, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut items);
+                        assert_eq!(m.header_h, (HEADER_L as f32 * scale).round() as i32);
+                        for (i, &(ri, rh)) in items.iter().enumerate() {
+                            assert!(ri.left >= 0 && ri.right <= w, "item horizontally within pane");
+                            for &(rj, rh2) in items.iter().skip(i + 1) {
+                                if rh.is_header() || rh2.is_header() { continue; }
+                                assert!(!overlaps(&ri, &rj), "{view:?} body items overlap ({}, {}, {}, {}) vs ({}, {}, {}, {})", ri.left, ri.top, ri.right, ri.bottom, rj.left, rj.top, rj.right, rj.bottom);
+                            }
+                            let (cx, cy) = ((ri.left + ri.right) / 2, (ri.top + ri.bottom) / 2);
+                            if rh.is_header() || (cy >= m.body_top && cy < m.body_bottom) {
+                                assert_eq!(hit_at(&items, &m, cx, cy), rh, "{view:?} center hit mismatch for {rh:?}");
+                            }
+                        }
+                    }
+                }
+
+                let plan = quick_editor_plan(&slots);
+                assert_eq!(plan.remove_tops.len(), slots.len());
+                assert_eq!(plan.full_hint, slots.len() == MAX_QUICK_SLOTS);
+                if plan.full_hint {
+                    assert!(plan.add_rows.is_empty());
+                } else {
+                    assert_eq!(plan.add_rows.len(), QUICK_POOL.len() - slots.len());
+                }
+                assert!(plan.reset_top < plan.reset_bottom && plan.reset_bottom < plan.content_bottom);
+            }
+        }
+        *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+        set_en_preview_labels(false);
+    }
+}
+
+#[cfg(test)]
+mod k89c_preview_tests {
+    use super::*;
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    fn over_premul(dst: &mut [u32], sw: i32, sh: i32, src_premul: &[u32], ow: i32, oh: i32, dx: i32, dy: i32) {
+        for oy in 0..oh {
+            let ty = dy + oy;
+            if ty < 0 || ty >= sh {
+                continue;
+            }
+            for ox in 0..ow {
+                let tx = dx + ox;
+                if tx < 0 || tx >= sw {
+                    continue;
+                }
+                let p = src_premul[(oy * ow + ox) as usize];
+                let a = (p >> 24) & 255;
+                if a == 0 {
+                    continue;
+                }
+                let inv = 255 - a;
+                let di = (ty * sw + tx) as usize;
+                let d = dst[di];
+                let r = (((p >> 16) & 255) + ((d >> 16 & 255) * inv / 255)).min(255);
+                let g = (((p >> 8) & 255) + ((d >> 8 & 255) * inv / 255)).min(255);
+                let b = ((p & 255) + ((d & 255) * inv / 255)).min(255);
+                dst[di] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+
+    fn wallpaper(w: i32, h: i32) -> Vec<u32> {
+        let mut out = vec![0u32; (w * h) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / w as f32;
+                let u = y as f32 / h as f32;
+                // Teal -> indigo -> warm violet gradient ribbons (visibly non-graphite, unlike default bar pal().bg)
+                let r = (24.0 + 95.0 * u + 30.0 * t + 25.0 * ((u * 9.0 + t * 4.0).sin())) as u32;
+                let g = (62.0 + 60.0 * (1.0 - u) * t + 20.0 * ((t * 7.0).cos())) as u32;
+                let b = (110.0 + 90.0 * (1.0 - u) + 25.0 * t) as u32;
+                out[(y * w + x) as usize] = (r.min(255) << 16) | (g.min(255) << 8) | b.min(255);
+            }
+        }
+        out
+    }
+
+    unsafe fn label_strip(text: &str, w: i32, h: i32, bg_colorref: u32, fg_colorref: u32, size_px: i32, weight: i32) -> Vec<u32> {
+        let screen = GetDC(null_mut());
+        let bmi = {
+            let mut b: windows_sys::Win32::Graphics::Gdi::BITMAPINFO = std::mem::zeroed();
+            b.bmiHeader.biSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+            b.bmiHeader.biWidth = w;
+            b.bmiHeader.biHeight = -h;
+            b.bmiHeader.biPlanes = 1;
+            b.bmiHeader.biBitCount = 32;
+            b.bmiHeader.biCompression = BI_RGB as u32;
+            b
+        };
+        let mut bits: *mut c_void = null_mut();
+        let hbmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        let dc = CreateCompatibleDC(screen);
+        let old = SelectObject(dc, hbmp as _);
+        ReleaseDC(null_mut(), screen);
+        draw::fill(dc, rc(0, 0, w, h), bg_colorref);
+        let font = CreateFontW(-size_px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, draw::wide(style::ui_face()).as_ptr());
+        let of = SelectObject(dc, font);
+        draw::text(dc, text, rc(6, 0, w - 6, h), fg_colorref, font, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(dc, of);
+        DeleteObject(font as _);
+        GdiFlush();
+        let raw: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|p| 0xFF00_0000 | (p & 0x00FF_FFFF)).collect();
+        SelectObject(dc, old);
+        DeleteObject(hbmp as _);
+        DeleteDC(dc);
+        raw
+    }
+
+    fn write_bmp_opaque(path: &PathBuf, name: &str, w: i32, h: i32, rgb_u32: &[u32]) {
+        std::fs::create_dir_all(path).ok();
+        let mut buf = Vec::with_capacity(54 + rgb_u32.len() * 4);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&(54u32 + (rgb_u32.len() * 4) as u32).to_le_bytes());
+        buf.extend_from_slice(&[0; 4]);
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&(-h).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(&[0; 24]);
+        for &p in rgb_u32 {
+            buf.extend_from_slice(&((p & 0x00FF_FFFF) | 0xFF00_0000).to_le_bytes());
+        }
+        std::fs::write(path.join(format!("{name}.bmp")), buf).ok();
+    }
+
+    unsafe fn render_settings_pane(view: View, scroll: i32, hot: Hit) -> (Vec<u32>, Vec<(RECT, Hit)>, Meta) {
+        let scale = 1.5f32;
+        let (w, h) = (486i32, 1080i32);
+        let person = Start81Personalization { pattern: start81::pattern_for_preview(22_001).unwrap_or(Start81Personalization::DEFAULT.pattern), background: 0x0063_162F, accent: 0x00B4_1746, desktop: false };
+        let mut m = Model::from_person(person, view);
+        m.ctx = Ctx::Desktop;
+        m.wifi_on = true;
+        let screen = GetDC(null_mut());
+        let mut c = glass::Canvas::new(screen, w, h).expect("settings preview canvas");
+        ReleaseDC(null_mut(), screen);
+        draw::fill(c.dc, rc(0, 0, w, h), 0x0034_6888); // simulated wallpaper blur under glass
+        c.snapshot();
+        let mut items = Vec::new();
+        let meta = paint_content(c.dc, w, h, scale, &m, hot, scroll, &mut items);
+        c.matte(glass::panel_glass_alpha());
+        let px = c.raw_pixels();
+        drop(c);
+        (px, items, meta)
+    }
+
+    unsafe fn render_search_pane() -> Vec<u32> {
+        let s = (draw::sc(100) as f32 / 100.0).max(1.0);
+        let (w, h) = ((draw::PANE_W as f32 * s).round() as i32, (720.0 * s).round() as i32);
+        let sample: Vec<(Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON>, String, String)> = vec![
+            (None, "Notepad".into(), "App".into()),
+            (None, "notes.txt".into(), r"C:\docs".into()),
+            (None, "Notebook".into(), r"C:\docs\notebook".into()),
+            (None, "Photos".into(), "App".into()),
+        ];
+        let screen = GetDC(null_mut());
+        let mut c = glass::Canvas::new(screen, w, h).expect("search preview canvas");
+        ReleaseDC(null_mut(), screen);
+        draw::fill(c.dc, rc(0, 0, w, h), 0x0034_6888); // same simulated blur under glass as Settings pane
+        c.snapshot();
+        super::super::search::paint_search_body_into(c.dc, w, h, style::pal().accent, super::super::search::SearchScope::Everywhere, false, -1, &sample, 0, -1, 0);
+        c.matte(glass::panel_glass_alpha());
+        let px = c.raw_pixels();
+        drop(c);
+        px
+    }
+
+    unsafe fn render_qcard(mode: CardMode, pct: i32) -> (Vec<u32>, i32, i32) {
+        let scale = 1.5f32;
+        let (wl, hl) = super::qcards::card_logical_size(mode);
+        let (w, h) = ((wl as f32 * scale).round() as i32, (hl as f32 * scale).round() as i32);
+        let screen = GetDC(null_mut());
+        let mut c = glass::Canvas::new(screen, w, h).expect("qcard preview canvas");
+        ReleaseDC(null_mut(), screen);
+        draw::fill(c.dc, rc(0, 0, w, h), 0x0034_6888);
+        c.snapshot();
+        super::qcards::paint_card_content(c.dc, w, h, scale, mode, pct, style::pal().accent, 0);
+        c.matte(glass::panel_glass_alpha());
+        let px = c.raw_pixels();
+        drop(c);
+        (px, w, h)
+    }
+
+    #[test]
+    fn capture_pre_pgo_design_previews() {
+        let Some(dir) = std::env::var_os("WINRUST_K89C_SHOT_DIR").map(PathBuf::from) else { return };
+        unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
+            set_en_preview_labels(true);
+            QUICK_STATUS.with_borrow_mut(|q| *q = ("Pang O-Guy 2.4".to_string(), 85, 78));
+            refresh_quick_radio_on();
+            QUICK_RADIO_ON.with_borrow_mut(|v| {
+                *v = vec![
+                    (QuickItem::Bluetooth, true),
+                    (QuickItem::Airplane, false),
+                    (QuickItem::NightLight, true),
+                    (QuickItem::EnergySaver, false),
+                    (QuickItem::Hotspot, false),
+                ];
+            });
+            *FEATURE_ON_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = Some(vec![true, false, true, false, false, true, true, false]);
+
+            // --- Shot 1: default 6 vs custom 9 (with Bluetooth, Airplane, Night light added) on Settings root ---
+            let default_slots = QUICK_ITEMS.to_vec();
+            *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = default_slots.clone();
+            let (left_px, ..) = render_settings_pane(View::Settings, 0, Hit::None);
+            let custom9 = vec![
+                QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen,
+                QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard,
+                QuickItem::Bluetooth, QuickItem::Airplane, QuickItem::NightLight,
+            ];
+            *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = custom9.clone();
+            let (right_px, ..) = render_settings_pane(View::Settings, 0, Hit::None);
+            *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = default_slots.clone();
+
+            let (pw, ph) = (486i32, 1080i32);
+            let (w1, h1) = (30 + pw + 40 + pw + 30, 30 + 44 + 16 + ph + 28);
+            let mut s1 = wallpaper(w1, h1);
+            over_premul(&mut s1, w1, h1, &left_px, pw, ph, 30, 90);
+            over_premul(&mut s1, w1, h1, &right_px, pw, ph, 30 + pw + 40, 90);
+            let l1 = label_strip("A) Default 6 quick actions (default)", w1 / 2 - 20, 44, 0x0028_1810, 0x00FF_FFFF, 21, 600);
+            let r1 = label_strip("B) Custom: + Bluetooth, Airplane, Night light", pw + 40, 44, 0x0028_1810, 0x00FF_FFFF, 21, 600);
+            over_premul(&mut s1, w1, h1, &l1, w1 / 2 - 20, 44, 30, 32);
+            over_premul(&mut s1, w1, h1, &r1, pw + 40, 44, 30 + pw + 40, 32);
+            write_bmp_opaque(&dir, "01-quick-grid-default-vs-custom", w1, h1, &s1);
+
+            // --- Shot 2: Quick actions editor (grid rows on left, Add-a-button pool on right) ---
+            *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = default_slots.clone();
+            let (qa_left, ..) = render_settings_pane(View::QuickActions, 0, Hit::None);
+            let plan = quick_editor_plan(&default_slots);
+            let target_scroll = ((HEADER_L + plan.sec_b_cap_top + 8) as f32 * 1.5).round() as i32;
+            let (qa_right, items_r, meta_r) = render_settings_pane(View::QuickActions, target_scroll, Hit::QuickPoolAdd(plan.add_rows.first().map(|x| x.0).unwrap_or(0)));
+            for &(r, h_hit) in &items_r {
+                if matches!(h_hit, Hit::QuickPoolAdd(_) | Hit::QuickReset) {
+                    assert!(r.top >= meta_r.body_top && r.bottom <= meta_r.body_bottom, "pool row + Reset must be visible in preview: {h_hit:?}");
+                }
+            }
+            let mut s2 = wallpaper(w1, h1);
+            over_premul(&mut s2, w1, h1, &qa_left, pw, ph, 30, 90);
+            over_premul(&mut s2, w1, h1, &qa_right, pw, ph, 30 + pw + 40, 90);
+            let l2 = label_strip("Editor: buttons on the grid (tap to remove)", w1 / 2 - 20, 44, 0x0028_1810, 0x00FF_FFFF, 20, 600);
+            let r2 = label_strip("Add a button: Bluetooth & topbar Quick set", pw + 40, 44, 0x0028_1810, 0x00FF_FFFF, 21, 600);
+            over_premul(&mut s2, w1, h1, &l2, w1 / 2 - 20, 44, 30, 32);
+            over_premul(&mut s2, w1, h1, &r2, pw + 40, 44, 30 + pw + 40, 32);
+            write_bmp_opaque(&dir, "02-quick-actions-editor", w1, h1, &s2);
+
+            // --- Shot 3: WinRust switches page (View::Features) + bell ON vs OFF bar right cluster ---
+            let (feat_px, ..) = render_settings_pane(View::Features, 0, Hit::Feature(FeatureToggle::QuickCharmPane));
+            let side_w = 700i32;
+            let (w3, h3) = (30 + pw + 40 + side_w + 30, h1);
+            let mut s3 = wallpaper(w3, h3);
+            over_premul(&mut s3, w3, h3, &feat_px, pw, ph, 30, 90);
+            let l3 = label_strip("Settings charm -> Bar switches (touch toggles)", w1 / 2 - 20, 44, 0x0028_1810, 0x00FF_FFFF, 22, 600);
+            let r3 = label_strip("Bell icon switch on the real topbar cluster", side_w, 44, 0x0028_1810, 0x00FF_FFFF, 22, 600);
+            over_premul(&mut s3, w3, h3, &l3, w1 / 2 - 20, 44, 30, 32);
+            over_premul(&mut s3, w3, h3, &r3, side_w, 44, 30 + pw + 40, 32);
+
+            // Render two illustrative topbar right clusters using real paint_notes + real bell_cell positions.
+            for (idx, shown) in [true, false].into_iter().enumerate() {
+                let bw = side_w - 20;
+                let bh = 92i32;
+                let screen = GetDC(null_mut());
+                let mut c = glass::Canvas::new(screen, bw, bh).expect("bar strip canvas");
+                ReleaseDC(null_mut(), screen);
+                draw::fill(c.dc, rc(0, 0, bw, bh), style::pal().bg);
+                let f_glyph = draw::font(15, 400, style::icon_face());
+                let f_small = draw::font(11, 400, style::ui_face());
+                let bar_y = 12i32;
+                let clock_left = bw - 72;
+                let notes = crate::bell_cell(clock_left, shown);
+                if shown {
+                    crate::paint_notes(c.dc, rc(notes.0, bar_y, notes.1, bar_y + 48), 0, null_mut(), f_small);
+                }
+                // power button sits immediately left of notes (with sc(4) gap), showing it slides right when bell is hidden
+                let power_left = notes.0 - crate::sc(4) - crate::sc(32);
+                draw::text(c.dc, "\u{E7E8}", rc(power_left, bar_y, power_left + crate::sc(32), bar_y + 48), style::pal().text, f_glyph, DT_CENTER);
+                draw::text(c.dc, "WiFi  Vol", rc(power_left - 112, bar_y, power_left - 8, bar_y + 48), style::pal().dim, f_small, DT_RIGHT | DT_VCENTER);
+                draw::text(c.dc, "12:34", rc(clock_left, bar_y, clock_left + 62, bar_y + 48), style::pal().text, f_small, DT_CENTER);
+                GdiFlush();
+                c.matte(255);
+                let px = c.raw_pixels();
+                drop(c);
+                DeleteObject(f_glyph as _);
+                DeleteObject(f_small as _);
+                over_premul(&mut s3, w3, h3, &px, bw, bh, 30 + pw + 40 + 10, 130 + idx as i32 * 200);
+                let cap = if shown { "Bell ON (default): bell beside clock, power to its left" } else { "Bell OFF: bell slot collapses to 0 px, power moves next to clock" };
+                let lc = label_strip(cap, side_w - 20, 40, 0x0028_1810, 0x00E0_E0_E0, 19, 500);
+                over_premul(&mut s3, w3, h3, &lc, side_w - 20, 40, 30 + pw + 40 + 10, 95 + idx as i32 * 200);
+            }
+            // Explanation card under bell strips
+            let note_lines = [
+                "How to reach these switches:",
+                "1) Touch: Settings charm > 'Bar switches' link under the quick grid.",
+                "2) Mouse: right-click bar -> Gear menu -> Buttons on the bar",
+                "    (Notification bell, Quick access opens Charm Settings pane).",
+                "Kit 77 warm Explorer shell also in Gear -> Windows and monitors.",
+                "Every default matches today's behavior until you switch it.",
+            ];
+            for (i, line) in note_lines.iter().enumerate() {
+                let ls = label_strip(line, side_w - 24, 38, 0x0028_1810, 0x00F0_F0_F0, 19, 400);
+                over_premul(&mut s3, w3, h3, &ls, side_w - 24, 38, 30 + pw + 40 + 10, 540 + i as i32 * 42);
+            }
+            write_bmp_opaque(&dir, "03-winrust-switches-and-bell", w3, h3, &s3);
+
+            // --- Shot 4: Unified pane tints — Settings root, Search pane, Volume/Power cards over ONE wallpaper ---
+            let set_px = render_settings_pane(View::Settings, 0, Hit::None).0;
+            let sea_px = render_search_pane();
+            let sw = (draw::PANE_W as f32 * (draw::sc(100) as f32 / 100.0).max(1.0)).round() as i32;
+            let (v_px, vw, vh) = render_qcard(CardMode::Volume, 78);
+            let (p_px, pw2, ph2) = render_qcard(CardMode::Power, 0);
+            let right_col_w = vw.max(pw2);
+            let (w4, h4) = (30 + 486 + 40 + sw.max(486) + 40 + right_col_w + 30, 30 + 56 + 14 + 44 + 1080 + 30);
+            let mut s4 = wallpaper(w4, h4);
+            over_premul(&mut s4, w4, h4, &set_px, 486, 1080, 30, 130);
+            let sx = 30 + 486 + 40;
+            over_premul(&mut s4, w4, h4, &sea_px, sw, (720.0f32 * (draw::sc(100) as f32 / 100.0).max(1.0)).round() as i32, sx, 130);
+            let rx = sx + sw.max(486) + 40;
+            over_premul(&mut s4, w4, h4, &v_px, vw, vh, rx, 210);
+            over_premul(&mut s4, w4, h4, &p_px, pw2, ph2, rx, 210 + vh + 30);
+
+            let bar_ref = label_strip("Charm Bar tint reference: pal().bg glass with panel_glass_alpha()  (Settings, Search, Cards now match this exact glass)", w4 - 60, 44, style::pal().bg, 0x00FF_FFFF, 20, 600);
+            over_premul(&mut s4, w4, h4, &bar_ref, w4 - 60, 44, 30, 30);
+            for (txt, lx, lw) in [
+                ("Settings charm (now pal().bg)", 30, 486),
+                ("Search charm (now pal().bg, was Start purple)", sx, sw.max(486)),
+                ("Cards (pal().bg)", rx, right_col_w),
+            ] {
+                let ls = label_strip(txt, lw.max(240), 40, 0x0028_1810, 0x00F5_F5_F5, 20, 600);
+                over_premul(&mut s4, w4, h4, &ls, lw.max(240), 40, lx, 82);
+            }
+            write_bmp_opaque(&dir, "04-unified-pane-tints", w4, h4, &s4);
+
+            *FEATURE_ON_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
+            set_en_preview_labels(false);
+        }
     }
 }

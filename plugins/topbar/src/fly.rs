@@ -1717,35 +1717,27 @@ unsafe fn wifi_radio_wlan(on: bool) {
     });
 }
 
-unsafe fn run_act(a: Act, rect: RECT, x: i32) {
-    if start::item_launching() {
-        return; // the short 8.1 launch owns the screen until the app is started
-    }
-    match a {
-        Act::VolSlide | Act::BrightSlide => {
-            DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
-            SetCapture(FH.get());
-            slide(a, x, rect);
-        }
-        Act::WifiMore => toggle(Kind::Wifi),
-        Act::WifiSwitch => wifi_radio(!charm_wifi_on()),
-        Act::Tile(i) => match i {
-            0 => wifi_radio(!charm_wifi_on()),
+/// Shared topbar Quick tile executor (used by both the topbar Quick flyout and the Charm Settings quick grid).
+/// Runtime only (toggles radios, launches Settings pages / DisplaySwitch, shows menu) — never called from unit tests.
+/// Returns true when the host flyout/pane should close afterwards (live captions, DisplaySwitch, fallback Settings pages).
+pub(crate) unsafe fn run_quick_tile(i: u8) -> bool {
+    match i {
+            0 => { wifi_radio(!charm_wifi_on()); false },
             5 => {
-                close();
                 keys(&[VK_LWIN, VK_CONTROL, b'L' as u16]); // live captions
+                true
             }
             1 => match crate::quick::bluetooth() {
-                Some(on) => crate::quick::set(false, !on),
+                Some(on) => { crate::quick::set(false, !on); false },
                 None => {
                     // no answer from the radio list (still reading, or Windows hides it from us): do not sit silent, show Windows' page
                     crate::quick::refresh();
                     NOTE.set(t!("Нет данных о Bluetooth, открываю параметры", "No Bluetooth state, opening Settings", ja: "Bluetooth の状態を取得できません。設定を開きます", pt: "Sem estado do Bluetooth, abrindo as Configurações", zh: "无法获取蓝牙状态，正在打开设置").into());
                     open(&wide("ms-settings:bluetooth"));
-                    close();
+                    true
                 }
             },
-            2 => crate::quick::set(true, !crate::quick::airplane().unwrap_or(false)),
+            2 => { crate::quick::set(true, !crate::quick::airplane().unwrap_or(false)); false },
             3 => {
                 let mut pt: POINT = zeroed();
                 GetCursorPos(&mut pt);
@@ -1763,28 +1755,50 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     2 => crate::quick::set_keys(false, !sticky),
                     _ => crate::quick::set_keys(true, !filter),
                 });
+                false
             }
-            4 => crate::quick::set_energy_saver(!crate::quick::energy_saver()),
+            4 => { crate::quick::set_energy_saver(!crate::quick::energy_saver()); false },
             6 => match crate::quick::hotspot() {
-                Some(on) => crate::quick::set_hotspot(!on),
+                Some(on) => { crate::quick::set_hotspot(!on); false },
                 None => {
                     NOTE.set(t!("Нет подключения к интернету для раздачи, открываю параметры", "No internet connection to share, opening Settings", ja: "共有できるインターネット接続がありません。設定を開きます", pt: "Sem conexão com a internet para compartilhar, abrindo as Configurações", zh: "没有可共享的互联网连接，正在打开设置").into());
                     open(&wide("ms-settings:network-mobilehotspot"));
-                    close();
+                    true
                 }
             },
             7 => {
-                if !crate::quick::set_night_light(!crate::quick::night_light().unwrap_or(false)) {
+                if crate::quick::set_night_light(!crate::quick::night_light().unwrap_or(false)) {
+                    false
+                } else {
                     open(&wide("ms-settings:nightlight")); // no state of its own yet (never set up) or an unknown layout
-                    close();
+                    true
                 }
             }
             8 => {
-                close();
                 let _ = std::process::Command::new("DisplaySwitch.exe").spawn(); // Win+P's own panel; it needs no Explorer
+                true
             }
-            _ => {}
-        },
+            _ => false,
+    }
+}
+
+unsafe fn run_act(a: Act, rect: RECT, x: i32) {
+    if start::item_launching() {
+        return; // the short 8.1 launch owns the screen until the app is started
+    }
+    match a {
+        Act::VolSlide | Act::BrightSlide => {
+            DRAG.set(if a == Act::VolSlide { 1 } else { 2 });
+            SetCapture(FH.get());
+            slide(a, x, rect);
+        }
+        Act::WifiMore => toggle(Kind::Wifi),
+        Act::WifiSwitch => wifi_radio(!charm_wifi_on()),
+        Act::Tile(i) => {
+            if run_quick_tile(i) {
+                close();
+            }
+        }
         Act::Media(j) => {
             if crate::quick::MEDIA.lock().unwrap().is_some() {
                 crate::quick::media(j);

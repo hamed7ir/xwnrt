@@ -154,24 +154,9 @@ pub unsafe fn glass_on(h: HWND, rest: RECT) -> bool {
     own
 }
 
-/// Like `glass_on`, with an explicit tint COLORREF (for the accent-tinted Settings/Personalize glass pane).
-pub unsafe fn glass_on_tinted(h: HWND, rest: RECT, tint: u32) -> bool {
-    let _part = glass::scope(glass::Part::Panels);
-    let own = if glass::per_pixel_now() {
-        glass::per_pixel(h, true);
-        glass::apply(h, tint);
-        false
-    } else {
-        glass::popup(h, tint)
-    };
-    winrust_common::backdrop::forget(h);
-    glass::live_pin(h, rest);
-    own
-}
-
 /// The same for a pane with a real control (the search box): solid under Windows' blur kinds (DWM would blend the box
 /// per pixel, glass.rs), WinRust's own blur otherwise (true). Not on screen yet (the live blur's capture).
-#[allow(dead_code)] // kept for panes with native controls; glass Search uses glass_on_tinted for accent glass
+#[allow(dead_code)] // kept for panes with native controls that need solid-under-DWM-blur glass
 pub unsafe fn glass_controls(h: HWND, rest: RECT) -> bool {
     let _part = glass::scope(glass::Part::Panels);
     let look = glass::window_look(h, style::pal().bg, true);

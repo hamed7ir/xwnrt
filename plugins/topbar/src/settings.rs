@@ -214,6 +214,8 @@ pub(crate) unsafe fn buttons_page() {
         fly::MItem::new(t!("Широкое поле поиска", "Wide search field", ja: "幅の広い検索ボックス", pt: "Campo de pesquisa largo", zh: "宽搜索框")).on(crate::opt(Opt::SearchPill) != 0),
         // winrust-rt: which search the Search button opens
         fly::MItem::new(t!("Кнопка поиска открывает панель Charm", "Search button opens the Charm search pane", ja: "検索ボタンで Charm の検索ペインを開く", pt: "O botão de pesquisa abre o painel do Charm", zh: "搜索按钮打开 Charm 搜索窗格")).on(crate::opt(Opt::SearchCharm) != 0),
+        fly::MItem::new(t!("Колокольчик уведомлений", "Notification bell beside the clock", ja: "時計の横の通知ベル", pt: "Sino de notificações", zh: "时钟旁的通知铃铛")).on(crate::opt(Opt::NoBell) == 0),
+        fly::MItem::new(t!("Быстрые настройки открывают панель Параметры", "Quick access opens the Charm Settings pane", ja: "クイック設定で Charm 設定を開く", pt: "Acesso rápido abre Definições", zh: "快速访问打开设置超级按钮面板")).hint(t!("Выкл: исходный всплывающий блок", "Off: original Quick settings flyout", ja: "オフ: 元のクイック設定", pt: "Desl.: painel original", zh: "关闭: 原快捷设置弹窗")).on(crate::opt(Opt::QuickCharmSettings) != 0),
     ];
     gear_page("\u{E8A9}", t!("Кнопки на панели", "Buttons on the bar", ja: "バーのボタン", pt: "Botões na barra", zh: "任务栏按钮"), t!("Где они стоят и какие видны", "Where they sit and which are shown", ja: "ボタンの位置と表示するもの", pt: "Onde ficam e quais aparecem", zh: "按钮的位置以及显示哪些"), items, |i| {
         match i {
@@ -229,6 +231,8 @@ pub(crate) unsafe fn buttons_page() {
             14 => toggle(Opt::NoGear),
             15 => toggle(Opt::SearchPill),
             16 => toggle(Opt::SearchCharm),
+            17 => toggle(Opt::NoBell),
+            18 => toggle(Opt::QuickCharmSettings),
             _ => return style_menu(),
         }
         relook(true);
@@ -353,6 +357,7 @@ pub(crate) unsafe fn windows_page() {
         fly::MItem::new(t!("Рабочий стол Windows и быстрый запуск Store (после входа)", "Windows desktop and faster Store apps (next sign-in)", ja: "Windows デスクトップと Store の高速起動 (次回サインイン)", pt: "Área de trabalho do Windows e apps Store mais rápidos (próxima entrada)", zh: "Windows 桌面和更快的应用商店启动（下次登录）")).on(st::native_desktop()),
         fly::MItem::new("Use Windows Task View for the Task View button").on(crate::opt(Opt::StockTaskView) != 0),
         fly::MItem::new("Use Windows Alt+Tab").on(crate::opt(Opt::StockAltTab) != 0),
+        fly::MItem::new(t!("Тёплая оболочка Explorer (Kit 77)", "Kit 77 warm Explorer shell", ja: "Kit 77 warm Explorer シェル", pt: "Shell Explorer quente Kit 77", zh: "Kit 77 热驻留 Explorer 外壳")).hint(t!("Выкл = прежняя оболочка (со след. входа)", "Off reverts to original shell (next sign-in)", ja: "オフで元に戻す (次回サインイン)", pt: "Desl. reverte (próximo início)", zh: "关闭恢复原外壳 (下次登录)")).on(st::warm_shell()),
     ];
     gear_page("\u{E7F4}", t!("Окна и мониторы", "Windows and monitors", ja: "ウィンドウとモニター", pt: "Janelas e monitores", zh: "窗口与显示器"), t!("Как ведут себя окна", "How windows behave", ja: "ウィンドウの動作", pt: "Como as janelas se comportam", zh: "窗口的行为"), items, |i| {
         match i {
@@ -372,6 +377,7 @@ pub(crate) unsafe fn windows_page() {
             15 => st::set_native_desktop(!st::native_desktop()),
             16 => toggle(Opt::StockTaskView),
             17 => toggle(Opt::StockAltTab),
+            18 => st::set_warm_shell(!st::warm_shell()),
             _ => return style_menu(),
         }
         windows_page();

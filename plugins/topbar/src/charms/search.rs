@@ -1,7 +1,7 @@
 //! winrust-rt: the search charm: a pane on the right with a search box; WinRust's search answers (every drive's index,
 //! asked on a worker thread so a slow drive never stops the pane), apps first, then files. Enter or a tap opens.
 use super::{draw::{self, rc, sc}, gicons, settings};
-use crate::{fly::start81, winaccent};
+use crate::fly::start81;
 use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -373,12 +373,14 @@ fn magnifier_btn_rect() -> RECT {
     rc(b.right - sc(30), b.top, b.right, b.bottom)
 }
 
-fn field_bg_for(accent: u32) -> u32 {
-    winaccent::dark_accent_surface(accent, 0.26)
+fn field_bg_for(_accent: u32) -> u32 {
+    // Slightly deeper shade of the Charm Bar background tint so the search field reads as a recess, never a different hue.
+    style::mix(style::pal().bg, 0, 0.25)
 }
 
-fn pane_tint_for(accent: u32) -> u32 {
-    winaccent::dark_accent_surface(accent, 0.34)
+/// Charm Bar tint: all panes follow `pal().bg` (kept param name-free so old callers pass their accent harmlessly).
+fn pane_tint_for(_accent: u32) -> u32 {
+    style::pal().bg
 }
 
 pub unsafe fn open() {
@@ -419,7 +421,7 @@ pub unsafe fn open() {
     KillTimer(wnd, T_SCROLL);
     stop_wheel_chase(wnd);
     let accent = start81::person_snapshot().accent;
-    let own = draw::glass_on_tinted(wnd, rest, pane_tint_for(accent));
+    let own = draw::glass_on(wnd, rest);
     let old = with(|s| {
         (s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.raw, s.results, s.sel, s.hot, s.scroll, s.content_h, s.down, s.refocus) = (true, Some(Instant::now()), true, own, rest, 0, Vec::new(), Vec::new(), 0, -1, 0, 0, None, 0);
         s.scroll_target = 0;
@@ -525,7 +527,7 @@ unsafe fn launch(i: i32) {
 
 /// Draws the scope dropdown options (opaque dark accent surface so rows underneath never bleed through; never white).
 unsafe fn paint_scope_options(dc: HDC, g: *mut GpGraphics, accent: u32, scope: SearchScope, scope_hot: i32) {
-    let bg = winaccent::dark_accent_surface(accent, 0.42);
+    let bg = style::pal().bg;
     let last = scope_option_rect(SCOPES.len() - 1);
     draw::round(dc, rc(scope_option_rect(0).left - sc(2), scope_option_rect(0).top - sc(2), last.right + sc(2), last.bottom + sc(2)), bg, sc(4));
     let f = draw::font(13, 400, style::ui_face());
@@ -650,7 +652,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
         (s.own, s.rest, s.fade, s.results.clone(), s.sel, s.hot, s.scroll, start81::person_snapshot().accent, s.scope, s.scope_open, s.scope_hot)
     });
     let tint = pane_tint_for(accent);
-    let alpha = glass::panel_glass_alpha().max(150);
+    let alpha = glass::panel_glass_alpha();
     let mut canvas = if glass::is_per_pixel(h) { glass::Canvas::new(wdc, w, ht) } else { None };
     let (dc, bmp) = match &canvas {
         Some(c) => (c.dc, null_mut()),
@@ -662,7 +664,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
         return;
     }
     let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp as _) };
-    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, tint, false);
+    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, tint, style::style().light());
     if !blurred {
         draw::fill(dc, rc(0, 0, w, ht), tint);
     }
@@ -685,10 +687,10 @@ unsafe fn paint(h: HWND, wdc: HDC) {
         let (name, sub) = labels(r);
         (Some(icons[i]), name, sub)
     }).collect();
-    paint_search_body_into(dc, w, ht, accent, scope, scope_open, scope_hot, &rows, sel, hot, scroll);
+    paint_search_body_into(dc, w, ht, style::pal().accent, scope, scope_open, scope_hot, &rows, sel, hot, scroll);
     match canvas.as_mut() {
         Some(c) => {
-            c.matte_tinted(alpha, tint, 0, alpha);
+            c.matte(alpha);
             glass::present(wdc, c, fade);
         }
         None => {

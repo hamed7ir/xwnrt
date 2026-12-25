@@ -11,7 +11,6 @@ use super::{
     gicons,
     settings,
 };
-use crate::winaccent;
 use std::{cell::RefCell, ptr::{null, null_mut}, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
@@ -252,8 +251,8 @@ pub(crate) unsafe fn owns(target: HWND) -> bool {
     open && !w.is_null() && (target == w || GetWindow(GetAncestor(target, GA_ROOT), GW_OWNER) == w)
 }
 
-fn body_tint_for(accent: u32) -> u32 {
-    winaccent::dark_accent_surface(accent, 0.42)
+fn body_tint_for(_accent: u32) -> u32 {
+    style::pal().bg
 }
 
 unsafe fn paint_window(h: HWND, wdc: HDC) {
@@ -263,7 +262,7 @@ unsafe fn paint_window(h: HWND, wdc: HDC) {
     let mut cr = rc(0, 0, 0, 0);
     GetClientRect(h, &mut cr);
     let (w, ht) = (cr.right.max(1), cr.bottom.max(1));
-    let alpha = glass::panel_glass_alpha().max(228);
+    let alpha = glass::panel_glass_alpha();
     let scale = scale_now();
 
     let mut canvas = if glass::is_per_pixel(h) { glass::Canvas::new(wdc, w, ht) } else { None };
@@ -277,17 +276,17 @@ unsafe fn paint_window(h: HWND, wdc: HDC) {
         return;
     }
     let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp as _) };
-    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, body_tint, false);
+    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, body_tint, style::style().light());
     if !blurred {
         draw::fill(dc, rc(0, 0, w, ht), body_tint);
     }
     if let Some(c) = canvas.as_mut() {
         c.snapshot();
     }
-    paint_card_content(dc, w, ht, scale, mode, pct, accent, hot);
+    paint_card_content(dc, w, ht, scale, mode, pct, style::pal().accent, hot);
     match canvas.as_mut() {
         Some(c) => {
-            c.matte_tinted(alpha, body_tint, 0, alpha);
+            c.matte(alpha);
             glass::present(wdc, c, 255);
         }
         None => {
@@ -347,7 +346,7 @@ pub(crate) unsafe fn toggle_for(mode: CardMode, anchor_cell_screen: RECT, owner:
     GetWindowRect(owner, &mut pr);
     let scale = scale_now();
     let target = card_window_rect(mode, scale, anchor_cell_screen, pr);
-    let (wnd_old, body_tint) = with(|q| (q.wnd as HWND, body_tint_for(accent)));
+    let wnd_old = with(|q| q.wnd as HWND);
     let wnd = if wnd_old.is_null() {
         let w = draw::new_window(CLS, false);
         with(|q| q.wnd = w as isize);
@@ -362,7 +361,7 @@ pub(crate) unsafe fn toggle_for(mode: CardMode, anchor_cell_screen: RECT, owner:
     // Own the card by the Settings pane (owner relationship survives Hide and satisfies GW_OWNER outside-click walks).
     SetWindowLongPtrW(wnd, GWLP_HWNDPARENT, owner as isize);
     SetWindowPos(wnd, HWND_TOPMOST, target.left, target.top, target.right - target.left, target.bottom - target.top, SWP_NOACTIVATE);
-    let own = draw::glass_on_tinted(wnd, target, body_tint);
+    let own = draw::glass_on(wnd, target);
 
     let pct = match mode {
         CardMode::Volume => {
@@ -654,7 +653,7 @@ mod tests {
             let shot_dir = std::env::var_os("WINRUST_CHARMS_SHOT_DIR").map(std::path::PathBuf::from);
             let scale = 1.5f32;
             let accent = 0x00B4_1746;
-            let tint = body_tint_for(accent);
+            let tint = body_tint_for(accent); // pal().bg (Charm Bar tint)
             for (mode, pct, label) in [
                 (CardMode::Volume, 75i32, "volume_slider_card"),
                 (CardMode::Brightness, 62i32, "screen_brightness_card"),
@@ -668,7 +667,7 @@ mod tests {
                     draw::fill(c.dc, rc(0, 0, w, h), tint);
                     c.snapshot();
                     paint_card_content(c.dc, w, h, scale, mode, pct, accent, 1);
-                    c.matte_tinted(205, tint, 0, 205);
+                    c.matte(glass::panel_glass_alpha());
                     let px = c.raw_pixels();
                     let mut white_controls = 0usize;
                     for &p in &px {

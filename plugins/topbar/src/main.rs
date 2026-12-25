@@ -243,8 +243,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab, SearchCharm }
-pub(crate) const OPTS: [(Opt, &str); 14] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab, SearchCharm, NoBell, QuickCharmSettings }
+pub(crate) const OPTS: [(Opt, &str); 16] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -259,6 +259,8 @@ pub(crate) const OPTS: [(Opt, &str); 14] = [
     (Opt::StockTaskView, "topbar-stock-taskview.txt"),
     (Opt::StockAltTab, "topbar-stock-alttab.txt"),
     (Opt::SearchCharm, "topbar-search-charm.txt"), // winrust-rt: the Search button opens the Charm search pane
+    (Opt::NoBell, "topbar-no-bell.txt"), // winrust-rt: hides the notification bell beside the clock (default 0 = bell shown)
+    (Opt::QuickCharmSettings, "topbar-quick-charm-settings.txt"), // winrust-rt: quick access opens the Charm Settings pane (default 0 = Quick flyout)
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -2014,6 +2016,9 @@ fn notification_caption(count: usize) -> Option<String> {
 /// The notification bell beside the clock: outline-only for the empty state, solid with an unread-number badge otherwise.
 /// Drawing it avoids substituting an unrelated message glyph on Windows versions whose MDL2 glyph set differs.
 unsafe fn paint_notes(dc: HDC, rc: RECT, hot: i32, _f_glyph: HFONT, f_small: HFONT) {
+    if opt(Opt::NoBell) != 0 {
+        return;
+    }
     glow(dc, NOTES, hot == NOTES || charms::open_pane() == Some(charms::Pane::Action), rc, pal().bg, pal().hover, sc(8));
     let count = notif::count();
     let caption = notification_caption(count);
@@ -2234,10 +2239,15 @@ fn drag_slot(axis: i32, x0: i32, bw: i32, gap: i32, count: i32, apps_left: i32, 
     Some(((axis - x0 + gap / 2) / (bw + gap) - lead).clamp(1, count - 1))
 }
 
+/// Notification bell slot left of the clock; when hidden its width is 0 (touching the clock, so `hit` never sees it).
+fn bell_cell(clock_left: i32, shown: bool) -> (i32, i32) {
+    if shown { (clock_left - sc(4) - sc(32), clock_left - sc(4)) } else { (clock_left, clock_left) }
+}
+
 fn layout(w: i32) -> Layout {
     let gap = sc(4);
     let clock = (w - sc(6) - clock_w(), w - sc(6));
-    let notes = (clock.0 - sc(4) - sc(32), clock.0 - sc(4));
+    let notes = bell_cell(clock.0, opt(Opt::NoBell) == 0);
     let power = (notes.0 - sc(4) - sc(32) * power_keys().len() as i32, notes.0 - sc(4));
     let sys = (power.0 - sc(4) - sys_w(), power.0 - sc(4));
     let wid = (sys.0 - widgets::width(), sys.0);
@@ -2294,7 +2304,7 @@ unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
     if x >= l.clock.0 {
         return CLOCK;
     }
-    if x >= l.notes.0 {
+    if opt(Opt::NoBell) == 0 && x >= l.notes.0 {
         return NOTES;
     }
     if x >= l.power.0 {
@@ -2988,7 +2998,7 @@ unsafe fn paint_vert(dc: HDC, cr: RECT, fonts: [HFONT; 4]) {
     paint_notes(dc, cell(l.notes.0, l.notes.1 - l.notes.0), hot, f_glyph, f_small);
     glow(dc, LANG, hot == LANG, cell(l.sys.0, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = cell(l.sys.0 + sc(SYS_LANG + 2), l.sys.1 - l.sys.0 - sc(SYS_LANG + 2));
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
+    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick) || (opt(Opt::QuickCharmSettings) != 0 && charms::open_pane() == Some(charms::Pane::Settings))), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
     }
@@ -3238,7 +3248,7 @@ unsafe fn paint(hwnd: HWND) {
     let tb = RECT { left: l.sys.0, top, right: l.sys.1, bottom: bot };
     glow(dc, LANG, hot == LANG, cell(tb.left, sc(SYS_LANG)), pal().bg, pal().hover, sc(8));
     let grp = RECT { left: tb.left + sc(SYS_LANG + 2), top, right: tb.right, bottom: bot };
-    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick)), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
+    let (tg, pg) = (hv(SYS_GRP, matches!(hot, WIFI_I | VOL_I | BAT_I) || fly::is_open(fly::Kind::Quick) || (opt(Opt::QuickCharmSettings) != 0 && charms::open_pane() == Some(charms::Pane::Settings))), press_t(WIFI_I).max(press_t(VOL_I)).max(press_t(BAT_I)));
     if tg > 0.01 || pg > 0.0 {
         fill(dc, grp, mix(mix(pal().bg, pal().hover, tg), pal().accent, 0.5 * pg), sc(8));
     }
@@ -4197,7 +4207,9 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
+        WIFI_I if left && opt(Opt::QuickCharmSettings) != 0 => charms::open(charms::Pane::Settings),
         WIFI_I => fly::toggle_click(if left { fly::Kind::Quick } else { fly::Kind::Wifi }), // right click: the network list
+        VOL_I | BAT_I if opt(Opt::QuickCharmSettings) != 0 => charms::open(charms::Pane::Settings),
         VOL_I | BAT_I => fly::toggle_click(fly::Kind::Quick),
         CLOCK if left => fly::toggle_click(fly::Kind::Cal),
         NOTES if left => charms::open(charms::Pane::Action),
@@ -4487,7 +4499,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             second::invalidate();
             let text = notif::FRESH.lock().unwrap().drain(..).map(|n| format!("{}\n{}", n.app, n.text)).collect::<Vec<_>>().join("\n\n");
             if !text.is_empty() && !fly::any_open() {
-                show_tip(text, tip_cx(&bar_layout(hwnd), NOTES));
+                show_tip(text, tip_cx(&bar_layout(hwnd), if opt(Opt::NoBell) != 0 { CLOCK } else { NOTES }));
                 SetTimer(hwnd, 6, 6000, None);
             }
         }
@@ -5211,5 +5223,17 @@ mod pin2_tests {
         assert_eq!(pin2_request(&"Q\t".encode_utf16().collect::<Vec<_>>()), None);
         assert_eq!(pin2_request(&"X\tfoo".encode_utf16().collect::<Vec<_>>()), None);
         assert_eq!(pin2_request(&[]), None);
+    }
+}
+
+#[cfg(test)]
+mod bell_option_tests {
+    #[test]
+    fn bell_cell_never_overlaps_clock_or_power_when_hidden() {
+        let shown = super::bell_cell(1000, true);
+        let hidden = super::bell_cell(1000, false);
+        assert!(shown.1 - shown.0 > 0 && shown.1 < 1000, "shown bell sits left of clock with gap");
+        assert_eq!(hidden, (1000, 1000), "hidden bell has zero width at clock left edge");
+        // hit() checks `x >= l.clock.0` before `l.notes.0`, so with notes.0 == clock.0 the bell is unreachable.
     }
 }
