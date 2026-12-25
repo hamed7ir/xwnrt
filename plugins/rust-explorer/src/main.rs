@@ -3380,7 +3380,6 @@ fn main() {
 }
 
 
-#[cfg(test)]
 /// Length of `u` without a trailing lone high surrogate (truncation cut an emoji/CJK surrogate pair in half).
 fn utf16_prefix_len(u: &[u16]) -> usize {
     match u.last() {
@@ -3389,6 +3388,7 @@ fn utf16_prefix_len(u: &[u16]) -> usize {
     }
 }
 
+#[cfg(test)]
 mod tests {
     #[test]
     fn lv_item_text_never_splits_a_surrogate_pair() {
