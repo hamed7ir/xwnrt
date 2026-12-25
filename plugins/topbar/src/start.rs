@@ -1089,14 +1089,19 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
                 TileSize::Medium | TileSize::Wide => sc(32),
                 TileSize::Large => sc(48),
             };
-            let label = size != TileSize::Small;
-            let iy = if label { rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8) } else { (rc.top + rc.bottom - ipx) / 2 };
+            let iy = rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8);
             icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
-            if label {
-                let reserve = super::livetile::badge_reserve(dc, rc, &look, size); // the name stops before the badge
-                SelectObject(dc, f.small);
-                text(dc, &app.0, RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6) - reserve, bottom: rc.bottom - sc(6) }, ink, DT_LEFT);
+        }
+        if size != TileSize::Small && crate::opt(crate::Opt::TileNames) != 0 {
+            // App name overlaid on top of the bottom-left of the logo / icon art (switchable in Settings and Tiles pane).
+            let reserve = super::livetile::badge_reserve(dc, rc, &look, size); // the name stops before the badge
+            SelectObject(dc, f.small);
+            let lr = RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6) - reserve, bottom: rc.bottom - sc(6) };
+            if logo_drawn {
+                let sr = RECT { left: lr.left + sc(1), top: lr.top + sc(1), right: lr.right + sc(1), bottom: lr.bottom + sc(1) };
+                text(dc, &app.0, sr, 0x0014_1414, DT_LEFT); // soft drop shadow so the name reads over bright logo art
             }
+            text(dc, &app.0, lr, ink, DT_LEFT);
         }
     }
     super::livetile::badge(dc, f, rc, &look, size, base, ink, faced);

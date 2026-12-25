@@ -105,6 +105,7 @@ enum Op {
     StartMenu, // winrust-rt: how Start looks (Windows 11, 10 tiles, 8.1 full screen, 7)
     StartTileGlass, // winrust-rt: see-through Start tiles (Windows 10 / 8.1 models)
     StartTileRound, // winrust-rt: rounded Start tiles (Windows 10 / 8.1 models)
+    TileNames, // winrust-rt: show app names on Start tiles (topbar-tile-names.txt, default on)
     Start81SeeThrough, // winrust-rt: 8.1 Start shows the live desktop behind the tiles
     StartLaunchAnimation, // winrust-rt: selected 8.1 tile expands and turns before the app opens
     StartLaunchMaximized, // winrust-rt: apps launched from Start open maximized, independently of the animation
@@ -179,6 +180,10 @@ fn start_tile_glass_on() -> Option<bool> {
 
 fn start_tile_round_on() -> Option<bool> {
     Some(winrust_common::style::start_tile_round())
+}
+
+fn tile_names_on() -> Option<bool> {
+    Some(topbar_flag_on("topbar-tile-names.txt", 1))
 }
 
 fn charms_on() -> Option<bool> {
@@ -999,6 +1004,7 @@ fn pages() -> Vec<Page> {
                 Row::Cycle(t!("Меню «Пуск»", "Start menu", ja: "スタート メニュー", pt: "Menu Iniciar", zh: "开始菜单").into(), start_menu_text, Op::StartMenu), // winrust-rt
                 Row::Switch(t!("Стеклянные плитки «Пуска» (Windows 10 и 8.1)", "Glass Start tiles (Windows 10 and 8.1)", ja: "ガラスのスタート タイル (Windows 10 と 8.1)", pt: "Blocos de vidro no Iniciar (Windows 10 e 8.1)", zh: "玻璃“开始”磁贴（Windows 10 和 8.1）").into(), start_tile_glass_on, Op::StartTileGlass), // winrust-rt
                 Row::Switch(t!("Скруглённые плитки «Пуска»", "Rounded Start tiles", ja: "角の丸いスタート タイル", pt: "Blocos arredondados no Iniciar", zh: "圆角“开始”磁贴").into(), start_tile_round_on, Op::StartTileRound), // winrust-rt
+                Row::Switch(t!("Названия на плитках «Пуска»", "Show app names on Start tiles", ja: "スタート タイルにアプリ名を表示", pt: "Mostrar nomes nos mosaicos do Iniciar", zh: "在“开始”磁贴上显示应用名称").into(), tile_names_on, Op::TileNames), // winrust-rt
                 Row::Switch(t!("Рабочий стол за плитками Windows 8.1", "Desktop behind Windows 8.1 tiles", ja: "Windows 8.1 タイルの背後にデスクトップ", pt: "Área de trabalho atrás dos blocos do Windows 8.1", zh: "Windows 8.1 磁贴后方显示桌面").into(), start81_see_through_on, Op::Start81SeeThrough), // winrust-rt
                 Row::Switch(t!("Анимация запуска плитки Windows 8.1", "Windows 8.1 tile launch animation", ja: "Windows 8.1 タイルの起動アニメーション", pt: "Animação de abertura do bloco do Windows 8.1", zh: "Windows 8.1 磁贴启动动画").into(), start_launch_animation_on, Op::StartLaunchAnimation),
                 Row::Switch(t!("Открывать приложения из «Пуска» развёрнутыми", "Launch Start apps maximized", ja: "スタートから起動したアプリを最大化", pt: "Abrir aplicativos do Iniciar maximizados", zh: "最大化启动“开始”菜单中的应用").into(), start_launch_maximized_on, Op::StartLaunchMaximized),
@@ -1802,6 +1808,10 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::QuickCharmPane => {
             let cur = topbar_flag_on("topbar-quick-charm-settings.txt", 1);
             set_topbar_flag("topbar-quick-charm-settings.txt", if cur { 0 } else { 1 }, 1);
+        }
+        Op::TileNames => {
+            let cur = topbar_flag_on("topbar-tile-names.txt", 1);
+            set_topbar_flag("topbar-tile-names.txt", if cur { 0 } else { 1 }, 1);
         }
         Op::SearchCharmBtn => {
             let cur = topbar_flag_on("topbar-search-charm.txt", 1);

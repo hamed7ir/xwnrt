@@ -243,8 +243,8 @@ fn appdata_file(name: &str) -> PathBuf {
 
 /// The bar's small settings: a number in a file of its own, 0 = the default. Read once, the paint code asks for them all the time.
 #[derive(Clone, Copy)]
-pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab, SearchCharm, NoBell, QuickCharmSettings }
-pub(crate) const OPTS: [(Opt, &str); 16] = [
+pub(crate) enum Opt { NoSearch, NoTaskView, NoGear, StartFirst, Keyboard, BigAltTab, HideDelay, SearchPill, FontPct, NoToasts, Touchpad, StockTaskView, StockAltTab, SearchCharm, NoBell, QuickCharmSettings, TileNames }
+pub(crate) const OPTS: [(Opt, &str); 17] = [
     (Opt::NoSearch, "topbar-no-search.txt"),
     (Opt::NoTaskView, "topbar-no-taskview.txt"),
     (Opt::NoGear, "topbar-no-gear.txt"),
@@ -261,6 +261,7 @@ pub(crate) const OPTS: [(Opt, &str); 16] = [
     (Opt::SearchCharm, "topbar-search-charm.txt"), // winrust-rt: the Search button opens the Charm search pane
     (Opt::NoBell, "topbar-no-bell.txt"), // winrust-rt: hides the notification bell beside the clock (default 0 = bell shown)
     (Opt::QuickCharmSettings, "topbar-quick-charm-settings.txt"), // winrust-rt: quick access opens the Charm Settings pane (default 1 = Charm Settings pane, 0 = Quick flyout)
+    (Opt::TileNames, "topbar-tile-names.txt"), // winrust-rt: show app names on Start tiles (default 1 = shown, 0 = hidden)
 ];
 static OPT_VALS: std::sync::OnceLock<[std::sync::atomic::AtomicU32; OPTS.len()]> = std::sync::OnceLock::new();
 
@@ -269,6 +270,7 @@ fn opt_default(o: Opt) -> u32 {
         Opt::StartFirst => 1, // Start is centered and before Search / Task View by default
         Opt::SearchCharm => 1, // winrust-rt: the Search button opens the Charm search pane by default (asked for)
         Opt::QuickCharmSettings => 1, // winrust-rt: quick access opens the Charm (8.1 quick settings) Settings pane by default
+        Opt::TileNames => 1, // winrust-rt: app names on tiles shown by default
         Opt::Keyboard | Opt::Touchpad => 2, // winrust-rt: touch keyboard and touchpad bar buttons off by default (user: off by default)
         _ => 0,
     }
@@ -293,10 +295,13 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
 /// separate process (WinRust Settings `rust-settings.exe`) can flip switches and have the running bar apply them live.
 fn reload_opts_from_disk() {
     let vals = opt_vals();
+    let mut tiles_changed = false;
     for (i, (o, f)) in OPTS.iter().enumerate() {
         let v = std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| opt_default(*o));
+        if *o as usize == Opt::TileNames as usize && vals[i].load(Relaxed) != v { tiles_changed = true; }
         vals[i].store(v, Relaxed);
     }
+    if tiles_changed { fly::invalidate_starts(); }
 }
 
 fn uses(name: &str) -> u32 {
@@ -5047,6 +5052,7 @@ mod tests {
         assert_eq!(opt_default(Opt::Keyboard), 2);
         assert_eq!(opt_default(Opt::Touchpad), 2);
         assert_eq!(opt_default(Opt::QuickCharmSettings), 1);
+        assert_eq!(opt_default(Opt::TileNames), 1);
         assert!(!power_value_shown(None));
         assert!(!power_value_shown(Some("1")));
         assert!(power_value_shown(Some("on")));

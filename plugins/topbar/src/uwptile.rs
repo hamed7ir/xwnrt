@@ -48,6 +48,94 @@ pub(crate) fn appsfolder_aumid(path: &str) -> Option<String> {
     Some(id.to_string())
 }
 
+/// Store UWP AUMID plausibility for PIDL/static candidates: non-empty `Family!App`-style id without path characters.
+pub(crate) fn plausible_uwp_aumid(id: &str) -> bool {
+    let t = id.trim();
+    !t.is_empty()
+        && t.contains('!')
+        && !t.contains(['\\', '/', ':'])
+        && !t.to_ascii_lowercase().ends_with(".lnk")
+        && !t.to_ascii_lowercase().ends_with(".exe")
+}
+
+/// AUMID from `SHGetNameFromIDList` strings on an `IShellLink` PIDL: FORPARSING (`shell:AppsFolder\...`) preferred,
+/// then PARENTRELATIVEPARSING (`Family!App`) when it looks like a Store app id.
+pub(crate) fn aumid_from_pidl_strings(for_parsing: Option<&str>, parent_rel: Option<&str>) -> Option<String> {
+    if let Some(a) = for_parsing.and_then(appsfolder_aumid) {
+        return Some(a);
+    }
+    parent_rel.and_then(|s| {
+        let t = s.trim();
+        plausible_uwp_aumid(t).then(|| t.to_string())
+    })
+}
+
+/// Canonical casing from the shell's `apps_folder()` `(name, id)` list when the candidate AUMID matches a listed app.
+pub(crate) fn match_apps_folder_aumid(aumid: &str, apps: &[(String, String)]) -> Option<String> {
+    let q = aumid.trim();
+    apps.iter().find(|(_, id)| id.eq_ignore_ascii_case(q) && plausible_uwp_aumid(id)).map(|(_, id)| id.clone())
+}
+
+/// App AUMID by exact display name (case-insensitive) in `apps_folder()`, only for real Store ids (`Family!App`).
+pub(crate) fn match_apps_folder_name(name: &str, apps: &[(String, String)]) -> Option<String> {
+    let n = name.trim();
+    if n.is_empty() {
+        return None;
+    }
+    apps.iter().find(|(nm, id)| nm.trim().eq_ignore_ascii_case(n) && plausible_uwp_aumid(id)).map(|(_, id)| id.clone())
+}
+
+/// Shortcut file stem (`C:\...\abcNotes.lnk` -> `abcNotes`), used for exact name fallback against `apps_folder()`.
+pub(crate) fn lnk_stem(path: &str) -> &str {
+    let s = path.rsplit(['\\', '/']).next().unwrap_or(path);
+    if s.len() > 4 {
+        if let Some(stem) = s.get(..s.len() - 4) {
+            if s[s.len() - 4..].eq_ignore_ascii_case(".lnk") {
+                return stem;
+            }
+        }
+    }
+    s
+}
+
+/// AUMID from the PIDL (target item ID list) of a Store `.lnk` shortcut — covers Win8/8.1-era Store shortcuts whose
+/// static `PKEY_AppUserModel_ID` is empty. Must be called on the UI/COM thread.
+pub(crate) unsafe fn lnk_aumid_pidl(lnk: &[u16]) -> Option<String> {
+    use windows::core::{Interface, PCWSTR};
+    use windows::Win32::{
+        System::Com::{CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM},
+        UI::Shell::{
+            Common::ITEMIDLIST, IShellLinkW, ShellLink, ILFree, SHGetNameFromIDList, SIGDN,
+            SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_PARENTRELATIVEPARSING,
+        },
+    };
+    unsafe fn name_of(pidl: *const ITEMIDLIST, kind: SIGDN) -> Option<String> {
+        let p = unsafe { SHGetNameFromIDList(pidl, kind) }.ok()?;
+        let s = p.to_string().ok();
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        s
+    }
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        sl.cast::<IPersistFile>().ok()?.Load(PCWSTR(lnk.as_ptr()), STGM(0)).ok()?;
+        let pidl = sl.GetIDList().ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let fp = name_of(pidl, SIGDN_DESKTOPABSOLUTEPARSING);
+        let rel = name_of(pidl, SIGDN_PARENTRELATIVEPARSING);
+        ILFree(Some(pidl as *const _));
+        aumid_from_pidl_strings(fp.as_deref(), rel.as_deref())
+    }
+}
+
+/// Centered square box for a non-cover logo: 80% of the shorter tile side, full height, with the app name overlaid
+/// on top of the bottom-left of the icon / logo art (like Windows 8.1 / 10).
+pub(crate) fn logo_box(dst_w: i32, dst_h: i32) -> (i32, i32, i32, i32) {
+    let side = (dst_w.min(dst_h).max(4) as f32 * 0.80).round().max(4.0) as i32;
+    ((dst_w - side) / 2, (dst_h - side) / 2, side, side)
+}
+
 /// Manifest asset path (`Assets\...`, `/Assets/...`, `ms-appx:///...`) as a safe relative PathBuf inside the package root.
 /// Rejects `..` segments, drive/colon paths and empty paths.
 pub(crate) fn rel_asset(rel: &str) -> Option<PathBuf> {
@@ -233,7 +321,7 @@ static GEN: AtomicU64 = AtomicU64::new(1);
 static CACHE: LazyLock<Mutex<HashMap<(String, i32, i32), Arc<LogoBmp>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static PENDING: LazyLock<Mutex<HashSet<(String, i32, i32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static FAILED: LazyLock<Mutex<HashSet<(String, i32, i32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
-static MANIFESTS: LazyLock<Mutex<HashMap<String, Option<Arc<(PathBuf, String)>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static MANIFESTS: LazyLock<Mutex<HashMap<String, Option<Arc<Vec<(PathBuf, String)>>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static TX: LazyLock<Option<SyncSender<Job>>> = LazyLock::new(|| {
     let (tx, rx) = sync_channel::<Job>(64);
     std::thread::Builder::new().name("uwp-tile-logos".into()).spawn(move || {
@@ -252,45 +340,66 @@ pub(crate) fn end() {
     MANIFESTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
-unsafe fn package_root_for_family(family: &str) -> Option<PathBuf> {
+unsafe fn package_roots_for_family(family: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
     if family.is_empty() || family.contains(['\\', '/', ':']) {
-        return None;
+        return out;
     }
-    let fam = crate::wide(family);
-    let (mut count, mut len) = (0u32, 0u32);
-    GetPackagesByPackageFamily(fam.as_ptr(), &mut count, std::ptr::null_mut(), &mut len, std::ptr::null_mut());
-    if count == 0 || count > 64 || len == 0 || len > 1 << 20 {
-        return None;
+    unsafe {
+        let fam = crate::wide(family);
+        let (mut count, mut len) = (0u32, 0u32);
+        GetPackagesByPackageFamily(fam.as_ptr(), &mut count, std::ptr::null_mut(), &mut len, std::ptr::null_mut());
+        if count == 0 || count > 64 || len == 0 || len > 1 << 20 {
+            return out;
+        }
+        let mut names = vec![std::ptr::null_mut::<u16>(); count as usize];
+        let mut buf = vec![0u16; len as usize];
+        if GetPackagesByPackageFamily(fam.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buf.as_mut_ptr()) != 0 {
+            return out;
+        }
+        for i in 0..(count as usize).min(names.len()) {
+            if names[i].is_null() || out.len() >= 16 {
+                break;
+            }
+            let mut path = [0u16; 1024];
+            let mut plen = path.len() as u32;
+            if GetPackagePathByFullName(names[i], &mut plen, path.as_mut_ptr()) != 0 {
+                continue;
+            }
+            let n = (plen as usize).min(path.len());
+            let s = String::from_utf16_lossy(&path[..n]).trim_end_matches('\0').to_string();
+            if !s.is_empty() {
+                let p = PathBuf::from(s);
+                if !out.contains(&p) {
+                    out.push(p);
+                }
+            }
+        }
     }
-    let mut names = vec![std::ptr::null_mut::<u16>(); count as usize];
-    let mut buf = vec![0u16; len as usize];
-    if GetPackagesByPackageFamily(fam.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buf.as_mut_ptr()) != 0 {
-        return None;
-    }
-    let mut path = [0u16; 1024];
-    let mut plen = path.len() as u32;
-    if GetPackagePathByFullName(names[0], &mut plen, path.as_mut_ptr()) != 0 {
-        return None;
-    }
-    let n = (plen as usize).min(path.len());
-    let s = String::from_utf16_lossy(&path[..n]).trim_end_matches('\0').to_string();
-    (!s.is_empty()).then(|| PathBuf::from(s))
+    out
 }
 
-fn manifest_for_family(family: &str) -> Option<Arc<(PathBuf, String)>> {
+/// Manifests `(root, xml)` of all packages in the family (deduped by root) so asset lookup is never stuck on one package.
+fn manifests_for_family(family: &str) -> Option<Arc<Vec<(PathBuf, String)>>> {
     let key = family.to_ascii_lowercase();
     if let Some(hit) = MANIFESTS.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
         return hit;
     }
-    let got = (|| -> Option<Arc<(PathBuf, String)>> {
-        let root = unsafe { package_root_for_family(family) }?;
-        let mp = root.join("AppxManifest.xml");
-        if std::fs::metadata(&mp).ok()?.len() > 4 * 1024 * 1024 {
-            return None;
+    let mut list: Vec<(PathBuf, String)> = Vec::new();
+    for root in unsafe { package_roots_for_family(family) } {
+        if list.len() >= 16 {
+            break;
         }
-        let xml = std::fs::read_to_string(mp).ok()?;
-        Some(Arc::new((root, xml)))
-    })();
+        let mp = root.join("AppxManifest.xml");
+        let ok_meta = std::fs::metadata(&mp).ok().is_some_and(|m| m.is_file() && m.len() > 0 && m.len() <= 4 * 1024 * 1024);
+        if !ok_meta {
+            continue;
+        }
+        if let Ok(xml) = std::fs::read_to_string(&mp) {
+            list.push((root, xml));
+        }
+    }
+    let got = if list.is_empty() { None } else { Some(Arc::new(list)) };
     MANIFESTS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, got.clone());
     got
 }
@@ -361,10 +470,10 @@ unsafe fn compose_from_source(
         GdipDrawImageRectRectI(g, img, 0, 0, dst_w, dst_h, sx, sy, cw, ch, UnitPixel, std::ptr::null(), 0, std::ptr::null_mut());
     } else {
         let (bx, by, bw, bh) = bbox;
-        let side = (dst_w.min(dst_h) as f32 * 0.80).round().max(4.0) as i32;
+        let (bx0, by0, side, _) = logo_box(dst_w, dst_h);
         let (fx, fy, fw, fh) = fit_centered(bw, bh, side);
-        let base_dx = (dst_w - side) / 2 + fx;
-        let base_dy = (dst_h - side) / 2 + fy;
+        let base_dx = bx0 + fx;
+        let base_dy = by0 + fy;
         GdipDrawImageRectRectI(g, img, base_dx, base_dy, fw, fh, bx, by, bw, bh, UnitPixel, std::ptr::null(), 0, std::ptr::null_mut());
     }
     GdipDeleteGraphics(g);
@@ -414,21 +523,33 @@ fn run_job(job: Job) {
     let is_wide = job.w > job.h * 3 / 2;
     let made: Option<LogoBmp> = (|| -> Option<LogoBmp> {
         let family = job.aumid.split('!').next()?;
-        let mf = manifest_for_family(family)?;
+        let mfs = manifests_for_family(family)?;
         let app_id = job.aumid.split_once('!').map(|x| x.1).unwrap_or("");
-        let v = parse_visuals(&mf.1, app_id)?;
-        // Wide tiles prefer the app's native Wide310x150Logo asset (cover-fit into the wide tile).
-        if is_wide {
-            if let Some(wrel) = &v.wide {
-                if let Some(wf) = pick_scaled_logo(&mf.0, wrel) {
-                    if let Some(lb) = load_and_compose(&wf, job.w, job.h, true, v.bg) {
-                        return Some(lb);
+        for mf in mfs.iter() {
+            let Some(v) = parse_visuals(&mf.1, app_id) else { continue };
+            let mut roots: Vec<PathBuf> = vec![mf.0.clone()];
+            for (r, _) in mfs.iter() {
+                if !roots.contains(r) {
+                    roots.push(r.clone());
+                }
+            }
+            // Wide tiles prefer the app's native Wide310x150Logo asset (cover-fit into the wide tile).
+            if is_wide {
+                if let Some(wrel) = &v.wide {
+                    if let Some(wf) = roots.iter().find_map(|r| pick_scaled_logo(r, wrel)) {
+                        if let Some(lb) = load_and_compose(&wf, job.w, job.h, true, v.bg) {
+                            return Some(lb);
+                        }
                     }
                 }
             }
+            if let Some(sqf) = roots.iter().find_map(|r| pick_scaled_logo(r, &v.square)) {
+                if let Some(lb) = load_and_compose(&sqf, job.w, job.h, false, v.bg) {
+                    return Some(lb);
+                }
+            }
         }
-        let sqf = pick_scaled_logo(&mf.0, &v.square)?;
-        load_and_compose(&sqf, job.w, job.h, false, v.bg)
+        None
     })();
     match made {
         Some(lb) if job.epoch == GEN.load(SeqCst) => {
@@ -581,6 +702,39 @@ mod tests {
         fs::remove_file(assets.join("Tile.scale-100.png")).unwrap();
         assert_eq!(pick_scaled_logo(&dir, r"Assets\Tile.png").unwrap().file_name().unwrap().to_string_lossy(), "Tile.png");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pidl_and_name_aumid_matching_and_stem() {
+        assert_eq!(aumid_from_pidl_strings(Some(r"shell:AppsFolder\AbC_1!App"), None), Some("AbC_1!App".into()));
+        assert_eq!(aumid_from_pidl_strings(Some(r"C:\Windows\notepad.exe"), Some("Family_123!App")), Some("Family_123!App".into()));
+        assert_eq!(aumid_from_pidl_strings(None, Some(r"sub\dir")), None);
+        assert_eq!(aumid_from_pidl_strings(None, Some("foo.exe")), None);
+        assert!(!plausible_uwp_aumid("PlainWin32AppId")); // no `!` publisher separator -> treated as Win32
+        assert!(plausible_uwp_aumid("Family_8wekyb3d8bbwe!App"));
+
+        let apps = vec![
+            ("abcNotes".to_string(), "AbCNotesFamily_publisher!App".to_string()),
+            ("ACG Player".to_string(), "ACGPlayerFamily_pub!App".to_string()),
+            ("Plain".to_string(), "SomeDoc.pdf".to_string()), // non-UWP AppsFolder entry ignored by name
+        ];
+        assert_eq!(match_apps_folder_aumid("abcnotesfamily_publisher!app", &apps), Some("AbCNotesFamily_publisher!App".into()));
+        assert_eq!(match_apps_folder_name("abcnotes", &apps), Some("AbCNotesFamily_publisher!App".into()));
+        assert_eq!(match_apps_folder_name("Plain", &apps), None);
+        assert_eq!(lnk_stem(r"C:\Users\X\Start Menu\abcNotes.lnk"), "abcNotes");
+        assert_eq!(lnk_stem("abcNotes.LNK"), "abcNotes");
+        assert_eq!(lnk_stem("plain"), "plain");
+    }
+
+    #[test]
+    fn logo_box_is_centered_80_percent_full_tile() {
+        let (x, y, side, side_h) = logo_box(180, 180);
+        assert_eq!(side, 144);
+        assert_eq!(side_h, 144);
+        assert!((x - 18).abs() <= 1 && (y - 18).abs() <= 1);
+        let (wx, wy, wside, _) = logo_box(445, 210);
+        assert_eq!(wside, 168); // 80% of shorter side (210), centered vertically on full tile height
+        assert!((wy - 21).abs() <= 1 && wx >= 0);
     }
 
     #[test]
@@ -784,6 +938,20 @@ mod preview_tests {
             crate::charms::draw::text(dc, "Large tile + brand plate", RECT { left: x0 + 2 * (wide_w + gap), top: 18, right: w - 10, bottom: 52 }, 0x00FF_FFFF, f, 0x20);
             crate::charms::draw::text(dc, "When app HAS tile notifications (or badge / calendar / clock), the live face above draws instead of this fallback.", RECT { left: x0, top: 680, right: w - 20, bottom: 715 }, 0x00D8_D8D8, f, 0x20 | 0x04 | 0x01);
             crate::charms::draw::text(dc, "Premultiplied ARGB assets -> smooth anti-aliased icon borders, no white halo.", RECT { left: x0, top: 716, right: w - 20, bottom: 750 }, 0x00D8_D8D8, f, 0x20 | 0x04 | 0x01);
+            let f_lbl = crate::charms::draw::font(18, 400, "Segoe UI");
+            let lbl_over = |nm: &str, x: i32, y: i32, wbox: i32| {
+                let sh_r = RECT { left: x + 2, top: y + 2, right: x + wbox + 2, bottom: y + 34 };
+                crate::charms::draw::text(dc, nm, sh_r, 0x0018_1818, f_lbl, 0x20);
+                let r = RECT { left: x, top: y, right: x + wbox, bottom: y + 32 };
+                crate::charms::draw::text(dc, nm, r, 0x00FF_FFFF, f_lbl, 0x20);
+            };
+            for (i, nm) in ["Notes App", "Photo Tile", "Orange Player", "Teal App"].iter().enumerate() {
+                let l = x0 + i as i32 * (s + gap) + 12;
+                lbl_over(nm, l, y_sq + s - 38, s - 16);
+            }
+            lbl_over("Wide App", x0 + 12, y_wide + s - 38, wide_w - 20);
+            lbl_over("Name over icon", x0 + wide_w + gap + 12, y_wide + s - 38, wide_w - 20);
+            DeleteObject(f_lbl as _);
             DeleteObject(f as _);
 
             // Save BMP

@@ -89,7 +89,8 @@ thread_local! {
     static LOCAL: RefCell<(u32, Option<Arc<Live>>)> = const { RefCell::new((0, None)) };
     static KEYS: RefCell<HashMap<Vec<u16>, Look>> = RefCell::new(HashMap::new());
     // Persistent across DB re-reads (cleared on Start close): resolving .lnk AUMID does COM and must never run per frame.
-    static AUMID_CACHE: RefCell<HashMap<Vec<u16>, Option<String>>> = RefCell::new(HashMap::new());
+    static AUMID_CACHE: RefCell<HashMap<(Vec<u16>, String), Option<String>>> = RefCell::new(HashMap::new());
+    static APPS_CACHE: RefCell<Option<Vec<(String, String)>>> = RefCell::new(None);
     static SCALED: RefCell<Vec<((usize, i32, i32), isize)>> = const { RefCell::new(Vec::new()) }; // picture fitted to a tile
     static FONTS: RefCell<Vec<(i32, i32, bool, HFONT, i32)>> = const { RefCell::new(Vec::new()) };
     static OFF: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -308,6 +309,7 @@ pub(super) fn end() {
     LOCAL.set((u32::MAX, None));
     KEYS.with_borrow_mut(|k| k.clear());
     AUMID_CACHE.with_borrow_mut(|m| m.clear());
+    APPS_CACHE.with_borrow_mut(|c| *c = None);
     WRAPS.with_borrow_mut(|w| w.clear());
     BFACE.set(None);
     if let Ok(mut s) = SHARED.lock() {
@@ -377,31 +379,72 @@ fn kind_of(name: &str) -> Kind {
     }
 }
 
-/// Store AUMID for an app entry: `shell:AppsFolder\<id>` directly, else the .lnk AppUserModel_ID property (PKEY 9F4C2855 pid 5),
-/// else an MSIX package path shortcut's app id. Cached per path for the Start session so COM lookup never runs per frame.
-fn uwp_aumid_of(path_w: &[u16]) -> Option<String> {
-    AUMID_CACHE.with_borrow_mut(|m| {
-        if let Some(cached_hit) = m.get(path_w) {
-            return cached_hit.clone();
+/// Canonicalize a candidate AUMID against the cached shell AppsFolder list (exact casing for GetPackagesByPackageFamily),
+/// or accept it directly when it is a plausible Store id (used if AppsFolder enumeration was unavailable).
+fn canonical_uwp_aumid(cand: &str, apps: &[(String, String)]) -> Option<String> {
+    if apps.is_empty() {
+        return super::uwptile::plausible_uwp_aumid(cand).then(|| cand.to_string());
+    }
+    if let Some(c) = super::uwptile::match_apps_folder_aumid(cand, apps) {
+        return Some(c);
+    }
+    None
+}
+
+fn cached_apps_folder() -> Vec<(String, String)> {
+    APPS_CACHE.with_borrow_mut(|c| {
+        if c.is_none() {
+            *c = Some(super::apps_folder());
         }
-        let end = path_w.iter().position(|&c| c == 0).unwrap_or(path_w.len());
-        let path = String::from_utf16_lossy(&path_w[..end]);
-        let got = unsafe {
-            if let Some(a) = super::uwptile::appsfolder_aumid(&path) {
-                Some(a)
-            } else if path.to_ascii_lowercase().ends_with(".lnk") {
-                let a = crate::lnk_aumid(path_w);
-                if !a.is_empty() { Some(a) } else { crate::msix_app_id(&path) }
-            } else {
-                None
+        c.clone().unwrap_or_default()
+    })
+}
+
+fn resolve_uwp_aumid(path_w: &[u16], name: &str) -> Option<String> {
+    let end = path_w.iter().position(|&c| c == 0).unwrap_or(path_w.len());
+    let path = String::from_utf16_lossy(&path_w[..end]);
+    if let Some(a) = super::uwptile::appsfolder_aumid(&path) {
+        return Some(a);
+    }
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    let apps = cached_apps_folder();
+    unsafe {
+        let a = crate::lnk_aumid(path_w);
+        if !a.is_empty() {
+            if let Some(c) = canonical_uwp_aumid(&a, &apps) {
+                return Some(c);
             }
-        };
+        }
+        if let Some(pa) = super::uwptile::lnk_aumid_pidl(path_w) {
+            if let Some(c) = canonical_uwp_aumid(&pa, &apps) {
+                return Some(c);
+            }
+        }
+        if let Some(ma) = crate::msix_app_id(&path) {
+            return Some(ma);
+        }
+    }
+    // Last-resort exact name match against the shell's Store app list (same rule fly::load_apps uses to dedupe names).
+    super::uwptile::match_apps_folder_name(super::uwptile::lnk_stem(&path), &apps)
+        .or_else(|| super::uwptile::match_apps_folder_name(name, &apps))
+}
+
+/// Store AUMID for an app entry (see `resolve_uwp_aumid`). Cached per (path, name) for the Start session so COM runs once.
+fn uwp_aumid_of(path_w: &[u16], name: &str) -> Option<String> {
+    let key = (path_w.to_vec(), name.to_ascii_lowercase());
+    if let Some(cached_aumid) = AUMID_CACHE.with_borrow(|m| m.get(&key).cloned()) {
+        return cached_aumid;
+    }
+    let got = resolve_uwp_aumid(path_w, name);
+    AUMID_CACHE.with_borrow_mut(|m| {
         if m.len() >= 512 {
             m.clear();
         }
-        m.insert(path_w.to_vec(), got.clone());
-        got
-    })
+        m.insert(key, got.clone());
+    });
+    got
 }
 
 /// What `app` shows, cached by path.
@@ -410,7 +453,7 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
     if let Some(e) = KEYS.with_borrow(|k| k.get(&app.1).cloned()) {
         return e;
     }
-    let uwp = uwp_aumid_of(&app.1);
+    let uwp = uwp_aumid_of(&app.1, &app.0);
     let path = wstr(&app.1).to_lowercase();
     let name = app.0.to_lowercase();
     let mut tiles = None;

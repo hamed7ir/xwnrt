@@ -547,6 +547,12 @@ pub(crate) fn tile_grid(more_tiles: bool) -> (i32, i32) {
     if more_tiles { (72, 6) } else { (80, 10) }
 }
 
+/// Pure Start 10 group grid width in small cells driven by `Show more tiles`: 6 cells (3 medium tiles per row) normally,
+/// 8 cells (4 medium tiles per row) when enabled.
+pub(crate) fn group_cell_cols(more_tiles: bool) -> i32 {
+    if more_tiles { 8 } else { 6 }
+}
+
 /// Pure predicate for Administrative Tools shortcuts in the Start menu apps list.
 pub(crate) fn is_admin_tool_path(path: &str) -> bool {
     let l = path.to_lowercase();
@@ -630,6 +636,7 @@ enum Hit {
     QuickPoolAdd(usize),
     QuickReset,
     TileToggle(usize),
+    TileNamesToggle,
     ClearTiles,
     ViewConnSettings,
     WifiToggle,
@@ -1059,8 +1066,9 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             for i in 0..3usize {
                 body.push((rc(mx, by(16 + i as i32 * 60), right, by(16 + i as i32 * 60 + 52)), Hit::TileToggle(i)));
             }
-            body.push((rc(mx, by(232), mx + l(100), by(264)), Hit::ClearTiles));
-            content_bottom_l = 280;
+            body.push((rc(mx, by(196), right, by(248)), Hit::TileNamesToggle));
+            body.push((rc(mx, by(296), mx + l(100), by(328)), Hit::ClearTiles));
+            content_bottom_l = 344;
         } else if view == View::Networks {
             // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
@@ -1522,6 +1530,13 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     let sr = tile_switch_rect(scale, right, r.top, 26);
                     paint_switch_anim(g, 10 + i as u32, sr, on, p.accent, scale);
                 }
+                Hit::TileNamesToggle => {
+                    let on = crate::opt(crate::Opt::TileNames) != 0;
+                    draw::text(dc, lbl("Show app names on tiles", t!("Показывать названия приложений на плитках", "Show app names on tiles", ja: "タイルにアプリ名を表示", pt: "Mostrar nomes das aplicações nos mosaicos", zh: "在磁贴上显示应用名称")), rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
+                    let sr = tile_switch_rect(scale, right, r.top, 26);
+                    paint_switch_anim(g, 13, sr, on, p.accent, scale);
+                }
                 Hit::ClearTiles => {
                     let a = if hot == hit { 95 } else { 52 };
                     gicons::fill_alpha(g, r, WHITE, a);
@@ -1532,9 +1547,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             }
         }
         let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
-        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(204), right, by(228)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(264), right, by(288)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
         if m.tiles_cleared {
-            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(232), right, by(264)), SOFT_TEXT, fonts.small, DT_LEFT);
+            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(296), right, by(328)), SOFT_TEXT, fonts.small, DT_LEFT);
         }
         RestoreDC(dc, saved);
         if let Some(br) = find_item(items, Hit::Back) {
@@ -2784,6 +2799,13 @@ unsafe fn activate(h: HWND, hit: Hit) {
             crate::fly::invalidate_starts();
             InvalidateRect(h, null(), 0);
         }
+        Hit::TileNamesToggle => {
+            let cur = crate::opt(crate::Opt::TileNames);
+            crate::set_opt(crate::Opt::TileNames, if cur == 0 { 1 } else { 0 });
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
+            crate::fly::invalidate_starts();
+            InvalidateRect(h, null(), 0);
+        }
         Hit::ClearTiles => {
             // Runtime-only live-tile cache clear + brief non-modal confirmation inside the pane.
             crate::fly::clear_tile_personal_info();
@@ -3890,6 +3912,8 @@ mod phase4_tests {
         assert_eq!(tile_grid(false), (80, 10));
         assert_eq!(tile_grid(true), (72, 6));
         assert!(tile_grid(true).0 * 16 < tile_grid(false).0 * 16, "more_tiles fits more tile rows");
+        assert_eq!(group_cell_cols(false), 6); // 3 medium tiles per row by default
+        assert_eq!(group_cell_cols(true), 8); // 4 medium tiles per row with Show more tiles
 
         assert!(is_admin_tool_path(r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Administrative Tools\compmgmt.msc"));
         assert!(is_admin_tool_path(r"Administrative Tools\services.msc"));
@@ -3975,6 +3999,8 @@ mod phase4_tests {
                 let sr = tile_switch_rect(scale, w - (18.0 * scale).round() as i32, r.top, 26);
                 assert!(sr.left > r.left && sr.right < r.right, "switch sits inside its row width");
             }
+            let tnames = find_item(&ti, Hit::TileNamesToggle).unwrap();
+            assert_eq!(hit_at(&ti, &tm, tnames.left + 8, (tnames.top + tnames.bottom) / 2), Hit::TileNamesToggle);
             let clr = find_item(&ti, Hit::ClearTiles).unwrap();
             assert_eq!(hit_at(&ti, &tm, (clr.left + clr.right) / 2, (clr.top + clr.bottom) / 2), Hit::ClearTiles);
             for (i, &(a, ah)) in ti.iter().enumerate() {

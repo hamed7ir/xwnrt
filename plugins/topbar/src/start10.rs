@@ -19,8 +19,7 @@ const CAP: i32 = 32; // "Most used" caption
 const PAD: i32 = 12;
 const CELL: i32 = 48; // tile grid
 const GAP: i32 = 4;
-const GROUP_COLS: i32 = 6;
-const GROUP_W: i32 = GROUP_COLS * CELL + (GROUP_COLS - 1) * GAP; // 308
+// Group width in small cells: 6 (three medium tiles across), or 8 (four medium tiles across) with Show more tiles on.
 const GROUP_GAP: i32 = 24; // between group columns
 const GROUP_SKIP: i32 = 20; // below a group
 const GROUP_CAP: i32 = 30; // group caption height
@@ -42,9 +41,21 @@ fn size_file() -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join("topbar-start10-size.txt")
 }
 
+/// Group width in logical px for the `Show more tiles` setting (6 small cells = 3 medium tiles, 8 = 4 medium tiles).
+fn group_w(more: bool) -> i32 {
+    let c = crate::charms::settings::group_cell_cols(more);
+    c * CELL + (c - 1) * GAP
+}
+
+/// Cells a group takes before auto-splitting into a new group (keeps ~6 cell rows per group).
+fn group_cell_cap(more: bool) -> i32 {
+    if more { GROUP_CELLS * 4 / 3 } else { GROUP_CELLS }
+}
+
 pub(super) fn size() -> (i32, i32) {
     let (cols, height) = CUSTOM.get();
-    (RAIL + LIST_W + 2 * PAD + cols * GROUP_W + (cols - 1) * GROUP_GAP, height)
+    let gw = group_w(crate::charms::settings::tiles_flags().more_tiles);
+    (RAIL + LIST_W + 2 * PAD + cols * gw + (cols - 1) * GROUP_GAP, height)
 }
 
 /// The free right edge adds whole tile columns; the other free edge changes the height in 52 px steps.
@@ -53,7 +64,8 @@ pub(super) fn resize(edge: u8, old: (i32, i32), dx: i32, grow: i32) -> bool {
     let (mut cols, mut height) = before;
     if edge == 2 {
         let width = old.0 + dx;
-        cols = ((width - (RAIL + LIST_W + 2 * PAD - GROUP_GAP) + (GROUP_W + GROUP_GAP) / 2) / (GROUP_W + GROUP_GAP)).clamp(1, 3);
+        let gw = group_w(crate::charms::settings::tiles_flags().more_tiles);
+        cols = ((width - (RAIL + LIST_W + 2 * PAD - GROUP_GAP) + (gw + GROUP_GAP) / 2) / (gw + GROUP_GAP)).clamp(1, 3);
     }
     if edge == 1 {
         height = ((old.1 + grow + 26) / 52 * 52).clamp(364, 1200);
@@ -252,12 +264,17 @@ struct Group {
     rows: i32,
 }
 
-/// Packs each group's tiles into the first free spot (top to bottom, left to right) of the six-column grid.
-fn groups(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize]) -> Vec<Group> {
+/// Packs each group's tiles into the first free spot of the group grid (6 columns normally, 8 with more_tiles).
+fn groups(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize], more: bool) -> Vec<Group> {
+    groups_cols(sizes, ranges, pin_idx, crate::charms::settings::group_cell_cols(more))
+}
+
+fn groups_cols(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize], cols: i32) -> Vec<Group> {
+    debug_assert!(cols > 0 && cols <= 8);
     let mut out: Vec<Group> = Vec::new();
     for &(first, end) in ranges {
         let mut k = first;
-        let mut occ: Vec<[bool; GROUP_COLS as usize]> = Vec::new();
+        let mut occ: Vec<[bool; 8]> = Vec::new();
         let mut items = Vec::new();
         let mut rows = 0;
         while k < end {
@@ -265,9 +282,9 @@ fn groups(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize]) -> V
             let mut at = (0, 0);
             'find: for r in 0.. {
                 while (occ.len() as i32) < r + th {
-                    occ.push([false; GROUP_COLS as usize]);
+                    occ.push([false; 8]);
                 }
-                for c in 0..=(GROUP_COLS - tw) {
+                for c in 0..=(cols - tw) {
                     if (0..th).all(|dr| (0..tw).all(|dc| !occ[(r + dr) as usize][(c + dc) as usize])) {
                         for dr in 0..th {
                             for dc in 0..tw {
@@ -298,20 +315,22 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
     let rg = clip(dc, area);
     let x0 = area.left + sc(PAD);
     let top = area.top + sc(16) - scroll;
-    let ncols = (((area.right - area.left) * 100 / sc(100).max(1) - 2 * PAD + GROUP_GAP) / (GROUP_W + GROUP_GAP)).clamp(1, 3);
+    let more_tiles = crate::charms::settings::tiles_flags().more_tiles;
+    let gw = group_w(more_tiles);
+    let ncols = (((area.right - area.left) * 100 / sc(100).max(1) - 2 * PAD + GROUP_GAP) / (gw + GROUP_GAP)).clamp(1, 3);
     let base = focus.len();
     let mut len = sc(16);
     let pin_idx: Vec<usize> = (0..d.pinned.len()).filter(|&k| d.pinned[k] != DESKTOP_PIN_IDX).collect();
     if pin_idx.is_empty() {
         SelectObject(dc, f.small);
-        text(dc, t_pinned(), rc(x0, top, x0 + sc(GROUP_W), top + sc(GROUP_CAP)), pal().text, DT_LEFT);
+        text(dc, t_pinned(), rc(x0, top, x0 + sc(gw), top + sc(GROUP_CAP)), pal().text, DT_LEFT);
         let ph = rc(x0, top + sc(GROUP_CAP), x0 + sc(100), top + sc(GROUP_CAP + 100));
         let b = CreateSolidBrush(mix(pal().bg, pal().text, 0.35));
         FrameRect(dc, &ph, b);
         DeleteObject(b as _);
         SelectObject(dc, f.glyph);
         text(dc, "\u{E710}", ph, mix(pal().bg, pal().text, 0.5), DT_CENTER);
-        let mut hr = rc(x0, ph.bottom + sc(12), x0 + sc(GROUP_W), ph.bottom + sc(80));
+        let mut hr = rc(x0, ph.bottom + sc(12), x0 + sc(gw), ph.bottom + sc(80));
         SelectObject(dc, f.txt);
         SetTextColor(dc, pal().dim);
         let w = wide(t_hint());
@@ -322,7 +341,7 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
         let mut auto = vec![0];
         let mut cells = 0;
         for (k, size) in sizes.iter().enumerate() {
-            if cells >= GROUP_CELLS {
+            if cells >= group_cell_cap(more_tiles) {
                 auto.push(k);
                 cells = 0;
             }
@@ -331,15 +350,15 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
         }
         let meta = tile_groups(d, &auto, &pin_idx);
         let ranges: Vec<(usize, usize)> = meta.iter().map(|g| (g.0, g.1)).collect();
-        let gs = groups(&sizes, &ranges, &pin_idx);
+        let gs = groups(&sizes, &ranges, &pin_idx, more_tiles);
         let mut colh = [0i32; 3]; // logical px
         for (gi, g) in gs.iter().enumerate() {
             let c = (0..ncols as usize).min_by_key(|&c| colh[c]).unwrap_or(0);
-            let gx = x0 + sc(c as i32 * (GROUP_W + GROUP_GAP));
+            let gx = x0 + sc(c as i32 * (gw + GROUP_GAP));
             let gy = top + sc(colh[c]);
             let gh = GROUP_CAP + g.rows * (CELL + GAP) - GAP;
             colh[c] += gh + GROUP_SKIP;
-            let cap = rc(gx, gy, gx + sc(GROUP_W), gy + sc(GROUP_CAP));
+            let cap = rc(gx, gy, gx + sc(gw), gy + sc(GROUP_CAP));
             if visible(cap, area) {
                 group_caption(dc, cx, f.small, cap, gi, &meta[gi].2, &group_title(gi, gs.len()), pal().text);
                 push_clipped(v, cap, area, Act::Model(M_GROUP + gi as u16));
@@ -363,7 +382,7 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
         len += sc(colh.iter().copied().max().unwrap_or(0));
         if lifted().is_some() {
             let c = (0..ncols as usize).min_by_key(|&c| colh[c]).unwrap_or(0);
-            let zone = rc(x0 + sc(c as i32 * (GROUP_W + GROUP_GAP)), top + sc(colh[c]), x0 + sc(c as i32 * (GROUP_W + GROUP_GAP) + GROUP_W), top + sc(colh[c] + 104));
+            let zone = rc(x0 + sc(c as i32 * (gw + GROUP_GAP)), top + sc(colh[c]), x0 + sc(c as i32 * (gw + GROUP_GAP) + gw), top + sc(colh[c] + 104));
             new_group_zone(dc, cx, f, zone, pal().text);
             push_clipped(v, zone, area, Act::Model(M_NEW_GROUP));
             len = len.max(sc(colh[c] + 112));
@@ -585,5 +604,16 @@ mod tests {
         assert_eq!(jump_position(letters, 'B', 60, 40, 40, 8, 150), Some(260));
         assert_eq!(jump_position(letters, 'Z', 60, 40, 40, 8, 150), Some(278));
         assert_eq!(jump_position(letters, 'C', 60, 40, 40, 8, 150), None);
+    }
+
+    #[test]
+    fn more_tiles_group_packs_four_medium_per_row_instead_of_three() {
+        let sizes = vec![super::TileSize::Medium; 8];
+        let pin_idx: Vec<usize> = (0..8).collect();
+        let three = super::groups_cols(&sizes, &[(0, 8)], &pin_idx, crate::charms::settings::group_cell_cols(false));
+        let four = super::groups_cols(&sizes, &[(0, 8)], &pin_idx, crate::charms::settings::group_cell_cols(true));
+        assert_eq!(three[0].items.iter().filter(|p| p.row == 0).count(), 3, "default group row has 3 medium tiles");
+        assert_eq!(four[0].items.iter().filter(|p| p.row == 0).count(), 4, "Show more tiles group row has 4 medium tiles");
+        assert!(four[0].items.iter().all(|p| p.col >= 0 && p.col + 2 <= 8), "all tiles fit inside 8-cell group width");
     }
 }
