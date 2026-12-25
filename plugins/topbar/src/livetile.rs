@@ -34,7 +34,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
 #[path = "tiledata.rs"]
-mod tiledata;
+pub(super) mod tiledata;
 use tiledata as td;
 
 const TURN_MS: u64 = 350; // the slide of a turn
@@ -80,6 +80,7 @@ pub(super) struct Entry {
     kind: Kind,
     path: String, // lower case
     hash: u64,
+    uwp: Option<String>, // resolved Store AUMID (live tile match + brand logo fallback); None for classic Win32 apps
 }
 
 pub(super) type Look = Arc<Entry>;
@@ -87,6 +88,8 @@ pub(super) type Look = Arc<Entry>;
 thread_local! {
     static LOCAL: RefCell<(u32, Option<Arc<Live>>)> = const { RefCell::new((0, None)) };
     static KEYS: RefCell<HashMap<Vec<u16>, Look>> = RefCell::new(HashMap::new());
+    // Persistent across DB re-reads (cleared on Start close): resolving .lnk AUMID does COM and must never run per frame.
+    static AUMID_CACHE: RefCell<HashMap<Vec<u16>, Option<String>>> = RefCell::new(HashMap::new());
     static SCALED: RefCell<Vec<((usize, i32, i32), isize)>> = const { RefCell::new(Vec::new()) }; // picture fitted to a tile
     static FONTS: RefCell<Vec<(i32, i32, bool, HFONT, i32)>> = const { RefCell::new(Vec::new()) };
     static OFF: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
@@ -304,6 +307,7 @@ pub(super) fn end() {
     });
     LOCAL.set((u32::MAX, None));
     KEYS.with_borrow_mut(|k| k.clear());
+    AUMID_CACHE.with_borrow_mut(|m| m.clear());
     WRAPS.with_borrow_mut(|w| w.clear());
     BFACE.set(None);
     if let Ok(mut s) = SHARED.lock() {
@@ -373,17 +377,48 @@ fn kind_of(name: &str) -> Kind {
     }
 }
 
+/// Store AUMID for an app entry: `shell:AppsFolder\<id>` directly, else the .lnk AppUserModel_ID property (PKEY 9F4C2855 pid 5),
+/// else an MSIX package path shortcut's app id. Cached per path for the Start session so COM lookup never runs per frame.
+fn uwp_aumid_of(path_w: &[u16]) -> Option<String> {
+    AUMID_CACHE.with_borrow_mut(|m| {
+        if let Some(cached_hit) = m.get(path_w) {
+            return cached_hit.clone();
+        }
+        let end = path_w.iter().position(|&c| c == 0).unwrap_or(path_w.len());
+        let path = String::from_utf16_lossy(&path_w[..end]);
+        let got = unsafe {
+            if let Some(a) = super::uwptile::appsfolder_aumid(&path) {
+                Some(a)
+            } else if path.to_ascii_lowercase().ends_with(".lnk") {
+                let a = crate::lnk_aumid(path_w);
+                if !a.is_empty() { Some(a) } else { crate::msix_app_id(&path) }
+            } else {
+                None
+            }
+        };
+        if m.len() >= 512 {
+            m.clear();
+        }
+        m.insert(path_w.to_vec(), got.clone());
+        got
+    })
+}
+
 /// What `app` shows, cached by path.
 pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
     let lv = live();
     if let Some(e) = KEYS.with_borrow(|k| k.get(&app.1).cloned()) {
         return e;
     }
+    let uwp = uwp_aumid_of(&app.1);
     let path = wstr(&app.1).to_lowercase();
     let name = app.0.to_lowercase();
     let mut tiles = None;
     if let Some(lv) = &lv {
         let mut keys: Vec<String> = Vec::new();
+        if let Some(u) = &uwp {
+            keys.push(u.to_ascii_lowercase()); // wpndatabase NotificationHandler.PrimaryId is keyed by lower-case AUMID
+        }
         if let Some(a) = path.strip_prefix("shell:appsfolder\\") {
             keys.push(a.to_string());
         }
@@ -394,7 +429,7 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
         }
         tiles = keys.iter().find_map(|k| lv.apps.get(k)).cloned();
     }
-    let e: Look = Arc::new(Entry { tiles, kind: kind_of(&name), path, hash: fnv(&app.1) });
+    let e: Look = Arc::new(Entry { tiles, kind: kind_of(&name), path, hash: fnv(&app.1), uwp });
     KEYS.with_borrow_mut(|k| {
         if k.len() > 400 {
             k.clear();
@@ -418,6 +453,8 @@ fn size_index(sz: TileSize) -> Option<usize> {
 }
 
 impl Entry {
+    pub(super) fn uwp_aumid(&self) -> Option<&str> { self.uwp.as_deref() }
+
     fn has_live(&self) -> bool {
         self.tiles.as_ref().is_some_and(|t| t.has_faces()) || self.kind != Kind::None
     }

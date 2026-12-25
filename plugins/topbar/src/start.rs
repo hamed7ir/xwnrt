@@ -1077,18 +1077,26 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
     let ink = ink_on(base);
     let faced = live && super::livetile::face(dc, f, rc, app, &look, size, base, ink, rad);
     if !faced {
-        let ipx = match size {
-            TileSize::Small => sc(24),
-            TileSize::Medium | TileSize::Wide => sc(32),
-            TileSize::Large => sc(48),
+        // Store (UWP) apps without a live face: crisp native brand logo filling the tile (like original Win10 / 8.1).
+        // Until the worker's first decode completes, draw the classic fallback below (one cached async round, then cached).
+        let logo_drawn = match look.uwp_aumid() {
+            Some(aumid) if size != TileSize::Small => super::uwptile::draw_uwp_logo(dc, aumid, rc, rad),
+            _ => false,
         };
-        let label = size != TileSize::Small;
-        let iy = if label { rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8) } else { (rc.top + rc.bottom - ipx) / 2 };
-        icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
-        if label {
-            let reserve = super::livetile::badge_reserve(dc, rc, &look, size); // the name stops before the badge
-            SelectObject(dc, f.small);
-            text(dc, &app.0, RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6) - reserve, bottom: rc.bottom - sc(6) }, ink, DT_LEFT);
+        if !logo_drawn {
+            let ipx = match size {
+                TileSize::Small => sc(24),
+                TileSize::Medium | TileSize::Wide => sc(32),
+                TileSize::Large => sc(48),
+            };
+            let label = size != TileSize::Small;
+            let iy = if label { rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8) } else { (rc.top + rc.bottom - ipx) / 2 };
+            icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
+            if label {
+                let reserve = super::livetile::badge_reserve(dc, rc, &look, size); // the name stops before the badge
+                SelectObject(dc, f.small);
+                text(dc, &app.0, RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6) - reserve, bottom: rc.bottom - sc(6) }, ink, DT_LEFT);
+            }
         }
     }
     super::livetile::badge(dc, f, rc, &look, size, base, ink, faced);
@@ -1524,6 +1532,7 @@ pub(super) fn end() {
     close_alphabet();
     super::start81::end();
     super::livetile::end();
+    super::uwptile::end();
     DATA.set(None);
     PAINTED.set(None);
     let mut sizes = ICON2.lock().unwrap_or_else(|e| e.into_inner());

@@ -3772,9 +3772,20 @@ unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT
     let margin = sc(22);
     let inner = RECT { left: panel.left + margin, top: 0, right: panel.right - margin, bottom: cx.h };
     let back = RECT { left: inner.left, top: sc(20), right: inner.left + sc(40), bottom: sc(60) };
-    lit(dc, cx, Act::Model(M_PERSON_BACK), HK + 500, back, 0);
-    SelectObject(dc, f.get(22, 400, true));
-    text(dc, "\u{E76B}", back, WHITE, DT_CENTER);
+    // Same crisp vector circle-arrow back button as Charm Settings subpages (not a font chevron glyph).
+    let scale = (sc(100) as f32 / 100.0).max(1.0);
+    lit(dc, cx, Act::Model(M_PERSON_BACK), HK + 500, back, back.right - back.left);
+    rings_draw(dc, &[back], WHITE, (1.5 * scale).max(1.2));
+    with_gdip_pen(dc, WHITE, (2.0 * scale).max(1.6), |g, p| {
+        use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLine, GdipDrawLines, GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, LineCapRound, LineJoinRound, PointF};
+        GdipSetPenStartCap(p, LineCapRound);
+        GdipSetPenEndCap(p, LineCapRound);
+        GdipSetPenLineJoin(p, LineJoinRound);
+        let (chev, s0, s1) = crate::charms::draw::back_arrow_geom(((back.left + back.right) as f32) * 0.5, ((back.top + back.bottom) as f32) * 0.5, scale);
+        let pts = [PointF { X: chev[0].0, Y: chev[0].1 }, PointF { X: chev[1].0, Y: chev[1].1 }, PointF { X: chev[2].0, Y: chev[2].1 }];
+        GdipDrawLines(g, p, pts.as_ptr(), 3);
+        GdipDrawLine(g, p, s0.0, s0.1, s1.0, s1.1);
+    });
     fring(dc, cx, focus.len(), back);
     hits.push((back, Act::Model(M_PERSON_BACK)));
     focus.push(Act::Model(M_PERSON_BACK));

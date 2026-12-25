@@ -317,3 +317,28 @@ mod smooth_tests {
         assert_eq!(super::smooth_scroll_value(50, 50, 10, 180), (50, false));
     }
 }
+
+/// Geometry for a crisp, centered left-pointing back arrow in a circle: symmetric 45-degree chevron wings meeting at the
+/// left tip plus a horizontal shaft from tip to symmetric right tail (ink bounding box centered on `(cx, cy)`).
+/// Returns `(chevron_points [wing_top, tip, wing_bottom], shaft_start (tip), shaft_end (tail))`.
+pub fn back_arrow_geom(cx: f32, cy: f32, s: f32) -> ([(f32, f32); 3], (f32, f32), (f32, f32)) {
+    (
+        [(cx - 2.0 * s, cy - 5.0 * s), (cx - 7.0 * s, cy), (cx - 2.0 * s, cy + 5.0 * s)],
+        (cx - 7.0 * s, cy),
+        (cx + 7.0 * s, cy),
+    )
+}
+
+#[cfg(test)]
+mod back_arrow_geom_tests {
+    #[test]
+    fn back_arrow_geometry_is_centered_and_symmetric() {
+        let (c, s0, s1) = super::back_arrow_geom(100.0, 50.0, 1.5);
+        assert!((s0.0 - 89.5).abs() < 1e-4 && (s1.0 - 110.5).abs() < 1e-4);
+        assert!(((s0.0 + s1.0) * 0.5 - 100.0).abs() < 1e-4, "arrow ink bbox centered on circle center");
+        assert!((s0.1 - 50.0).abs() < 1e-4 && (s1.1 - 50.0).abs() < 1e-4);
+        assert!((c[0].0 - c[2].0).abs() < 1e-4 && (c[0].1 + c[2].1 - 100.0).abs() < 1e-4, "wings symmetric about cy");
+        assert!((c[0].0 - (c[1].0 + 5.0 * 1.5)).abs() < 1e-4, "45 degree chevron wing");
+        assert_eq!(c[1], s0);
+    }
+}

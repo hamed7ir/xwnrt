@@ -21,8 +21,8 @@ use windows_sys::Win32::{
         GdiPlus::{
             FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
             GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
-            GdipDrawEllipse, GdipDrawLine, GdipDrawPath, GdipDrawRectangleI, GdipFillEllipse, GdipFillPath,
-            GdipSetSmoothingMode, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, SmoothingModeAntiAlias, UnitPixel,
+            GdipDrawEllipse, GdipDrawLine, GdipDrawLines, GdipDrawPath, GdipDrawRectangleI, GdipFillEllipse, GdipFillPath,
+            GdipSetPenEndCap, GdipSetPenLineJoin, GdipSetPenStartCap, GdipSetSmoothingMode, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, SmoothingModeAntiAlias, UnitPixel,
         },
     },
     UI::{
@@ -1272,13 +1272,22 @@ unsafe fn checkmark(g: *mut GpGraphics, p_white: *mut GpPen, p_halo: *mut GpPen,
 }
 
 unsafe fn ring_arrow(g: *mut GpGraphics, pen_ring: *mut GpPen, pen_line: *mut GpPen, r: RECT, scale: f32) {
+    use windows_sys::Win32::Graphics::GdiPlus::{LineCapRound, LineJoinRound, PointF};
     let inset = (scale * 1.5).max(1.0);
     GdipDrawEllipse(g, pen_ring, r.left as f32 + inset, r.top as f32 + inset, (r.right - r.left) as f32 - 2.0 * inset, (r.bottom - r.top) as f32 - 2.0 * inset);
+    // Centered left arrow: one joined round-cap chevron polyline plus round-cap shaft (no square stubs or shifted tip).
+    GdipSetPenStartCap(pen_line, LineCapRound);
+    GdipSetPenEndCap(pen_line, LineCapRound);
+    GdipSetPenLineJoin(pen_line, LineJoinRound);
     let (cx, cy) = ((r.left + r.right) as f32 * 0.5, (r.top + r.bottom) as f32 * 0.5);
-    let s = scale;
-    GdipDrawLine(g, pen_line, cx + 5.0 * s, cy - 6.0 * s, cx - 3.5 * s, cy);
-    GdipDrawLine(g, pen_line, cx - 3.5 * s, cy, cx + 5.0 * s, cy + 6.0 * s);
-    GdipDrawLine(g, pen_line, cx - 3.5 * s, cy, cx + 8.5 * s, cy);
+    let (chev, s0, s1) = draw::back_arrow_geom(cx, cy, scale);
+    let pts = [
+        PointF { X: chev[0].0, Y: chev[0].1 },
+        PointF { X: chev[1].0, Y: chev[1].1 },
+        PointF { X: chev[2].0, Y: chev[2].1 },
+    ];
+    GdipDrawLines(g, pen_line, pts.as_ptr(), 3);
+    GdipDrawLine(g, pen_line, s0.0, s0.1, s1.0, s1.1);
 }
 
 thread_local! {
@@ -4716,5 +4725,125 @@ mod k89c_preview_tests {
             *QUICK_SLOTS_SHARED.lock().unwrap_or_else(|e| e.into_inner()) = Vec::new();
             set_en_preview_labels(false);
         }
+    }
+}
+
+#[cfg(test)]
+mod k90_back_preview_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    fn save_dib_bmp(path: &std::path::Path, hbmp: windows_sys::Win32::Graphics::Gdi::HBITMAP, w: i32, h: i32) {
+        let mut bmi: BITMAPINFO = unsafe { std::mem::zeroed() };
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB as u32;
+        let mut raw = vec![0u8; (w * h * 4) as usize];
+        let screen = unsafe { GetDC(null_mut()) };
+        unsafe { GetDIBits(screen, hbmp as _, 0, h as u32, raw.as_mut_ptr() as *mut c_void, &mut bmi, DIB_RGB_COLORS) };
+        unsafe { ReleaseDC(null_mut(), screen) };
+        for px in raw.chunks_exact_mut(4) { px[3] = 255; }
+        let mut hdr = Vec::with_capacity(54 + raw.len());
+        hdr.extend_from_slice(b"BM");
+        hdr.extend_from_slice(&((54 + raw.len()) as u32).to_le_bytes());
+        hdr.extend_from_slice(&[0, 0, 0, 0]);
+        hdr.extend_from_slice(&54u32.to_le_bytes());
+        hdr.extend_from_slice(&40u32.to_le_bytes());
+        hdr.extend_from_slice(&w.to_le_bytes());
+        hdr.extend_from_slice(&(-h).to_le_bytes());
+        hdr.extend_from_slice(&1u16.to_le_bytes());
+        hdr.extend_from_slice(&32u16.to_le_bytes());
+        hdr.extend_from_slice(&0u32.to_le_bytes());
+        hdr.extend_from_slice(&raw.len().to_le_bytes());
+        hdr.extend_from_slice(&[0u8; 16]);
+        hdr.extend_from_slice(&raw);
+        std::fs::write(path, hdr).unwrap();
+    }
+
+    #[test]
+    fn capture_back_button_preview() {
+        let Ok(dir) = std::env::var("WINRUST_K89C_SHOT_DIR") else { return };
+        unsafe {
+            let (mut tok, mut inp): (usize, windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput) = (0, std::mem::zeroed());
+            inp.GdiplusVersion = 1;
+            windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut tok, &inp, std::ptr::null_mut());
+            let (w, h) = (1100i32, 470i32);
+            let screen = GetDC(null_mut());
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let dc = CreateCompatibleDC(screen);
+            ReleaseDC(null_mut(), screen);
+            let old = SelectObject(dc, hbmp as _);
+            // Two pane-tinted panels (Settings charm blue and violet personalizations) drawn opaque.
+            draw::fill(dc, rc(0, 0, w, h), 0x005A_3E2B);
+            let labels: [&str; 4] = ["100% (36 px box)", "125% (45 px box)", "150% (54 px box) - tablet default", "200% (72 px box)"];
+            let scales: [f32; 4] = [1.0, 1.25, 1.5, 2.0];
+            let mut x = 36i32;
+            let f_cap = draw::font(16, 400, "Segoe UI");
+            let f_hdr = draw::font(26, 300, "Segoe UI");
+            for i in 0..4 {
+                let sc_ = scales[i];
+                let side = (36.0 * sc_).round() as i32;
+                // Card behind each icon so circle contrast matches real pane tint.
+                draw::fill(dc, rc(x - 20, 50, x + side + 150, 50 + side + 90), 0x0091_4F36);
+                let r = rc(x, 80, x + side, 80 + side);
+                let mut g: *mut GpGraphics = null_mut();
+                GdipCreateFromHDC(dc, &mut g);
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                let mkpen = |width: f32| -> *mut GpPen {
+                    let mut p: *mut GpPen = null_mut();
+                    GdipCreatePen1(0xFFFF_FFFF, width.max(1.0), UnitPixel, &mut p);
+                    p
+                };
+                let pr = mkpen(1.5 * sc_);
+                let pl = mkpen(2.0 * sc_);
+                ring_arrow(g, pr, pl, r, sc_);
+                GdipDeletePen(pr);
+                GdipDeletePen(pl);
+                GdipDeleteGraphics(g);
+                SelectObject(dc, f_cap);
+                text_out(dc, labels[i], rc(x - 10, 250, x + 260, 282));
+                x += 255;
+            }
+            // In-context Quick actions header row at 150% scale (54 px back box + header text).
+            draw::fill(dc, rc(0, 330, w, 470), 0x0063_4027);
+            let br = rc(36, 370, 90, 424);
+            let mut g: *mut GpGraphics = null_mut();
+            GdipCreateFromHDC(dc, &mut g);
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            let mut pr: *mut GpPen = null_mut();
+            let mut pl: *mut GpPen = null_mut();
+            GdipCreatePen1(0xFFFF_FFFF, 2.25, UnitPixel, &mut pr);
+            GdipCreatePen1(0xFFFF_FFFF, 3.0, UnitPixel, &mut pl);
+            ring_arrow(g, pr, pl, br, 1.5);
+            GdipDeletePen(pr);
+            GdipDeletePen(pl);
+            GdipDeleteGraphics(g);
+            draw::text(dc, "Quick actions", rc(110, 366, 600, 430), WHITE, f_hdr, DT_LEFT);
+            SelectObject(dc, old);
+            let out = std::path::Path::new(&dir).join("08-back-buttons.bmp");
+            save_dib_bmp(&out, hbmp as _, w, h);
+            DeleteObject(f_cap as _);
+            DeleteObject(f_hdr as _);
+            DeleteObject(hbmp as _);
+            DeleteDC(dc);
+            let _ = bits;
+        }
+    }
+
+    unsafe fn text_out(dc: HDC, s: &str, r: RECT) {
+        let f = draw::font(15, 400, "Segoe UI");
+        draw::text(dc, s, r, WHITE, f, DT_LEFT);
+        DeleteObject(f as _);
     }
 }

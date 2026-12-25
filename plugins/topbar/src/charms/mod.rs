@@ -17,7 +17,7 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 mod action;
 mod bar;
-mod draw;
+pub(crate) mod draw;
 pub(crate) mod edge;
 mod gicons;
 mod qcards;

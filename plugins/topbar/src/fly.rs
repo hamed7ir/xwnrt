@@ -20,6 +20,8 @@ pub(crate) mod start81dll;
 mod start_profile;
 #[path = "livetile.rs"]
 mod livetile; // winrust-rt: live tiles of the Windows 10 / 8.1 models
+#[path = "uwptile.rs"]
+pub(crate) mod uwptile; // winrust-rt: native UWP brand logo tiles + AUMID resolution helpers
 use std::{
     collections::HashMap,
     sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
