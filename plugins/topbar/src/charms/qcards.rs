@@ -1,4 +1,4 @@
-//! Small floating Windows 8.1 glass cards positioned beside (left of) the Settings pane, level with their button:
+//! Small floating Windows 8.1 glass cards popping directly ABOVE their quick-grid icon inside the Settings pane:
 //! - Volume and Screen (brightness): a compact vertical slider card with glyph on top, thin light divider, translucent
 //!   light track, accent lower fill and a white square thumb (mouse + touch drag with pointer capture, live value label).
 //! - Power: a compact glass list with `Sleep`, `Shut down`, `Restart` reusing the shell's existing power code at runtime.
@@ -71,20 +71,22 @@ pub(crate) fn card_logical_size(mode: CardMode) -> (i32, i32) {
     }
 }
 
-/// Pure screen-coordinate window rect for the card: floats to the LEFT of the Settings pane (classic 8.1 flyout position,
-/// so it never draws above/on top of its own button or covers pane rows), vertically centred near `anchor` (the button's
-/// screen rect). If there is no room to the left of the pane it falls back to the right side. Pure math, no Win32.
+/// Pure screen-coordinate window rect for the card: pops directly ABOVE `anchor` (its quick icon's screen cell) and
+/// stays horizontally INSIDE the pane (centred on the icon's column, clamped to the pane's inner margins). Never floats
+/// outside the pane to the left/right and never covers its own icon's cell. Pure math, no Win32.
 pub(crate) fn card_window_rect(mode: CardMode, scale: f32, anchor: RECT, pane: RECT) -> RECT {
     let l = |v: i32| (v as f32 * scale).round() as i32;
     let (wl, hl) = card_logical_size(mode);
     let (w, h) = (l(wl), l(hl));
-    let gap = l(12);
-    let left_left = pane.left - w - gap;
-    let left = if left_left >= 0 { left_left } else { pane.right + gap };
-    let acy = (anchor.top + anchor.bottom) / 2;
-    let min_top = pane.top + l(8);
-    let max_top = (pane.bottom - h - l(8)).max(min_top);
-    let top = (acy - h / 2).clamp(min_top, max_top);
+    let gap = l(10);
+    let margin = l(12);
+    let min_left = pane.left + margin;
+    let max_left = (pane.right - w - margin).max(min_left);
+    let acx = (anchor.left + anchor.right) / 2;
+    let left = (acx - w / 2).clamp(min_left, max_left);
+    let min_top = pane.top + margin;
+    let max_top = (pane.bottom - h - margin).max(min_top);
+    let top = (anchor.top - gap - h).clamp(min_top, max_top);
     rc(left, top, left + w, top + h)
 }
 
@@ -556,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn card_geometry_positions_beside_pane_near_anchor_and_sliders_are_exact() {
+    fn card_geometry_pops_above_icon_inside_pane_and_sliders_are_exact() {
         for scale in [1.0f32, 1.5f32] {
             let l = |v: i32| (v as f32 * scale).round() as i32;
             let pane = rc(1000, 20, 1000 + l(324), 20 + l(720));
@@ -564,18 +566,15 @@ mod tests {
             for (mode, cell_i) in [(CardMode::Volume, 1), (CardMode::Brightness, 2), (CardMode::Power, 4)] {
                 let cx = pane.left + l(18) + (cell_i % 3) * col_w + col_w / 2;
                 let icon_top = pane.top + l(484);
-                let cell = rc(cx - col_w / 2, icon_top, cx + col_w / 2, icon_top + l(90));
+                let cell = rc(cx - col_w / 2, icon_top, cx + col_w / 2, icon_top + l(60));
                 let r = card_window_rect(mode, scale, cell, pane);
-                assert!(r.right <= pane.left - l(11), "{mode:?} card floats left of pane, never over its button: right={} pane.left={}", r.right, pane.left);
-                assert!(r.top >= pane.top + l(8), "{mode:?} card top clamped inside pane vertical span");
-                assert!(r.bottom <= pane.bottom, "{mode:?} card bottom within pane");
-                let acy = (cell.top + cell.bottom) / 2;
-                assert!(((r.top + r.bottom) / 2 - acy).abs() <= l(2), "{mode:?} card centred on anchor row: card_cy={} anchor_cy={}", (r.top + r.bottom) / 2, acy);
+                assert!(r.left >= pane.left + l(12) && r.right <= pane.right - l(12), "{mode:?} card horizontally inside pane");
+                assert!(r.top >= pane.top + l(12) && r.bottom <= pane.bottom - l(12), "{mode:?} card vertically inside pane");
+                assert!(r.bottom <= cell.top - l(9), "{mode:?} card sits strictly above its icon cell (bottom={} cell.top={})", r.bottom, cell.top);
+                if cell_i % 3 == 1 {
+                    assert!(((r.left + r.right) / 2 - cx).abs() <= l(2), "{mode:?} middle-column card centred on its icon");
+                }
             }
-            // Fallback when there is no room to the left of the pane: card goes to the right of the pane.
-            let pane_left_edge = rc(10, 20, 10 + l(324), 20 + l(720));
-            let r_right = card_window_rect(CardMode::Power, scale, rc(20, 100, 40, 140), pane_left_edge);
-            assert_eq!(r_right.left, pane_left_edge.right + l(12));
 
             let track = slider_track_rect(scale, l(68), l(236));
             assert_eq!(vslider_frac(track, track.top), 1.0);

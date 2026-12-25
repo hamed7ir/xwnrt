@@ -287,6 +287,16 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
     let _ = if v == default { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
 }
 
+/// Re-reads the bar's text flags from %APPDATA% into the atomic cache. Called when `style::msg()` is broadcast so a
+/// separate process (WinRust Settings `rust-settings.exe`) can flip switches and have the running bar apply them live.
+fn reload_opts_from_disk() {
+    let vals = opt_vals();
+    for (i, (o, f)) in OPTS.iter().enumerate() {
+        let v = std::fs::read_to_string(appdata_file(f)).ok().and_then(|s| s.trim().parse().ok()).unwrap_or_else(|| opt_default(*o));
+        vals[i].store(v, Relaxed);
+    }
+}
+
 fn uses(name: &str) -> u32 {
     USAGE
         .lock()
@@ -4645,9 +4655,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         // winrust-rt: the glass was changed (Settings > Personalization, or this bar's gear): take it now
         m if m == i18n::style::msg() => {
+            reload_opts_from_disk(); // pick up flags toggled from rust-settings.exe
             fly::sync_start_desktop();
             settings::apply_opacity(hwnd);
             second::reglass();
+            second::invalidate();
             InvalidateRect(hwnd, null(), 0);
         }
         // winrust-rt: Windows' "Transparency effects" or the wallpaper changed: Auto glass follows (glass.rs)

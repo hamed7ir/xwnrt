@@ -125,7 +125,42 @@ enum Op {
     GlassLevel, // how much the glass's colour covers it (the bar's opacity setting)
     GlassAccent, // the glass takes the accent colour
     GlassPart(u8), // one part's glass on / off (glass::PARTS index)
+    // WinRust bar / shell switches persisted as the topbar's own %APPDATA% flags or style registry values:
+    BarBell,
+    QuickCharmPane,
+    SearchCharmBtn,
+    StockTaskViewBtn,
+    StockAltTabBtn,
+    WarmShell,
+    StartDesktop,
 }
+
+/// Pure parse of a topbar numeric text flag (`0`/`1`/`2`), falling back to `default` when missing or invalid.
+fn parse_opt_val(raw: Option<&str>, default: u32) -> u32 {
+    raw.and_then(|s| s.trim().parse().ok()).unwrap_or(default)
+}
+
+fn topbar_flag_on(file_name: &str, default: u32) -> bool {
+    let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(file_name);
+    let raw = std::fs::read_to_string(path).ok();
+    parse_opt_val(raw.as_deref(), default) != 0
+}
+
+/// Writes a topbar flag file in the exact same format as `topbar::set_opt` (default removes the file) and broadcasts
+/// `style::msg()` so the running topbar reloads its cached Opt values and repaints live (never called in unit tests).
+fn set_topbar_flag(file_name: &str, val: u32, default: u32) {
+    let path = std::path::PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(file_name);
+    let _ = if val == default { std::fs::remove_file(path) } else { std::fs::write(path, val.to_string()) };
+    unsafe { PostMessageW(HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
+}
+
+fn bar_bell_on() -> Option<bool> { Some(!topbar_flag_on("topbar-no-bell.txt", 0)) }
+fn quick_charm_pane_on() -> Option<bool> { Some(topbar_flag_on("topbar-quick-charm-settings.txt", 0)) }
+fn search_charm_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-search-charm.txt", 1)) }
+fn stock_taskview_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-stock-taskview.txt", 0)) }
+fn stock_alttab_btn_on() -> Option<bool> { Some(topbar_flag_on("topbar-stock-alttab.txt", 0)) }
+fn warm_shell_on() -> Option<bool> { Some(winrust_common::style::warm_shell()) }
+fn start_desktop_on() -> Option<bool> { Some(winrust_common::style::start_as_desktop()) }
 
 /// The languages the drop-down offers, in the order it shows them.
 const LANGS: [winrust_common::Lang; 6] = [winrust_common::Lang::En, winrust_common::Lang::Ru, winrust_common::Lang::Ja, winrust_common::Lang::Pt, winrust_common::Lang::Zh, winrust_common::Lang::Cs];
@@ -978,6 +1013,14 @@ fn pages() -> Vec<Page> {
                 Row::Switch(t!("Кнопка «Назад» на панели задач (сенсорный режим)", "Taskbar Back button (touch-only mode)", ja: "タスク バーの戻るボタン (タッチ専用モード)", pt: "Botão Voltar na barra de tarefas (modo somente toque)", zh: "任务栏“后退”按钮（纯触摸模式）").into(), touch_back_on, Op::TouchBack),
                 Row::Switch(t!("Сенсорная клавиатура во всех текстовых полях (даже с подключённой клавиатурой)", "Touch keyboard in all text fields (even with a keyboard attached)", ja: "すべてのテキスト フィールドでタッチ キーボードを表示 (キーボード接続時も)", pt: "Teclado virtual em todos os campos de texto (mesmo com teclado conectado)", zh: "在所有文本字段中显示触摸键盘（即使连接了键盘）").into(), touch_all_fields_on, Op::TouchAllFields),
                 Row::Switch(t!("Рабочий стол Windows и быстрый запуск Store (после входа)", "Windows desktop and faster Store apps (next sign-in)", ja: "Windows デスクトップと Store の高速起動 (次回サインイン)", pt: "Área de trabalho do Windows e apps Store mais rápidos (próxima entrada)", zh: "Windows 桌面和更快的应用商店启动（下次登录）").into(), native_desktop_on, Op::NativeDesktop),
+                Row::Header(t!("Кнопки панели и переключатели WinRust", "Taskbar buttons & WinRust switches", ja: "タスクバーのボタンと WinRust スイッチ", pt: "Botões da barra e switches WinRust", zh: "任务栏按钮与 WinRust 开关").into()),
+                Row::Switch(t!("Колокольчик на панели (вкл.)", "Notification bell on the bar (default on)", ja: "Notification bell on the bar (default on)", pt: "Notification bell on the bar (default on)", zh: "Notification bell on the bar (default on)").into(), bar_bell_on, Op::BarBell),
+                Row::Switch(t!("Быстрый доступ: панель Параметры", "Quick access opens Charm Settings pane", ja: "Quick access opens Charm Settings pane", pt: "Quick access opens Charm Settings pane", zh: "Quick access opens Charm Settings pane").into(), quick_charm_pane_on, Op::QuickCharmPane),
+                Row::Switch(t!("Поиск открывает Charm поиска", "Search button opens Search charm", ja: "Search button opens Search charm", pt: "Search button opens Search charm", zh: "Search button opens Search charm").into(), search_charm_btn_on, Op::SearchCharmBtn),
+                Row::Switch(t!("Кнопка Task View — Windows", "Task View button uses Windows (off: WinRust)", ja: "Task View button uses Windows (off: WinRust)", pt: "Task View button uses Windows (off: WinRust)", zh: "Task View button uses Windows (off: WinRust)").into(), stock_taskview_btn_on, Op::StockTaskViewBtn),
+                Row::Switch(t!("Alt+Tab — Windows (выкл.: WinRust)", "Alt+Tab uses Windows switcher (off: WinRust)", ja: "Alt+Tab uses Windows switcher (off: WinRust)", pt: "Alt+Tab uses Windows switcher (off: WinRust)", zh: "Alt+Tab uses Windows switcher (off: WinRust)").into(), stock_alttab_btn_on, Op::StockAltTabBtn),
+                Row::Switch(t!("Тёплая оболочка Kit 77 (след. вход)", "Kit 77 warm Explorer shell (next sign-in)", ja: "Kit 77 warm Explorer shell (next sign-in)", pt: "Kit 77 warm Explorer shell (next sign-in)", zh: "Kit 77 warm Explorer shell (next sign-in)").into(), warm_shell_on, Op::WarmShell),
+                Row::Switch(t!("Пуск 8.1 как рабочий стол", "Use 8.1 Start as the desktop", ja: "Use 8.1 Start as the desktop", pt: "Use 8.1 Start as the desktop", zh: "Use 8.1 Start as the desktop").into(), start_desktop_on, Op::StartDesktop),
                 head(t!("Фон рабочего стола", "Desktop background", ja: "デスクトップの背景", pt: "Plano de fundo", zh: "桌面背景")),
                 Row::Item(t!("Выбрать картинку…", "Choose a picture…", ja: "画像を選択…", pt: "Escolher imagem…", zh: "选择图片…").into(), sys::wallpaper_name(), Cmd::Wallpaper),
                 head(t!("Оформление", "Appearance", ja: "外観", pt: "Aparência", zh: "外观")),
@@ -1752,6 +1795,28 @@ unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
         Op::TouchBack => winrust_common::touch::set_back_button(!winrust_common::touch::back_button()),
         Op::TouchAllFields => winrust_common::touch::set_all_fields(!winrust_common::touch::all_fields()),
         Op::NativeDesktop => winrust_common::style::set_native_desktop(!winrust_common::style::native_desktop()),
+        Op::BarBell => {
+            let cur = topbar_flag_on("topbar-no-bell.txt", 0);
+            set_topbar_flag("topbar-no-bell.txt", if cur { 0 } else { 1 }, 0); // bell ON means NoBell = 0
+        }
+        Op::QuickCharmPane => {
+            let cur = topbar_flag_on("topbar-quick-charm-settings.txt", 0);
+            set_topbar_flag("topbar-quick-charm-settings.txt", if cur { 0 } else { 1 }, 0);
+        }
+        Op::SearchCharmBtn => {
+            let cur = topbar_flag_on("topbar-search-charm.txt", 1);
+            set_topbar_flag("topbar-search-charm.txt", if cur { 0 } else { 1 }, 1); // default 1 removes file
+        }
+        Op::StockTaskViewBtn => {
+            let cur = topbar_flag_on("topbar-stock-taskview.txt", 0);
+            set_topbar_flag("topbar-stock-taskview.txt", if cur { 0 } else { 1 }, 0);
+        }
+        Op::StockAltTabBtn => {
+            let cur = topbar_flag_on("topbar-stock-alttab.txt", 0);
+            set_topbar_flag("topbar-stock-alttab.txt", if cur { 0 } else { 1 }, 0);
+        }
+        Op::WarmShell => winrust_common::style::set_warm_shell(!winrust_common::style::warm_shell()),
+        Op::StartDesktop => winrust_common::style::set_start_as_desktop(!winrust_common::style::start_as_desktop()),
         Op::GlassPart(i) => {
             if let Some(&p) = winrust_common::glass::PARTS.get(i as usize) {
                 winrust_common::glass::set_part_on(p, !winrust_common::glass::part_on(p));
@@ -2205,7 +2270,12 @@ unsafe fn do_click(hwnd: HWND, x: i32, y: i32, cw: i32) {
             SetTimer(hwnd, 2, 1500, None);
         }
         Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
-        Some(Act::Do(op)) => display_or_mute(hwnd, op),
+        Some(Act::Do(op)) => {
+            display_or_mute(hwnd, op);
+            if matches!(op, Op::BarBell | Op::QuickCharmPane | Op::SearchCharmBtn | Op::StockTaskViewBtn | Op::StockAltTabBtn | Op::WarmShell | Op::StartDesktop) {
+                refresh_page(hwnd);
+            }
+        }
         Some(Act::Pick(op, row)) => open_pick(hwnd, op, row),
         Some(Act::Menu(clsid, on)) => {
             menu::set(&clsid, on);
@@ -2778,5 +2848,167 @@ mod tests {
         assert_eq!((page_for("ms-settings:sound"), page_for("ms-settings:personalization-colors")), (1, 7));
         assert_eq!((page_for("bluetooth"), page_for("apps"), page_for("update"), page_for("network")), (BT_PAGE, APPS_PAGE, WU_PAGE, NET_PAGE));
         assert_eq!((page_for("ms-settings:powersleep"), page_for("ms-settings:storagesense")), (2, 2));
+    }
+
+
+    #[test]
+    fn topbar_flag_parse_and_personalization_switches_are_wired() {
+        assert_eq!(parse_opt_val(Some("1"), 0), 1);
+        assert_eq!(parse_opt_val(Some(" 0 "), 1), 0);
+        assert_eq!(parse_opt_val(Some("oops"), 1), 1);
+        assert_eq!(parse_opt_val(None, 1), 1);
+        assert_eq!(parse_opt_val(Some("99"), 0), 99);
+
+        let target_ops = [Op::BarBell, Op::QuickCharmPane, Op::SearchCharmBtn, Op::StockTaskViewBtn, Op::StockAltTabBtn, Op::WarmShell, Op::StartDesktop];
+        let pers = &pages()[7].rows;
+        for op in target_ops {
+            let hits = pers.iter().filter(|r| matches!(r, Row::Switch(_, _, o) if std::mem::discriminant(o) == std::mem::discriminant(&op))).count();
+            assert_eq!(hits, 1, "expected exactly one switch row for this Op in Personalization");
+            for r in pers.iter().filter(|r| matches!(r, Row::Switch(_, _, o) if std::mem::discriminant(o) == std::mem::discriminant(&op))) {
+                let Row::Switch(label, getter, _) = r else { unreachable!() };
+                assert!(!label.is_empty());
+                let _ = getter; // never invoked in tests (no file/registry/network side effects)
+            }
+        }
+    }
+
+    #[test]
+    fn capture_rust_settings_switches_preview() {
+        let Some(dir) = std::env::var_os("WINRUST_K89C_SHOT_DIR").map(std::path::PathBuf::from) else { return };
+        unsafe {
+            use std::ffi::c_void;
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, std::ptr::null_mut()), 0);
+
+            let t = theme();
+            let (w, h) = (1280i32, 980i32);
+            let screen = GetDC(std::ptr::null_mut());
+            let mut bmi: windows_sys::Win32::Graphics::Gdi::BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0;
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+            let dc = CreateCompatibleDC(screen);
+            let old = SelectObject(dc, hbmp as _);
+            ReleaseDC(std::ptr::null_mut(), screen);
+
+            shape(dc, RECT { left: 0, top: 0, right: w, bottom: h }, t.bg, 0);
+            shape(dc, RECT { left: 0, top: 0, right: 248, bottom: h }, t.side, 0);
+            shape(dc, RECT { left: 248, top: 0, right: 249, bottom: h }, t.sep, 0);
+
+            let dpi = 144i32;
+            let p = |v: i32| (v as f64 * (dpi as f64 / 96.0)) as i32;
+            let rd = |v: i32| p(v);
+            let fname = winrust_common::style::ui_face();
+            let fws: &str = &fname;
+            let fwide: Vec<u16> = fws.encode_utf16().chain(std::iter::once(0)).collect();
+            let mkfont = |px: f32, weight: i32| CreateFontW(-((px * 1.5).round() as i32), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, fwide.as_ptr()) as isize;
+            let body = mkfont(14.5, 400);
+            let title = mkfont(28.0, 600);
+            let section = mkfont(12.5, 600);
+
+            text(dc, title, "Personalization", RECT { left: 248 + p(40), top: p(18), right: w - p(30), bottom: p(70) }, t.fg, DT_LEFT);
+
+            // Sidebar header hint card
+            text(dc, section, "WinRust Settings", RECT { left: p(20), top: p(20), right: p(230), bottom: p(48) }, t.dim, DT_LEFT);
+            shape(dc, RECT { left: p(10), top: p(64), right: p(238), bottom: p(108) }, t.sel, rd(8));
+            text(dc, body, "Personalization (selected)", RECT { left: p(24), top: p(64), right: p(234), bottom: p(108) }, t.fg, DT_LEFT);
+
+            // Draw the actual switch rows added to Personalization from pages()[7], with deterministic default states.
+            let target = |op: Op| -> Option<bool> {
+                match op {
+                    Op::BarBell => Some(true),
+                    Op::QuickCharmPane => Some(false),
+                    Op::SearchCharmBtn => Some(true),
+                    Op::StockTaskViewBtn => Some(false),
+                    Op::StockAltTabBtn => Some(false),
+                    Op::WarmShell => Some(true),
+                    Op::StartDesktop => Some(false),
+                    _ => None,
+                }
+            };
+            let en_labels = [
+                (Op::BarBell, "Notification bell on the bar (default: on)"),
+                (Op::QuickCharmPane, "Quick access opens Charm Settings pane"),
+                (Op::SearchCharmBtn, "Search button opens Search charm"),
+                (Op::StockTaskViewBtn, "Task View button uses Windows (off: WinRust)"),
+                (Op::StockAltTabBtn, "Alt+Tab uses Windows switcher (off: WinRust)"),
+                (Op::WarmShell, "Kit 77 warm Explorer shell (next sign-in)"),
+                (Op::StartDesktop, "Use 8.1 Start as the desktop"),
+            ];
+            let mut picked: Vec<(String, Option<bool>)> = Vec::new();
+            for (op_e, en_lbl) in en_labels {
+                let found = pages()[7].rows.iter().any(|r| matches!(r, Row::Switch(_, _, op) if std::mem::discriminant(op) == std::mem::discriminant(&op_e)));
+                assert!(found, "switch must exist in Personalization");
+                picked.push((en_lbl.to_string(), target(op_e)));
+            }
+            assert_eq!(picked.len(), 7);
+
+            // Grouped card like rust-settings `paint` body loop:
+            let (cl, cr) = col(w, dpi);
+            let (cl, cr) = (cl.max(p(320)), cr.min(w - p(40)));
+            let mut y = p(88i32);
+            text(dc, section, "Taskbar buttons & WinRust switches", RECT { left: cl + p(16), top: y, right: cr, bottom: y + p(30) }, t.dim, DT_LEFT);
+            y += p(38);
+            let row_h = p(52);
+            for (i, (label, st)) in picked.iter().enumerate() {
+                let first = i == 0;
+                let last = i + 1 == picked.len();
+                let r = RECT { left: cl, top: y, right: cr, bottom: y + row_h };
+                let (rad, mid) = (rd(12), (r.top + r.bottom) / 2);
+                shape(dc, RECT { bottom: mid + 1, ..r }, t.card, if first { rad * 2 } else { 0 });
+                shape(dc, RECT { top: mid, ..r }, t.card, if last { rad * 2 } else { 0 });
+                if first { shape(dc, RECT { top: r.top + rad, bottom: mid + 1, ..r }, t.card, 0); }
+                if last { shape(dc, RECT { top: mid, bottom: r.bottom - rad, ..r }, t.card, 0); }
+                if !first { shape(dc, RECT { left: r.left + p(16), top: r.top, right: r.right - p(16), bottom: r.top + 1 }, t.sep, 0); }
+                if i == 1 { shape(dc, RECT { left: r.left + p(4), top: r.top + p(4), right: r.right - p(4), bottom: r.bottom - p(4) }, t.hover, rd(9) * 2); }
+                let inner = RECT { left: r.left + p(16), right: r.right - p(16), top: r.top, bottom: r.bottom };
+                text(dc, body, label, inner, t.fg, DT_LEFT);
+                // Exact switch pill drawing from rust-settings `paint`
+                let on = *st;
+                let (sw, sh) = (p(42), p(24));
+                let (l, tp) = (inner.right - sw, r.top + (r.bottom - r.top - sh) / 2);
+                let lit = on == Some(true);
+                let track = if lit { t.accent } else { t.off };
+                shape(dc, RECT { left: l, top: tp, right: l + sw, bottom: tp + sh }, track, rd(sh));
+                let k = sh - p(4);
+                let kx = if lit { l + sw - k - p(2) } else { l + p(2) };
+                shape(dc, RECT { left: kx, top: tp + p(2), right: kx + k, bottom: tp + p(2) + k }, rgb(255, 255, 255), rd(k));
+                y += row_h;
+            }
+            let _ = cr;
+            y += p(24);
+            text(dc, body, "WinRust Settings > Personalization (related toggles in Gear). ", RECT { left: cl, top: y, right: cr, bottom: y + p(36) }, t.dim, DT_LEFT);
+
+            GdiFlush();
+            let raw: Vec<u32> = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize).iter().map(|&px| (px & 0x00FF_FFFF) | 0xFF00_0000).collect();
+            SelectObject(dc, old);
+            DeleteObject(hbmp as _);
+            DeleteDC(dc);
+            for f in [body, title, section] { DeleteObject(f as _); }
+
+            std::fs::create_dir_all(&dir).ok();
+            let mut buf = Vec::with_capacity(54 + raw.len() * 4);
+            buf.extend_from_slice(b"BM");
+            buf.extend_from_slice(&(54u32 + (raw.len() * 4) as u32).to_le_bytes());
+            buf.extend_from_slice(&[0; 4]);
+            buf.extend_from_slice(&54u32.to_le_bytes());
+            buf.extend_from_slice(&40u32.to_le_bytes());
+            buf.extend_from_slice(&w.to_le_bytes());
+            buf.extend_from_slice(&(-h).to_le_bytes());
+            buf.extend_from_slice(&1u16.to_le_bytes());
+            buf.extend_from_slice(&32u16.to_le_bytes());
+            buf.extend_from_slice(&[0; 24]);
+            for px in raw {
+                buf.extend_from_slice(&px.to_le_bytes());
+            }
+            std::fs::write(dir.join("05-rust-settings-switches.bmp"), buf).ok();
+        }
     }
 }
