@@ -316,9 +316,122 @@ unsafe fn invoke(manual: bool) {
     }
 }
 
+
+/// True when a legacy mouse message was synthesized by Windows from touch (or pen) rather than a mouse.
+/// Also True for pen promotion on some paths; our callers use it only to start finger-drag panning, which is
+/// harmless for pen too, and never to suppress a mouse click.
+pub fn touch_mouse_message() -> bool {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetMessageExtraInfo() as usize & 0xFFFF_FF00 == 0xFF51_5700 }
+}
+
+/// One in-progress finger drag on a scrollable custom-drawn surface. Coordinates and scroll units are in the
+/// caller's space (physical px for Task Manager, logical px for launcher/store); `s0` is the scroll offset at
+/// finger-down. Dragging the finger UP (`y < y0`) scrolls content DOWN (`scroll` increases), like a touch screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PanDrag {
+    pub x0: i32,
+    pub y0: i32,
+    pub s0: f64,
+    pub moved: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PanOut {
+    Pass,
+    Consume { scroll: Option<f64>, tap: Option<(i32, i32)>, release_capture: bool },
+}
+
+/// Feed touch-promoted mouse messages here on a surface that chose to pan at `WM_LBUTTONDOWN`.
+/// On `WM_LBUTTONDOWN` (`Consume` with `release_capture: false`) the caller must `SetCapture(hwnd)` and must NOT
+/// run its click action yet. On `WM_MOUSEMOVE` it applies `scroll` if `Some`. On `WM_LBUTTONUP` the caller
+/// releases capture when `release_capture` and performs the click ONLY if `tap` is `Some((x, y))` (finger never
+/// exceeded `slop`); a dragged finger (`tap: None`) never fires a click. `WM_CAPTURECHANGED` / `WM_CANCELMODE`
+/// abandon the gesture without clicking or scrolling further.
+pub fn pan_step(state: &mut Option<PanDrag>, msg: u32, x: i32, y: i32, cur_scroll: f64, max_scroll: f64, slop: i32) -> PanOut {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+    if msg == WM_CAPTURECHANGED || msg == WM_CANCELMODE {
+        return if state.take().is_some() {
+            PanOut::Consume { scroll: None, tap: None, release_capture: false }
+        } else {
+            PanOut::Pass
+        };
+    }
+    let Some(p) = state.as_mut() else {
+        if msg != WM_LBUTTONDOWN {
+            return PanOut::Pass;
+        }
+        *state = Some(PanDrag { x0: x, y0: y, s0: cur_scroll, moved: false });
+        return PanOut::Consume { scroll: None, tap: None, release_capture: false };
+    };
+    match msg {
+        WM_MOUSEMOVE => {
+            if !p.moved && (y - p.y0).abs() > slop.max(0) {
+                p.moved = true;
+            }
+            let scroll = if p.moved { Some((p.s0 - (y - p.y0) as f64).clamp(0.0, max_scroll.max(0.0))) } else { None };
+            PanOut::Consume { scroll, tap: None, release_capture: false }
+        }
+        WM_LBUTTONUP => {
+            let p = state.take().expect("state checked Some above");
+            let tap = if p.moved { None } else { Some((x, y)) };
+            PanOut::Consume { scroll: None, tap, release_capture: true }
+        }
+        // Extra finger pressing while a pan is active: swallow so it cannot fire a click or restart the drag.
+        WM_LBUTTONDOWN => PanOut::Consume { scroll: None, tap: None, release_capture: false },
+        _ => PanOut::Pass,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_pan_tap_defers_and_clicks_once_on_release() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP};
+        let mut st = None;
+        let o = pan_step(&mut st, WM_LBUTTONDOWN, 100, 300, 40.0, 500.0, 8);
+        assert_eq!(o, PanOut::Consume { scroll: None, tap: None, release_capture: false });
+        assert!(st.is_some());
+        let o = pan_step(&mut st, WM_LBUTTONUP, 102, 304, 40.0, 500.0, 8);
+        assert_eq!(o, PanOut::Consume { scroll: None, tap: Some((102, 304)), release_capture: true });
+        assert_eq!(st, None);
+    }
+
+    #[test]
+    fn touch_pan_drag_scrolls_with_finger_and_never_taps_on_release() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+        let mut st = None;
+        pan_step(&mut st, WM_LBUTTONDOWN, 50, 400, 100.0, 600.0, 10);
+        // finger moves down 6 px (within slop): no scroll yet
+        assert_eq!(pan_step(&mut st, WM_MOUSEMOVE, 50, 406, 100.0, 600.0, 10), PanOut::Consume { scroll: None, tap: None, release_capture: false });
+        // finger pulls down 30 px from start: content moves down => scroll decreases from 100 to 70
+        assert_eq!(pan_step(&mut st, WM_MOUSEMOVE, 50, 430, 100.0, 600.0, 10), PanOut::Consume { scroll: Some(70.0), tap: None, release_capture: false });
+        // finger pushes up to 250: scroll = 100 + (400-250) = 250
+        assert_eq!(pan_step(&mut st, WM_MOUSEMOVE, 50, 250, 100.0, 600.0, 10), PanOut::Consume { scroll: Some(250.0), tap: None, release_capture: false });
+        let o = pan_step(&mut st, WM_LBUTTONUP, 50, 250, 250.0, 600.0, 10);
+        assert_eq!(o, PanOut::Consume { scroll: None, tap: None, release_capture: true }, "drag release must not click");
+        assert_eq!(st, None);
+    }
+
+    #[test]
+    fn touch_pan_clamps_to_bounds_and_resets_on_capture_loss_and_cancel() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CANCELMODE, WM_CAPTURECHANGED, WM_LBUTTONDOWN, WM_MOUSEMOVE};
+        let mut st = None;
+        pan_step(&mut st, WM_LBUTTONDOWN, 0, 200, 10.0, 300.0, 5);
+        assert_eq!(pan_step(&mut st, WM_MOUSEMOVE, 0, 400, 10.0, 300.0, 5), PanOut::Consume { scroll: Some(0.0), tap: None, release_capture: false });
+        assert_eq!(pan_step(&mut st, WM_MOUSEMOVE, 0, -400, 10.0, 300.0, 5), PanOut::Consume { scroll: Some(300.0), tap: None, release_capture: false });
+        // second finger down while dragging is swallowed without resetting state
+        assert_eq!(pan_step(&mut st, WM_LBUTTONDOWN, 10, 10, 300.0, 300.0, 5), PanOut::Consume { scroll: None, tap: None, release_capture: false });
+        assert!(st.is_some());
+        assert_eq!(pan_step(&mut st, WM_CAPTURECHANGED, 0, 0, 0.0, 300.0, 5), PanOut::Consume { scroll: None, tap: None, release_capture: false });
+        assert_eq!(st, None);
+        assert_eq!(pan_step(&mut st, WM_CAPTURECHANGED, 0, 0, 0.0, 300.0, 5), PanOut::Pass, "non-pan capture change passes");
+        // cancel mode also clears an active drag
+        pan_step(&mut st, WM_LBUTTONDOWN, 0, 100, 0.0, 300.0, 5);
+        assert!(matches!(pan_step(&mut st, WM_CANCELMODE, 0, 0, 0.0, 300.0, 5), PanOut::Consume { .. }));
+        assert_eq!(st, None);
+    }
 
     #[test]
     fn fields_follow_the_hardware_gate_and_the_independent_override() {

@@ -1040,8 +1040,9 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             if HOT.replace(k) != k { InvalidateRect(h, ptr::null(), 0); }
         }
         WM_MOUSELEAVE => {
-            HOT.set(NONE);
-            InvalidateRect(h, ptr::null(), 0);
+            if HOT.replace(NONE) != NONE {
+                InvalidateRect(h, ptr::null(), 0);
+            }
         }
         WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
             let l = layout_now();

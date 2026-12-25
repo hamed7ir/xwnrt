@@ -148,6 +148,7 @@ struct St {
     mods: Vec<winrust_common::mods::Mod>, // the user's mods, re-read on every open
     mod_keys: Vec<String>,  // command of each registered mod hotkey (hotkey id = MOD_KEY0 + index)
     refocus: u32,           // how often the card looked at a keyboard that took its activation
+    tpan: Option<winrust_common::touch::PanDrag>, // finger-drag scroll of the results list
     scripts: Vec<(std::path::PathBuf, std::time::SystemTime, Option<std::sync::Arc<script::Script>>)>, // loaded script mods (None: failed)
 }
 thread_local!(static ST: RefCell<St> = RefCell::new(St::default()));
@@ -1073,7 +1074,56 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             start_anim(h);
             0
         }
+        WM_LBUTTONDOWN => {
+            // Finger landing on the results area: defer click to release so a swipe scrolls rather than opens.
+            if winrust_common::touch::touch_mouse_message() && st(|s| s.menu.is_none() && s.purge.is_none()) {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let (in_rows, cur_top, max_top, scale) = st(|s| {
+                    let max_top = s.results.len().saturating_sub(MAX_ROWS);
+                    let below_input = y >= ((INPUT_H + PAD) as f32 * s.scale) as i32;
+                    (below_input, s.top as f64, max_top as f64, s.scale)
+                });
+                if in_rows {
+                    let slop = (10.0 * scale) as i32;
+                    st(|s| {
+                        winrust_common::touch::pan_step(&mut s.tpan, WM_LBUTTONDOWN, x, y, cur_top, max_top, slop);
+                    });
+                    SetCapture(h);
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            st(|s| {
+                if s.tpan.is_some() {
+                    winrust_common::touch::pan_step(&mut s.tpan, m, 0, 0, 0.0, 0.0, 0);
+                }
+            });
+            0
+        }
         WM_MOUSEMOVE => {
+            if st(|s| s.tpan.is_some()) {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let slop = (10.0 * st(|s| s.scale)) as i32;
+                let (max_top, cur_top) = st(|s| (s.results.len().saturating_sub(MAX_ROWS) as f64, s.top as f64));
+                if let winrust_common::touch::PanOut::Consume { scroll, .. } =
+                    st(|s| winrust_common::touch::pan_step(&mut s.tpan, WM_MOUSEMOVE, x, y, cur_top, max_top, slop))
+                {
+                    let changed = st(|s| match scroll {
+                        Some(v) => {
+                            let nt = v.round().clamp(0.0, max_top) as usize;
+                            let old = s.top;
+                            s.top = nt;
+                            s.top != old
+                        }
+                        None => false,
+                    });
+                    if changed {
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                return 0;
+            }
             // Windows also sends this when the content under a *still* cursor changes (window appears,
             // rows move), and a resting hand jitters: only a real movement (>= 8 px) may take the
             // selection away from the keyboard.
@@ -1121,6 +1171,18 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             0
         }
         WM_LBUTTONUP => {
+            if st(|s| s.tpan.is_some()) {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let (max_top, cur_top) = st(|s| (s.results.len().saturating_sub(MAX_ROWS) as f64, s.top as f64));
+                let out = st(|s| winrust_common::touch::pan_step(&mut s.tpan, WM_LBUTTONUP, x, y, cur_top, max_top, 10));
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                if !matches!(out, winrust_common::touch::PanOut::Consume { tap: Some(_), .. }) {
+                    InvalidateRect(h, null(), 0);
+                    return 0;
+                }
+            }
             if st(|s| s.purge.is_some()) {
                 if let Some(i) = purge_hit((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32) {
                     purge_press(h, i);

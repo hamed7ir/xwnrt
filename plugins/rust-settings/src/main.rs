@@ -2474,8 +2474,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             WM_MOUSEWHEEL => {
                 let by = page_wheel_px((wp >> 16) as u16 as i16 as i32);
                 if by != 0 {
+                    let before = APP.with_borrow(|a| a.scroll);
                     clamp_scroll(hwnd, by);
-                    InvalidateRect(hwnd, null(), 0);
+                    if APP.with_borrow(|a| a.scroll) != before {
+                        InvalidateRect(hwnd, null(), 0);
+                    }
                 }
                 0
             }
@@ -2516,7 +2519,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     if !p.moved && (x - p.x).abs() + (y - p.y).abs() < a.dpi * 10 / 96 {
                         return false;
                     }
+                    let became = !p.moved;
                     p.moved = true;
+                    let before_scroll = a.scroll;
+                    let before_top = a.pick.as_ref().map_or(0, |pk| pk.top);
                     if p.pick {
                         if let Some(pk) = a.pick.as_mut() {
                             let max = pk.items.len().saturating_sub(PICK_MAX) as i32;
@@ -2527,7 +2533,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                         let n = a.pages.get(a.page).map_or(0, |pg| pg.rows.len());
                         a.scroll = (p.scroll - (y - p.y) * 96 / a.dpi.max(1)).clamp(0, max_scroll(n, rc.bottom * 96 / a.dpi.max(1)));
                     }
-                    true
+                    became || a.scroll != before_scroll || a.pick.as_ref().map_or(0, |pk| pk.top) != before_top
                 });
                 if panning {
                     InvalidateRect(hwnd, null(), 0);

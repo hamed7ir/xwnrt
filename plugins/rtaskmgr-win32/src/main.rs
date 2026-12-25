@@ -250,6 +250,8 @@ fn main() {
         tip: None,
         lay: None,
         last_click: None,
+        max_scroll: 0.0,
+        tpan: None,
     };
     let app = Rc::new(App {
         win,
@@ -351,7 +353,12 @@ fn main() {
                 if y < winrust_common::client_frame::height(hwnd as _) { None } else { Some(0) }
             }
             WM_LBUTTONUP => {
-                a.on_lbutton_up();
+                let (x, y) = xy(l);
+                a.on_lbutton_up(hwnd, x, y);
+                None
+            }
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                a.on_capture_cancel();
                 None
             }
             WM_RBUTTONUP => {

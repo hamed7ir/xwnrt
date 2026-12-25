@@ -4064,8 +4064,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         }
         WM_MOUSEWHEEL => {
             let up = (wp >> 16) as i16 > 0;
-            match k {
-                Kind::Quick => add_volume(if up { 2 } else { -2 }),
+            let repaint = match k {
+                Kind::Quick => { add_volume(if up { 2 } else { -2 }); true }
                 Kind::Menu => {
                     // Proportional to delta: touchpads emit tiny deltas, and a bool up/down made every micro-tick jump 76 px.
                     let delta = (wp >> 16) as i16 as i32;
@@ -4077,6 +4077,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         MSCROLL.set(MSCROLL.get() + whole);
                         menu_rows(); // clamp
                     }
+                    whole != 0 // sub-pixel touchpad micro-ticks change only the remainder: no repaint needed
                 }
                 Kind::Start => {
                     // Some touchpad drivers do not fill wheel coordinates reliably; the pointer's screen position is enough.
@@ -4084,10 +4085,13 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     GetCursorPos(&mut pt);
                     ScreenToClient(hw, &mut pt);
                     start::wheel_at((wp >> 16) as i16 as i32, false, pt.x, pt.y);
+                    true
                 }
-                _ => {}
+                _ => false, // wheel over a flyout with no wheel target must not repaint the whole panel
+            };
+            if repaint {
+                InvalidateRect(hw, null(), 0);
             }
-            InvalidateRect(hw, null(), 0);
         }
         WM_MOUSEHWHEEL if k == Kind::Start => {
             let mut pt = POINT { x: 0, y: 0 };

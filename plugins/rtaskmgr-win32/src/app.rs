@@ -78,6 +78,8 @@ pub struct Ui {
     pub tip: Option<(String, (i32, i32))>,
     pub lay: Option<Lay>,
     pub last_click: Option<(Instant, String)>,
+    pub max_scroll: f64, // last paint's clamped scroll range (touch pan clamp)
+    pub tpan: Option<winrust_common::touch::PanDrag>, // active finger-drag pan on content area
 }
 
 impl Ui {
@@ -340,6 +342,7 @@ impl App {
                 let area_h = if ui.has_table() { lay.rows_area.h() } else { lay.body.h() } as f64;
                 let max_scroll = (self.content_height(&g, &ui, &lay, &d) - area_h).max(0.0);
                 ui.scroll = ui.scroll.clamp(0.0, max_scroll);
+                ui.max_scroll = max_scroll;
                 if let Some(c) = canvas.as_mut() {
                     // the page and the side panel, then the snapshot: what still shows them at the end is glass
                     g.fill_always(lay.client, ui.th.bg);
@@ -498,6 +501,29 @@ impl App {
 
     // ================= события мыши/клавиатуры =================
     pub fn on_mouse_move(&self, hwnd: HWND, x: i32, y: i32) {
+        if self.ui.borrow().tpan.is_some() {
+            let slop = (10.0 * self.scale) as i32;
+            let mut ui = self.ui.borrow_mut();
+            let cur = ui.scroll;
+            let maxs = ui.max_scroll;
+            if let winrust_common::touch::PanOut::Consume { scroll, .. } =
+                winrust_common::touch::pan_step(&mut ui.tpan, WM_MOUSEMOVE, x, y, cur, maxs, slop)
+            {
+                let old_s = ui.scroll;
+                if let Some(s) = scroll {
+                    ui.scroll = s.clamp(0.0, maxs.max(0.0));
+                }
+                let dirty = ui.scroll != old_s || ui.tip.is_some() || ui.hit != Hit::None;
+                ui.tip = None;
+                ui.hit = Hit::None;
+                drop(ui);
+                if dirty {
+                    unsafe { KillTimer(hwnd, 77) };
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         let mut ui = self.ui.borrow_mut();
         ui.mouse = (x, y);
         let hit = self.hit_test(&ui, x, y);
@@ -562,13 +588,47 @@ impl App {
 
     pub fn on_mouse_leave(&self) {
         let mut ui = self.ui.borrow_mut();
+        let dirty = ui.hit != Hit::None || ui.tip.is_some();
         ui.hit = Hit::None;
         ui.tip = None;
         drop(ui);
-        self.invalidate();
+        if dirty {
+            self.invalidate();
+        }
     }
 
     pub fn on_lbutton_down(&self, hwnd: HWND, x: i32, y: i32) {
+        // Touch (via client_frame promotion or pointer messages): a finger landing on the content list may be
+        // starting a drag-scroll, so hold the click until release; scrollbar, header, nav and band keep direct press.
+        if winrust_common::touch::touch_mouse_message() {
+            let (pan_zone, maxs) = {
+                let ui = self.ui.borrow();
+                let hit = self.hit_test(&ui, x, y);
+                let zone = match hit {
+                    Hit::Row(_) | Hit::Chevron(_) | Hit::PerfItem(_) => true,
+                    Hit::None => ui.lay.as_ref().is_some_and(|l| (if ui.has_table() { l.rows_area } else { l.body }).contains(x, y)),
+                    _ => false,
+                };
+                (zone || ui.tpan.is_some(), ui.max_scroll)
+            };
+            if pan_zone {
+                let slop = (10.0 * self.scale) as i32;
+                let mut ui = self.ui.borrow_mut();
+                ui.tip = None;
+                let cur = ui.scroll;
+                let out = winrust_common::touch::pan_step(&mut ui.tpan, WM_LBUTTONDOWN, x, y, cur, maxs, slop);
+                drop(ui);
+                if matches!(out, winrust_common::touch::PanOut::Consume { .. }) {
+                    unsafe { SetCapture(hwnd) };
+                    self.invalidate();
+                    return;
+                }
+            }
+        }
+        self.activate_lbutton(hwnd, x, y);
+    }
+
+    fn activate_lbutton(&self, hwnd: HWND, x: i32, y: i32) {
         unsafe { SetFocus(hwnd) };
         let hit = {
             let mut ui = self.ui.borrow_mut();
@@ -637,16 +697,49 @@ impl App {
         self.invalidate();
     }
 
-    pub fn on_lbutton_up(&self) {
+    pub fn on_lbutton_up(&self, hwnd: HWND, x: i32, y: i32) {
+        if self.ui.borrow().tpan.is_some() {
+            let mut ui = self.ui.borrow_mut();
+            let cur = ui.scroll;
+            let maxs = ui.max_scroll;
+            let out = winrust_common::touch::pan_step(&mut ui.tpan, WM_LBUTTONUP, x, y, cur, maxs, 10);
+            drop(ui);
+            if let winrust_common::touch::PanOut::Consume { tap, release_capture, .. } = out {
+                if release_capture {
+                    unsafe { ReleaseCapture() };
+                }
+                if let Some((tx, ty)) = tap {
+                    self.activate_lbutton(hwnd, tx, ty);
+                } else {
+                    self.invalidate();
+                }
+            }
+            return;
+        }
         let mut ui = self.ui.borrow_mut();
         if ui.drag.take().is_some() {
             unsafe { ReleaseCapture() };
         }
     }
 
+    pub fn on_capture_cancel(&self) {
+        let mut ui = self.ui.borrow_mut();
+        if ui.tpan.is_some() {
+            winrust_common::touch::pan_step(&mut ui.tpan, WM_CAPTURECHANGED, 0, 0, 0.0, 0.0, 0);
+        }
+        ui.drag = None;
+        ui.tip = None;
+    }
+
     pub fn on_wheel(&self, delta: i16) {
         let mut ui = self.ui.borrow_mut();
-        ui.scroll -= delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale).round();
+        let old = ui.scroll;
+        let next = (ui.scroll - delta as f64 / 120.0 * 3.0 * (ROW_H * self.scale).round()).max(0.0);
+        let next = if ui.max_scroll > 0.0 { next.min(ui.max_scroll) } else { next };
+        if next == old {
+            return; // already at scroll edge: no full-window repaint
+        }
+        ui.scroll = next;
         ui.tip = None;
         drop(ui);
         self.invalidate();

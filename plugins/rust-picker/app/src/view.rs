@@ -2069,6 +2069,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(h, null(), 0);
             0
         }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            with(|a| {
+                a.list_drag = None;
+                a.sb_drag = None;
+                a.hot = Hit::None;
+            });
+            PRESSED.set(Hit::None);
+            PRESS_ROW.set(None);
+            InvalidateRect(h, null(), 0);
+            0
+        }
         WM_MOUSEMOVE => {
             mouse_move(x, y);
             0
@@ -2076,8 +2087,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
         0x02A3 => {
             // WM_MOUSELEAVE
             with(|a| {
-                a.hot = Hit::None;
-                InvalidateRect(h, null(), 0);
+                if std::mem::replace(&mut a.hot, Hit::None) != Hit::None {
+                    InvalidateRect(h, null(), 0);
+                }
             });
             0
         }

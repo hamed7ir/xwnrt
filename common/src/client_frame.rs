@@ -15,7 +15,7 @@ const ID: usize = 0x4352464d;
 type Frames = HashMap<isize, (i32, Cell<Option<Button>>, Cell<Option<Button>>)>;
 thread_local! {
     static FRAMES: RefCell<Frames> = RefCell::new(HashMap::new());
-    static TOUCH_BTN: Cell<Option<Button>> = const { Cell::new(None) };
+    static TOUCH_CAP: Cell<Option<(u32, Button)>> = const { Cell::new(None) };
 }
 
 fn state<T>(hwnd: HWND, f: impl FnOnce(&Cell<Option<Button>>, &Cell<Option<Button>>) -> T) -> T {
@@ -25,7 +25,7 @@ fn state<T>(hwnd: HWND, f: impl FnOnce(&Cell<Option<Button>>, &Cell<Option<Butto
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Button { Minimize, Maximize, Close }
 
 fn scale(hwnd: HWND, px: i32) -> i32 {
@@ -59,6 +59,63 @@ fn place(bounds: RECT, area: RECT, width: i32, height: i32) -> RECT {
     RECT { left, top, right: left + width, bottom: top + height }
 }
 
+
+/// Pointer touch state for `client_frame` caption buttons. Everything outside a caption button MUST pass through to
+/// `DefSubclassProc` (and hence `DefWindowProc`) so Windows promotes touch into legacy `WM_LBUTTON*` messages for the
+/// app's own client-area handlers. (Kit 85..beta.62 consumed `WM_POINTERDOWN` window-wide here, which starved every
+/// `client_frame` window — Settings, Task Manager, Explorer chrome, PhotoView, Disk, confirm popups — of touch clicks.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchCapState {
+    Idle,
+    Pressed { id: u32, button: Button },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TouchCapOut {
+    Pass, // forward to DefSubclassProc (allows Windows touch->mouse promotion and native caption drag)
+    Swallow, // consume (Some(0)) with only the state change already returned
+    Visual(Option<Button>), // update pressed visual and consume
+    Invoke(Button), // clear press visual, run button action, consume
+}
+
+fn touch_caption_step(state: TouchCapState, msg: u32, id: u32, over: Option<Button>, canceled: bool) -> (TouchCapState, TouchCapOut) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE};
+    match msg {
+        WM_POINTERDOWN => match (state, over) {
+            (TouchCapState::Idle, Some(b)) => (TouchCapState::Pressed { id, button: b }, TouchCapOut::Visual(Some(b))),
+            // Body / titlebar / frame: pass through so Windows promotes to WM_LBUTTONDOWN / caption drag.
+            (TouchCapState::Idle, None) => (state, TouchCapOut::Pass),
+            // Another finger while a caption button press is active: swallow, never hijack the active press.
+            (TouchCapState::Pressed { .. }, _) => (state, TouchCapOut::Swallow),
+        },
+        WM_POINTERUPDATE => match state {
+            TouchCapState::Pressed { id: pid, button } if pid == id => {
+                (state, TouchCapOut::Visual(if over == Some(button) { Some(button) } else { None }))
+            }
+            _ => (state, TouchCapOut::Pass),
+        },
+        WM_POINTERUP => match state {
+            TouchCapState::Pressed { id: pid, button } if pid == id => {
+                let fire = if !canceled && over == Some(button) { Some(button) } else { None };
+                let next_out = match fire {
+                    Some(b) => TouchCapOut::Invoke(b),
+                    None => TouchCapOut::Visual(None),
+                };
+                (TouchCapState::Idle, next_out)
+            }
+            // Another finger's UP while a caption press is active: swallow so no stray WM_LBUTTONUP is promoted.
+            TouchCapState::Pressed { .. } => (state, TouchCapOut::Swallow),
+            // Finger went down in the client body (Idle): its UP must pass through so WM_LBUTTONUP is promoted.
+            TouchCapState::Idle => (state, TouchCapOut::Pass),
+        },
+        WM_POINTERCAPTURECHANGED => match state {
+            TouchCapState::Pressed { .. } => (TouchCapState::Idle, TouchCapOut::Visual(None)),
+            TouchCapState::Idle => (state, TouchCapOut::Pass),
+        },
+        _ => (state, TouchCapOut::Pass),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -81,6 +138,77 @@ mod tests {
         let rect = place(area, area, 2800, 1300);
         assert_eq!((rect.left, rect.top, rect.right, rect.bottom), (-1920, 24, 0, 1040));
     }
+    #[test]
+    fn pointer_message_numbers_match_windows_constants() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERCAPTURECHANGED};
+        assert_eq!(WM_POINTERUPDATE, 581);
+        assert_eq!(WM_POINTERDOWN, 582);
+        assert_eq!(WM_POINTERUP, 583);
+        assert_eq!(WM_POINTERCAPTURECHANGED, 588);
+    }
+
+    #[test]
+    fn body_touch_down_update_up_all_pass_through_for_mouse_promotion() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE};
+        let s0 = TouchCapState::Idle;
+        let (s1, o1) = touch_caption_step(s0, WM_POINTERDOWN, 7, None, false);
+        assert_eq!((s1, o1), (s0, TouchCapOut::Pass), "client body WM_POINTERDOWN must NOT be swallowed by client_frame");
+        let (s2, o2) = touch_caption_step(s1, WM_POINTERUPDATE, 7, None, false);
+        assert_eq!((s2, o2), (s0, TouchCapOut::Pass));
+        let (s3, o3) = touch_caption_step(s2, WM_POINTERUP, 7, None, false);
+        assert_eq!((s3, o3), (s0, TouchCapOut::Pass), "body touch release must reach DefWindowProc so WM_LBUTTONUP is promoted");
+    }
+
+    #[test]
+    fn titlebar_touch_not_on_button_passes_through_for_caption_drag() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_POINTERDOWN;
+        let (s, o) = touch_caption_step(TouchCapState::Idle, WM_POINTERDOWN, 3, None, false);
+        assert_eq!((s, o), (TouchCapState::Idle, TouchCapOut::Pass));
+    }
+
+    #[test]
+    fn caption_button_touch_press_and_release_invokes_once_and_consumes() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE};
+        let (s1, o1) = touch_caption_step(TouchCapState::Idle, WM_POINTERDOWN, 11, Some(Button::Close), false);
+        assert_eq!(o1, TouchCapOut::Visual(Some(Button::Close)), "down consumed so no extra promoted mouse click");
+        let (s2, o2) = touch_caption_step(s1, WM_POINTERUPDATE, 11, Some(Button::Close), false);
+        assert_eq!(o2, TouchCapOut::Visual(Some(Button::Close)));
+        let (s3, o3) = touch_caption_step(s2, WM_POINTERUP, 11, Some(Button::Close), false);
+        assert_eq!((s3, o3), (TouchCapState::Idle, TouchCapOut::Invoke(Button::Close)));
+        // Subsequent unrelated body UP after state cleared passes through
+        let (_, o4) = touch_caption_step(s3, WM_POINTERUP, 12, None, false);
+        assert_eq!(o4, TouchCapOut::Pass);
+    }
+
+    #[test]
+    fn caption_press_slide_off_or_cancel_never_invokes() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERDOWN, WM_POINTERUP};
+        for canceled in [false, true] {
+            let (s1, _) = touch_caption_step(TouchCapState::Idle, WM_POINTERDOWN, 5, Some(Button::Maximize), false);
+            let (s2, o2) = touch_caption_step(s1, WM_POINTERUP, 5, if canceled { Some(Button::Maximize) } else { None }, canceled);
+            assert_eq!(s2, TouchCapState::Idle);
+            assert_eq!(o2, TouchCapOut::Visual(None), "no invoke when slid off or canceled");
+        }
+    }
+
+    #[test]
+    fn second_finger_cannot_hijack_and_capture_loss_resets() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERUP};
+        let (s1, _) = touch_caption_step(TouchCapState::Idle, WM_POINTERDOWN, 21, Some(Button::Minimize), false);
+        // Second finger pressing Close while finger 21 is on Minimize must be swallowed with no state change
+        let (s2, o2) = touch_caption_step(s1, WM_POINTERDOWN, 22, Some(Button::Close), false);
+        assert_eq!((s2, o2), (s1, TouchCapOut::Swallow));
+        // UP from swallowed finger 22 is swallowed too and must not release finger 21's button state
+        let (s3, o3) = touch_caption_step(s2, WM_POINTERUP, 22, Some(Button::Close), false);
+        assert_eq!(o3, TouchCapOut::Swallow);
+        assert_eq!(s3, s1, "other finger's UP must not release finger 21's button state");
+        // Capture changed clears cleanly so next tap works
+        let (s4, o4) = touch_caption_step(s3, WM_POINTERCAPTURECHANGED, 21, None, false);
+        assert_eq!((s4, o4), (TouchCapState::Idle, TouchCapOut::Visual(None)));
+        let (s5, _) = touch_caption_step(s4, WM_POINTERDOWN, 30, None, false);
+        assert_eq!((s5, TouchCapOut::Pass), (TouchCapState::Idle, TouchCapOut::Pass), "window touch works again after capture loss");
+    }
+
 }
 
 pub unsafe fn init(hwnd: HWND, dpi: i32) {
@@ -286,46 +414,46 @@ unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
                 _ => None,
             }
         }
-        0x0245 | 0x0246 | 0x0247 | 0x0248 => {
-            // WM_POINTERDOWN / UPDATE / UP / CANCEL on caption buttons for touch: consume so Windows does not also send
-            // a promoted WM_LBUTTONDOWN/UP (double activation).
-            use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO};
-            let id = (wp & 0xffff) as u32;
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_FLAG_CANCELED, POINTER_INFO};
             let mut pi = POINTER_INFO::default();
-            if GetPointerInfo(id, &mut pi) == 0 || pi.pointerType != PT_TOUCH {
-                return None;
+            if GetPointerInfo((wp & 0xffff) as u32, &mut pi) == 0 || pi.pointerType != PT_TOUCH {
+                return None; // mouse / pen keep the normal legacy mouse path untouched
             }
+            let cur = TOUCH_CAP.with(|c| c.get());
+            let cap_state = cur.map_or(TouchCapState::Idle, |(pid, button)| TouchCapState::Pressed { id: pid, button });
             let mut pt = POINT { x: pi.ptPixelLocation.x, y: pi.ptPixelLocation.y };
             ScreenToClient(hwnd, &mut pt);
             let mut cr = RECT::default();
             GetClientRect(hwnd, &mut cr);
-            let button = button_at(hwnd, cr.right, pt.x, pt.y);
-            match msg {
-                0x0245 if button.is_some() => {
-                    TOUCH_BTN.with(|c| c.set(button));
-                    state(hwnd, |hover, down| { hover.set(button); down.set(button); });
-                    SetCapture(hwnd);
+            let over = button_at(hwnd, cr.right, pt.x, pt.y);
+            let canceled = pi.pointerFlags & POINTER_FLAG_CANCELED != 0;
+            let (next_cap_state, out) = touch_caption_step(cap_state, msg, pi.pointerId, over, canceled);
+            let next_cell = match next_cap_state {
+                TouchCapState::Idle => None,
+                TouchCapState::Pressed { id: pid, button } => Some((pid, button)),
+            };
+            TOUCH_CAP.with(|c| c.set(next_cell));
+            match out {
+                TouchCapOut::Pass => None,
+                TouchCapOut::Swallow => Some(0),
+                TouchCapOut::Visual(down) => {
+                    state(hwnd, |hover, dn| {
+                        hover.set(down);
+                        dn.set(down);
+                    });
                     invalidate_caption(hwnd);
                     Some(0)
                 }
-                0x0245 | 0x0246 => Some(0),
-                0x0247 if TOUCH_BTN.with(|c| c.get()).is_some() => {
-                    let down = TOUCH_BTN.with(|c| c.take());
-                    state(hwnd, |hover, dn| { hover.set(button); dn.set(None); });
-                    if GetCapture() == hwnd { ReleaseCapture(); }
+                TouchCapOut::Invoke(b) => {
+                    state(hwnd, |hover, dn| {
+                        hover.set(None);
+                        dn.set(None);
+                    });
                     invalidate_caption(hwnd);
-                    if let Some(d) = down.filter(|d| Some(*d) == button) { invoke_button(hwnd, d); }
+                    invoke_button(hwnd, b);
                     Some(0)
                 }
-                0x0247 | 0x0248 => {
-                    if TOUCH_BTN.with(|c| c.take()).is_some() {
-                        state(hwnd, |hover, dn| { hover.set(None); dn.set(None); });
-                        if GetCapture() == hwnd { ReleaseCapture(); }
-                        invalidate_caption(hwnd);
-                    }
-                    None
-                }
-                _ => None,
             }
         }
         WM_NCMOUSEMOVE => {

@@ -164,6 +164,10 @@ fn scroll_by(h: HWND, delta: i32) {
         let pos = match *b { Some((pos, _)) => pos, None => cur };
         *b = Some((pos, Instant::now()));
     });
+    if to == with(|s| s.scroll_target) && with(|s| s.scroll) == to {
+        stop_wheel_chase(h);
+        return;
+    }
     with(|s| {
         s.scroll_target = to;
         s.scroll_t0 = None;
@@ -375,14 +379,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 }
             });
-            with(|s| {
+            let changed = with(|s| {
+                let old = s.scroll;
                 s.scroll = next.round() as i32;
                 s.scroll_from = s.scroll;
+                s.scroll != old
             });
             if finished {
                 KillTimer(h, T_WHEEL);
             }
-            InvalidateRect(h, null(), 0);
+            if changed {
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_TIMER if wp == T_SCROLL => {
@@ -448,8 +456,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         0x02A3 => {
-            with(|s| s.hot = Hit::None);
-            InvalidateRect(h, null(), 0);
+            if with(|s| std::mem::replace(&mut s.hot, Hit::None)) != Hit::None {
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_LBUTTONDOWN => {

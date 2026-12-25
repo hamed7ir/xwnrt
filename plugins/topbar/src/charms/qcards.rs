@@ -477,8 +477,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         0x02A3 => {
-            with(|q| q.hot = -1);
-            InvalidateRect(h, null(), 0);
+            if with(|q| std::mem::replace(&mut q.hot, -1)) != -1 {
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_LBUTTONDOWN => {

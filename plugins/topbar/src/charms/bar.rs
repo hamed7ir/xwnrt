@@ -494,8 +494,10 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         0x02A3 => {
-            set(|s| s.hot = -1);
-            InvalidateRect(h, null(), 0);
+            if st().hot != -1 {
+                set(|s| s.hot = -1);
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_LBUTTONUP => {

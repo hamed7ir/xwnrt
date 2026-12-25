@@ -2573,18 +2573,21 @@ unsafe fn scroll_by(h: HWND, delta: i32) {
 /// 1:1 finger drag scroll (cancels any running glide so content tracks the finger immediately).
 unsafe fn scroll_drag_by(h: HWND, delta: i32) {
     let max_s = with(|s| body_max_scroll(h, &s.model));
-    let next = with(|s| {
+    let changed = with(|s| {
+        let old = s.scroll;
+        let had_t = s.scroll_t0.is_some();
         let v = (s.scroll + delta).clamp(0, max_s);
         s.scroll = v;
         s.scroll_target = v;
         s.scroll_from = v;
         s.scroll_t0 = None;
-        v
+        v != old || had_t
     });
-    let _ = next;
     KillTimer(h, T_SCROLL);
     stop_wheel_chase(h);
-    InvalidateRect(h, null(), 0);
+    if changed {
+        InvalidateRect(h, null(), 0);
+    }
 }
 
 /// Converts an item's client rect on pane `h` to screen coordinates (for anchoring floating glass cards).
@@ -3226,8 +3229,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         0x02A3 => { // WM_MOUSELEAVE
-            with(|s| s.hot = Hit::None);
-            InvalidateRect(h, null(), 0);
+            if with(|s| std::mem::replace(&mut s.hot, Hit::None)) != Hit::None {
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_LBUTTONDOWN => {

@@ -57,6 +57,7 @@ struct Store {
     busy: Option<String>, // the file being downloaded
     own: bool,            // winrust-rt: WinRust's own blur is painted under the window
     glass: bool,          // winrust-rt: Windows' blur / clear glass behind it, drawn per pixel (text and cards solid)
+    tpan: Option<winrust_common::touch::PanDrag>, // finger-drag scroll on the card grid
 }
 thread_local!(static S: RefCell<Store> = RefCell::new(Store::default()));
 
@@ -285,7 +286,56 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let top = (p.y as f32) < TITLE_H as f32 * ss(|s| s.scale);
             if top && !matches!(hit_at(p.x, p.y), Some(Hit::Close | Hit::Min)) { HTCAPTION as isize } else { HTCLIENT as isize }
         }
+        WM_LBUTTONDOWN => {
+            if winrust_common::touch::touch_mouse_message() {
+                let (x, y) = pos();
+                let scale = ss(|s| s.scale);
+                let ly = (y as f32 / scale) as i32;
+                if ly >= GRID_TOP && ly < SH - FOOT_H {
+                    let maxs = max_scroll(shown().len()) as f64;
+                    let cur = ss(|s| s.scroll) as f64;
+                    let (lx, lyf) = (x as f32 / scale, y as f32 / scale);
+                    ss(|s| {
+                        winrust_common::touch::pan_step(&mut s.tpan, WM_LBUTTONDOWN, lx as i32, lyf as i32, cur, maxs, 10);
+                    });
+                    SetCapture(h);
+                    return 0;
+                }
+            }
+            0
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            ss(|s| {
+                if s.tpan.is_some() {
+                    winrust_common::touch::pan_step(&mut s.tpan, m, 0, 0, 0.0, 0.0, 0);
+                }
+            });
+            0
+        }
         WM_MOUSEMOVE => {
+            if ss(|s| s.tpan.is_some()) {
+                let (x, y) = pos();
+                let scale = ss(|s| s.scale);
+                let maxs = max_scroll(shown().len()) as f64;
+                let (lx, ly) = ((x as f32 / scale) as i32, (y as f32 / scale) as i32);
+                if let winrust_common::touch::PanOut::Consume { scroll, .. } =
+                    ss(|s| winrust_common::touch::pan_step(&mut s.tpan, WM_MOUSEMOVE, lx, ly, s.scroll as f64, maxs, 10))
+                {
+                    let changed = match scroll {
+                        Some(v) => ss(|s| {
+                            let ns = v.round().clamp(0.0, maxs) as i32;
+                            let old = s.scroll;
+                            s.scroll = ns;
+                            s.scroll != old
+                        }),
+                        None => false,
+                    };
+                    if changed {
+                        InvalidateRect(h, null(), 0);
+                    }
+                }
+                return 0;
+            }
             let hv = hit_at(pos().0, pos().1);
             if ss(|s| std::mem::replace(&mut s.hover, hv)) != hv {
                 InvalidateRect(h, null(), 0);
@@ -298,6 +348,20 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             1
         }
         WM_LBUTTONUP => {
+            if ss(|s| s.tpan.is_some()) {
+                let (x, y) = pos();
+                let scale = ss(|s| s.scale);
+                let maxs = max_scroll(shown().len()) as f64;
+                let (lx, ly) = ((x as f32 / scale) as i32, (y as f32 / scale) as i32);
+                let out = ss(|s| winrust_common::touch::pan_step(&mut s.tpan, WM_LBUTTONUP, lx, ly, s.scroll as f64, maxs, 10));
+                if GetCapture() == h {
+                    ReleaseCapture();
+                }
+                if !matches!(out, winrust_common::touch::PanOut::Consume { tap: Some(_), .. }) {
+                    InvalidateRect(h, null(), 0);
+                    return 0;
+                }
+            }
             click(h, hit_at(pos().0, pos().1));
             0
         }

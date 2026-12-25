@@ -346,9 +346,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_LBUTTONDOWN => {
+                let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
                 let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                 let act = APP.with_borrow_mut(|a| {
-                    let id = a.hot.and_then(|n| a.cells.get(n))?.1;
+                    // Hit-test the actual press point: touch promotion does not guarantee hover before down.
+                    let n = a.cells.iter().position(|(r, _)| x >= r.left && x < r.right && y >= r.top && y < r.bottom);
+                    a.hot = n;
+                    let id = n.and_then(|n| a.cells.get(n))?.1;
                     let t = a.tree.as_ref()?;
                     let path = path_of(&t.recs, id, a.drive).0;
                     if t.recs[&id].dir && !ctrl {
