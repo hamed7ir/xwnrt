@@ -2930,8 +2930,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             if it.mask & LVIF_TEXT != 0 && it.cchTextMax > 0 {
                                 let s = if r.hdr { if it.iSubItem == 0 { r.name[1..].to_string() } else { String::new() } } else { match it.iSubItem { 0 if this_pc(dir) => computer_label(&r.name), 0 => shown_name(&r.name, desk()), 1 => date_text(r.time), 2 => type_text(&r.name, r.dir), _ if r.dir && r.size == 0 => String::new(), _ => size_text(r.size) } };
                                 let u: Vec<u16> = s.encode_utf16().take(it.cchTextMax as usize - 1).collect();
-                                ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, u.len());
-                                *it.pszText.add(u.len()) = 0;
+                                let n = utf16_prefix_len(&u); // never hand SysListView32 half of a surrogate pair
+                                ptr::copy_nonoverlapping(u.as_ptr(), it.pszText, n);
+                                *it.pszText.add(n) = 0;
                             }
                             if r.hdr { if it.mask & LVIF_IMAGE != 0 { it.iImage = I_IMAGENONE; } return; }
                             if it.mask & LVIF_IMAGE != 0 && *thumbs {
@@ -3380,7 +3381,26 @@ fn main() {
 
 
 #[cfg(test)]
+/// Length of `u` without a trailing lone high surrogate (truncation cut an emoji/CJK surrogate pair in half).
+fn utf16_prefix_len(u: &[u16]) -> usize {
+    match u.last() {
+        Some(&last) if (0xD800..=0xDBFF).contains(&last) => u.len() - 1,
+        _ => u.len(),
+    }
+}
+
 mod tests {
+    #[test]
+    fn lv_item_text_never_splits_a_surrogate_pair() {
+        let s = "a\u{1F600}b";
+        let u: Vec<u16> = s.encode_utf16().collect();
+        assert_eq!(u.len(), 4);
+        assert_eq!(super::utf16_prefix_len(&u[..2]), 1); // 'a' + lone high surrogate of the emoji -> drop the half
+        assert_eq!(super::utf16_prefix_len(&u[..3]), 3); // whole emoji fits
+        assert_eq!(super::utf16_prefix_len(&u[..1]), 1);
+        assert_eq!(super::utf16_prefix_len(&[]), 0);
+    }
+
     #[test]
     fn a_tab_request_names_the_folder_and_the_file() {
         assert_eq!(super::parse_tab("C:\\a\0b.txt"), Some(("C:\\a".into(), Some("b.txt".into()))));

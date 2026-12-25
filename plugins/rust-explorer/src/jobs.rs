@@ -98,19 +98,49 @@ type Entry = (PathBuf, PathBuf, Option<u64>);
 
 /// Everything under `src`, folders before their contents. Links and junctions to folders are not followed (no loops).
 fn walk(src: &Path, rel: PathBuf, out: &mut Vec<Entry>) -> std::io::Result<()> {
+    use std::os::windows::fs::MetadataExt;
     let md = fs::symlink_metadata(src)?;
-    if md.is_dir() {
+    let reparse = md.file_attributes() & 0x400 != 0; // junctions/reparse dirs must be checked before is_dir()
+    if reparse && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
+        // a directory junction/symlink: skipped on purpose (no loops, never walk into another tree)
+    } else if md.is_dir() {
         out.push((src.to_path_buf(), rel.clone(), None));
-        for e in fs::read_dir(src)? {
-            let e = e?;
-            walk(&e.path(), rel.join(e.file_name()), out)?;
+        if let Ok(rd) = fs::read_dir(src) {
+            for e in rd.flatten() {
+                // one unreadable child (permission denied / vanished mid-copy) must not abort the whole job
+                let _ = walk(&e.path(), rel.join(e.file_name()), out);
+            }
         }
-    } else if md.file_type().is_symlink() && fs::metadata(src).is_ok_and(|m| m.is_dir()) {
-        // a directory link: skipped on purpose
     } else {
         out.push((src.to_path_buf(), rel, Some(fs::metadata(src).map_or(md.len(), |m| m.len()))));
     }
     Ok(())
+}
+
+/// Canonical path without the `\\?\` verbatim prefix, compared case-insensitively at path component boundaries.
+fn canon_key(p: &Path) -> String {
+    let c = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let mut s = c.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_string();
+    }
+    let unc = s.starts_with("\\\\");
+    let mut parts: Vec<&str> = Vec::new();
+    for part in s.split('\\') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." { let _ = parts.pop(); } else { parts.push(part); }
+    }
+    let body = parts.join("\\");
+    let full = if unc { format!(r"\\{body}") } else { body };
+    full.trim_end_matches('\\').to_lowercase()
+}
+
+fn same_or_inside(child: &str, parent: &str) -> bool {
+    child == parent || child.strip_prefix(parent).is_some_and(|rest| rest.starts_with('\\'))
 }
 
 /// `name`, or "name (2).ext", "name (3).ext"... the first that does not exist in `dir`.
@@ -124,7 +154,11 @@ pub fn free_name(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 
 /// Plain paths on a drive (not shell items like a phone or a library), and the destination not inside a source.
 pub fn can_fast_copy(from: &[PathBuf], to: &Path) -> bool {
-    to.is_dir() && to.has_root() && !from.is_empty() && from.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok() && !to.starts_with(p))
+    if !(to.is_dir() && to.has_root() && !from.is_empty() && from.iter().all(|p| p.has_root() && fs::symlink_metadata(p).is_ok())) {
+        return false;
+    }
+    let to_c = canon_key(to);
+    from.iter().all(|p| !same_or_inside(&to_c, &canon_key(p)))
 }
 
 /// Some source's name is already taken in `to` (its own folder included).
@@ -366,6 +400,37 @@ mod tests {
         fs::write(root.join("src/one.txt"), "hello").unwrap();
         fs::write(root.join("src/a/two.bin"), vec![7u8; 300_000]).unwrap();
         fs::write(root.join("src/a/b/empty"), "").unwrap();
+    }
+
+    #[test]
+    fn same_or_inside_respects_component_boundaries_and_verbatim_paths() {
+        assert!(same_or_inside("c:\\users\\a\\sub", "c:\\users\\a"));
+        assert!(same_or_inside("c:\\users\\a", "c:\\users\\a"));
+        assert!(!same_or_inside("c:\\users\\ab\\sub", "c:\\users\\a"));
+        assert_eq!(canon_key(Path::new(r"\\?\C:\Users\Test\a\..\\b\\")), canon_key(Path::new(r"C:\users\test\b")));
+    }
+
+    #[test]
+    fn walk_skips_directory_junctions() {
+        use std::os::windows::fs::MetadataExt;
+        let root = tmp("junction");
+        fs::create_dir_all(root.join("real/inside")).unwrap();
+        fs::write(root.join("real/inside/f.txt"), "x").unwrap();
+        let link = root.join("jlink");
+        let ok = std::process::Command::new("cmd.exe")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(root.join("real"))
+            .stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null())
+            .status().is_ok_and(|s| s.success());
+        if ok && link.metadata().is_ok_and(|m| m.file_attributes() & 0x400 != 0) {
+            let mut out = Vec::new();
+            walk(&link, PathBuf::from("jlink"), &mut out).unwrap();
+            assert!(out.is_empty(), "junction target must not be walked through: {out:?}");
+            // can_fast_copy must also refuse a destination reached via canonicalization into the source
+            assert!(!can_fast_copy(&[root.join("real")], &root.join("real/inside")));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
