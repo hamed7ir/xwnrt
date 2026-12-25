@@ -732,6 +732,42 @@ impl Canvas {
         }
         self.snap = snap; // its buffer is kept for the next paint
     }
+
+    /// Like `matte`, but forces the glass tint to a specific COLORREF `tint_colorref` (`0x00BBGGRR`) for the whole pane
+    /// and uses `header_a` above `header_y` (the stronger accent header band). Body pixels stay solid white/light text.
+    pub unsafe fn matte_tinted(&mut self, a: u8, tint_colorref: u32, header_y: i32, header_a: u8) {
+        windows_sys::Win32::Graphics::Gdi::GdiFlush();
+        let snap = std::mem::take(&mut self.snap);
+        let c = (tint_colorref & 0xFF) << 16 | (tint_colorref & 0xFF00) | (tint_colorref >> 16 & 0xFF); // COLORREF -> 0x00RRGGBB
+        let a32 = a as u32;
+        let ha = header_a as u32;
+        let (pa, pr, pg, pb) = premultiplied(c, a32);
+        let (pha, phr, phg, phb) = premultiplied(c, ha);
+        let w = self.w.max(1) as usize;
+        for (i, p) in self.px().iter_mut().enumerate() {
+            let rgb = *p & 0x00FF_FFFF;
+            if snap.get(i).is_some_and(|s| s & 0x00FF_FFFF == rgb) {
+                if header_y > 0 && i / w < header_y.max(0) as usize {
+                    *p = pha << 24 | phr << 16 | phg << 8 | phb;
+                } else {
+                    *p = pa << 24 | pr << 16 | pg << 8 | pb;
+                }
+            } else {
+                *p = 0xFF00_0000 | rgb;
+            }
+        }
+        self.snap = snap;
+    }
+
+    #[doc(hidden)]
+    pub fn raw_pixels(&self) -> Vec<u32> {
+        unsafe { std::slice::from_raw_parts(self.bits, (self.w * self.h) as usize).to_vec() }
+    }
+}
+
+#[inline]
+fn premultiplied(c: u32, a: u32) -> (u32, u32, u32, u32) {
+    (a, (c >> 16 & 255) * a / 255, (c >> 8 & 255) * a / 255, (c & 255) * a / 255)
 }
 
 impl Canvas {

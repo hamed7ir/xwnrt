@@ -1,21 +1,25 @@
 //! winrust-rt: the search charm: a pane on the right with a search box; WinRust's search answers (every drive's index,
 //! asked on a worker thread so a slow drive never stops the pane), apps first, then files. Enter or a tap opens.
-use super::draw::{self, rc, sc};
-use std::{cell::RefCell, collections::HashMap, ptr::null, time::Instant};
+use super::{draw::{self, rc, sc}, gicons, settings};
+use crate::{fly::start81, winaccent};
+use std::{cell::RefCell, collections::HashMap, ptr::{null, null_mut}, time::Instant};
 use windows_sys::Win32::{
     Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Graphics::Gdi::*,
+    Graphics::{
+        Gdi::*,
+        GdiPlus::{GdipCreateFromHDC, GdipDeleteGraphics, GdipSetSmoothingMode, GpGraphics, SmoothingModeAntiAlias},
+    },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP},
         Shell::{DefSubclassProc, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass, ShellExecuteW},
         WindowsAndMessaging::*,
     },
 };
-use winrust_common::style::{self, pal};
+use winrust_common::{glass, style};
 
-const PANE_W: i32 = 400;
-const HEAD_H: i32 = 72;
-const BOX_H: i32 = 40;
+const PANE_W: i32 = draw::PANE_W;
+const HEAD_H: i32 = 108; // light `Search` title + scope dropdown above the field
+const BOX_H: i32 = 36;
 const ROW_H: i32 = 52;
 const MAX_ROWS: usize = 16;
 const CLS: &str = "winrust_charms_search";
@@ -23,8 +27,46 @@ const T_ANIM: usize = 1;
 const T_QUERY: usize = 2;
 const T_REFOCUS: usize = 3;
 const T_HOLD: usize = 4;
+const T_SCROLL: usize = 5;
+const SCROLL_DUR_MS: u32 = 170;
 const HOLD_MS: u32 = 450;
 const WM_RESULTS: u32 = WM_APP + 1; // wp = query number, lp = Box<Vec<String>>
+const WHITE: u32 = 0x00FF_FFFF;
+
+/// Search scope offered in the in-pane glass dropdown (`Everywhere` is the default).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SearchScope {
+    Everywhere,
+    Apps,
+    Settings,
+    Files,
+}
+
+pub(crate) const SCOPES: [SearchScope; 4] = [SearchScope::Everywhere, SearchScope::Apps, SearchScope::Settings, SearchScope::Files];
+
+pub(crate) fn scope_label(scope: SearchScope) -> &'static str {
+    match scope {
+        SearchScope::Everywhere => settings::lbl("Everywhere", winrust_common::t!("Везде", "Everywhere", ja: "すべて", pt: "Em qualquer lugar", zh: "所有位置")),
+        SearchScope::Apps => settings::lbl("Apps", winrust_common::t!("Приложения", "Apps", ja: "アプリ", pt: "Aplicativos", zh: "应用")),
+        SearchScope::Settings => settings::lbl("Settings", winrust_common::t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")),
+        SearchScope::Files => settings::lbl("Files", winrust_common::t!("Файлы", "Files", ja: "ファイル", pt: "Arquivos", zh: "文件")),
+    }
+}
+
+fn is_settings_path(p: &str) -> bool {
+    let l = p.to_lowercase();
+    l.ends_with(".cpl") || l.starts_with("ms-settings:") || l.contains("\\administrative tools\\")
+}
+
+/// Pure scope filter over the worker's already ordered & de-duplicated answer (no I/O on the UI thread).
+pub(crate) fn filter_scope(v: &[String], scope: SearchScope) -> Vec<String> {
+    match scope {
+        SearchScope::Everywhere => v.to_vec(),
+        SearchScope::Apps => v.iter().filter(|p| is_app(p)).cloned().collect(),
+        SearchScope::Files => v.iter().filter(|p| !is_app(p) && !is_settings_path(p)).cloned().collect(),
+        SearchScope::Settings => v.iter().filter(|p| is_settings_path(p)).cloned().collect(),
+    }
+}
 
 struct Down {
     index: i32,
@@ -33,7 +75,8 @@ struct Down {
     last_y: i32,
     touch: bool,
     dragging: bool,
-    menu: bool,
+    menu: bool,    vy: f32,
+    t_last: Instant,
 }
 
 struct State {
@@ -46,7 +89,11 @@ struct State {
     rest: RECT,
     fade: u8,
     seq: usize,
+    raw: Vec<String>,
     results: Vec<String>,
+    scope: SearchScope,
+    scope_open: bool,
+    scope_hot: i32,
     sel: i32,
     hot: i32,
     scroll: i32,
@@ -56,10 +103,13 @@ struct State {
     icons: HashMap<String, isize>,
     brush: isize,
     font: isize,
+    scroll_target: i32,
+    scroll_from: i32,
+    scroll_t0: Option<Instant>,
 }
 
 thread_local! {
-    static S: RefCell<State> = RefCell::new(State { wnd: 0, edit: 0, open: false, t0: None, opening: false, own: false, rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0, seq: 0, results: Vec::new(), sel: 0, hot: -1, scroll: 0, content_h: 0, down: None, refocus: 0, icons: HashMap::new(), brush: 0, font: 0 });
+    static S: RefCell<State> = RefCell::new(State { wnd: 0, edit: 0, open: false, t0: None, opening: false, own: false, rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0, seq: 0, raw: Vec::new(), results: Vec::new(), scope: SearchScope::Everywhere, scope_open: false, scope_hot: -1, sel: 0, hot: -1, scroll: 0, content_h: 0, down: None, refocus: 0, icons: HashMap::new(), brush: 0, font: 0, scroll_target: 0, scroll_from: 0, scroll_t0: None });
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
@@ -71,7 +121,21 @@ pub unsafe fn register(hi: HINSTANCE) {
 }
 
 pub fn is_open() -> bool {
-    with(|s| s.open)
+    let (o, w) = with(|s| (s.open, s.wnd as HWND));
+    o && !w.is_null() && unsafe { IsWindow(w) } != 0
+}
+
+/// Re-asserts an already-open Search pane above topmost Start without activation or focus change.
+pub(crate) unsafe fn lift_above_start() {
+    let wnd = with(|s| if s.open { s.wnd as HWND } else { null_mut() });
+    if !wnd.is_null() && IsWindow(wnd) != 0 {
+        SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+}
+
+/// True when `target` is the Search charm window or one of its child controls (e.g. the native edit box).
+pub(super) unsafe fn owns(target: HWND) -> bool {
+    S.with_borrow(|s| s.wnd != 0 && IsWindow(s.wnd as HWND) != 0 && (target == s.wnd as HWND || IsChild(s.wnd as HWND, target) != 0))
 }
 
 /// winrust-rt: server tests. The pane opens far left of every screen, never takes the focus and stays `WS_EX_NOACTIVATE`,
@@ -151,17 +215,60 @@ fn invalidate(h: HWND) {
     unsafe { InvalidateRect(h, null(), 0) };
 }
 
-fn scroll_to(h: HWND, value: i32) {
+fn reset_scroll_now(h: HWND, value: i32) {
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(h, &mut cr) };
     let value = value.clamp(0, max_scroll(cr.bottom));
-    if with(|s| std::mem::replace(&mut s.scroll, value)) != value {
+    let changed = with(|s| {
+        s.scroll_t0 = None;
+        s.scroll_target = value;
+        s.scroll_from = value;
+        std::mem::replace(&mut s.scroll, value) != value
+    });
+    unsafe { KillTimer(h, T_SCROLL) };
+    if changed {
         invalidate(h);
     }
 }
 
+fn scroll_to(h: HWND, value: i32) {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(h, &mut cr) };
+    let value = value.clamp(0, max_scroll(cr.bottom));
+    let animate = !style::reduce_motion() && with(|s| s.open);
+    if !animate {
+        reset_scroll_now(h, value);
+        return;
+    }
+    let (target_now, cur) = with(|s| (s.scroll_target, s.scroll));
+    if target_now == value && with(|s| s.scroll_t0.is_some()) {
+        return;
+    }
+    if target_now == value && cur == value {
+        reset_scroll_now(h, value);
+        return;
+    }
+    with(|s| {
+        s.scroll_from = s.scroll;
+        s.scroll_target = value;
+        s.scroll_t0 = Some(Instant::now());
+    });
+    let _ = cur;
+    unsafe { SetTimer(h, T_SCROLL, 16, None) };
+    invalidate(h);
+}
+
+/// Smooth wheel glide target relative to the in-flight target (not the mid-glide frame offset).
 fn scroll_by(h: HWND, delta: i32) {
-    scroll_to(h, with(|s| s.scroll).saturating_add(delta));
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(h, &mut cr) };
+    let mx = max_scroll(cr.bottom);
+    let base = with(|s| s.scroll_target);
+    scroll_to(h, base.saturating_add(delta).clamp(0, mx));
+}
+
+fn scroll_drag_by(h: HWND, delta: i32) {
+    reset_scroll_now(h, with(|s| s.scroll).saturating_add(delta));
 }
 
 fn ensure_visible(h: HWND, i: i32) {
@@ -180,11 +287,44 @@ fn touch_input() -> bool {
 }
 
 fn box_rect() -> RECT {
-    rc(sc(20), sc(HEAD_H), sc(PANE_W) - sc(20), sc(HEAD_H) + sc(BOX_H))
+    rc(sc(34), sc(HEAD_H), sc(PANE_W) - sc(34), sc(HEAD_H) + sc(BOX_H))
 }
 
-fn pill() -> u32 {
-    style::mix(pal().bg, pal().text, 0.10)
+fn scope_button_rect() -> RECT {
+    rc(sc(34), sc(58), sc(PANE_W) - sc(34), sc(94))
+}
+
+fn scope_option_rect(i: usize) -> RECT {
+    let top = sc(146) + (i as i32) * sc(32);
+    rc(sc(34), top, sc(PANE_W) - sc(34), top + sc(30))
+}
+
+/// `-2` = scope button, `0..4` = scope option (only while open), `-1` = neither.
+fn scope_hit(x: i32, y: i32, open: bool) -> i32 {
+    if draw::inside(&scope_button_rect(), x, y) {
+        return -2;
+    }
+    if open {
+        for i in 0..SCOPES.len() {
+            if draw::inside(&scope_option_rect(i), x, y) {
+                return i as i32;
+            }
+        }
+    }
+    -1
+}
+
+fn magnifier_btn_rect() -> RECT {
+    let b = box_rect();
+    rc(b.right - sc(30), b.top, b.right, b.bottom)
+}
+
+fn field_bg_for(accent: u32) -> u32 {
+    winaccent::dark_accent_surface(accent, 0.26)
+}
+
+fn pane_tint_for(accent: u32) -> u32 {
+    winaccent::dark_accent_surface(accent, 0.34)
 }
 
 pub unsafe fn open() {
@@ -196,6 +336,11 @@ pub unsafe fn open() {
         rest.right -= 20000;
     }
     let (mut wnd, mut edit) = with(|s| (s.wnd as HWND, s.edit as HWND));
+    if !wnd.is_null() && unsafe { IsWindow(wnd) } == 0 {
+        with(|s| { if s.wnd as HWND == wnd { s.wnd = 0; s.edit = 0; s.open = false; s.t0 = None; s.down = None; s.scroll_t0 = None; } });
+        wnd = null_mut();
+        edit = null_mut();
+    }
     if wnd.is_null() {
         wnd = draw::new_window(CLS, !offscreen());
         let e = draw::wide("EDIT");
@@ -213,13 +358,21 @@ pub unsafe fn open() {
     }
     let b = box_rect();
     let eh = sc(22);
-    MoveWindow(edit, b.left + sc(14), (b.top + b.bottom - eh) / 2, b.right - b.left - sc(28), eh, 1);
+    MoveWindow(edit, b.left + sc(12), (b.top + b.bottom - eh) / 2, (b.right - b.left - sc(30) - sc(18)).max(sc(40)), eh, 1);
     SetWindowTextW(edit, draw::wide("").as_ptr());
     SetWindowPos(wnd, HWND_TOPMOST, rest.left + w, rest.top, w, h, SWP_NOACTIVATE);
-    let own = draw::glass_controls(wnd, rest);
+    draw::keep_above_start(wnd);
+    KillTimer(wnd, T_SCROLL);
+    let accent = start81::person_snapshot().accent;
+    let own = draw::glass_on_tinted(wnd, rest, pane_tint_for(accent));
     let old = with(|s| {
-        (s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.results, s.sel, s.hot, s.scroll, s.content_h, s.down, s.refocus) = (true, Some(Instant::now()), true, own, rest, 0, Vec::new(), 0, -1, 0, 0, None, 0);
-        std::mem::replace(&mut s.brush, CreateSolidBrush(pill()) as isize)
+        (s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.raw, s.results, s.sel, s.hot, s.scroll, s.content_h, s.down, s.refocus) = (true, Some(Instant::now()), true, own, rest, 0, Vec::new(), Vec::new(), 0, -1, 0, 0, None, 0);
+        s.scroll_target = 0;
+        s.scroll_from = 0;
+        s.scroll_t0 = None;
+        s.scope = SearchScope::Everywhere;
+        (s.scope_open, s.scope_hot) = (false, -1);
+        std::mem::replace(&mut s.brush, CreateSolidBrush(field_bg_for(accent)) as isize)
     });
     if old != 0 {
         DeleteObject(old as _);
@@ -238,14 +391,24 @@ pub unsafe fn close() {
     if !open {
         return;
     }
+    if wnd == 0 || unsafe { IsWindow(wnd as HWND) } == 0 {
+        with(|s| { s.open = false; s.wnd = 0; s.edit = 0; s.t0 = None; s.down = None; s.scroll_t0 = None; });
+        return;
+    }
     cancel_down(wnd as HWND);
     with(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
     KillTimer(wnd as HWND, T_REFOCUS);
+    KillTimer(wnd as HWND, T_SCROLL);
+    with(|s| { s.scroll_t0 = None; s.scroll_target = s.scroll; });
     SetTimer(wnd as HWND, T_ANIM, 15, None);
 }
 
 unsafe fn step() {
     let (wnd, rest, t0, opening) = with(|s| (s.wnd as HWND, s.rest, s.t0, s.opening));
+    if wnd.is_null() || unsafe { IsWindow(wnd) } == 0 {
+        with(|s| { if s.wnd as HWND == wnd { s.open = false; s.wnd = 0; s.edit = 0; s.t0 = None; } });
+        return;
+    }
     let Some(t0) = t0 else { return };
     let w = rest.right - rest.left;
     let (off, fade, moving) = draw::slide(t0, if opening { w } else { 0 }, if opening { 0 } else { w }, opening);
@@ -273,7 +436,12 @@ unsafe fn query(h: HWND) {
         s.seq
     });
     if q.is_empty() {
-        with(|s| (s.results, s.sel, s.scroll, s.content_h) = (Vec::new(), 0, 0, 0));
+        with(|s| {
+            s.raw.clear();
+            (s.results, s.sel, s.scroll, s.content_h) = (Vec::new(), 0, 0, 0);
+            s.scroll_target = 0;
+            s.scroll_t0 = None;
+        });
         InvalidateRect(h, null(), 0);
         return;
     }
@@ -292,55 +460,181 @@ unsafe fn launch(i: i32) {
     }
 }
 
-unsafe fn paint(h: HWND, wdc: HDC) {
-    let (own, rest, fade, results, sel, hot) = with(|s| (s.own, s.rest, s.fade, s.results.clone(), s.sel, s.hot));
-    draw::paint(h, wdc, own, rest, fade, |dc, w, ht| {
-        let p = pal();
-        draw::fill(dc, rc(0, 0, 1, ht), p.line);
-        let (fh, fn_, fs) = (draw::font(28, 300, style::ui_face()), draw::font(14, 600, style::ui_face()), draw::font(12, 400, style::ui_face()));
-        draw::text(dc, winrust_common::t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"), rc(sc(20), sc(16), w - sc(20), sc(60)), p.text, fh, DT_LEFT);
-        draw::round(dc, box_rect(), pill(), sc(10));
-        let content_h = results.len() as i32 * sc(ROW_H);
-        let max = (content_h - (ht - list_top())).max(0);
-        with(|s| {
-            s.content_h = content_h;
-            s.scroll = s.scroll.clamp(0, max);
-        });
-        let saved = SaveDC(dc);
-        IntersectClipRect(dc, 0, list_top(), w, ht);
-        for (i, r) in results.iter().enumerate() {
-            let rr = row(i as i32);
-            if rr.bottom <= list_top() {
-                continue;
-            }
-            if rr.top >= ht {
-                break;
-            }
-            if i as i32 == sel || i as i32 == hot {
-                draw::round(dc, rr, if i as i32 == sel { p.active } else { p.hover }, sc(8));
-            }
-            let ic = icon(r);
+/// Draws the scope dropdown options (opaque dark accent surface so rows underneath never bleed through; never white).
+unsafe fn paint_scope_options(dc: HDC, g: *mut GpGraphics, accent: u32, scope: SearchScope, scope_hot: i32) {
+    let bg = winaccent::dark_accent_surface(accent, 0.42);
+    let last = scope_option_rect(SCOPES.len() - 1);
+    draw::round(dc, rc(scope_option_rect(0).left - sc(2), scope_option_rect(0).top - sc(2), last.right + sc(2), last.bottom + sc(2)), bg, sc(4));
+    let f = draw::font(13, 400, style::ui_face());
+    for (i, sc_opt) in SCOPES.iter().enumerate() {
+        let r = scope_option_rect(i);
+        if scope_hot == i as i32 {
+            gicons::fill_alpha(g, r, WHITE, 28);
+        } else if *sc_opt == scope {
+            gicons::fill_alpha(g, r, accent, 70);
+        }
+        draw::text(dc, scope_label(*sc_opt), rc(r.left + sc(12), r.top, r.right - sc(8), r.bottom), WHITE, f, DT_LEFT);
+    }
+    DeleteObject(f as _);
+}
+
+/// Pure body painter (given `dc` already holding the accent-tinted glass background): title, scope dropdown, dark field
+/// with light border and live-accent square magnifier button, white text result rows. No shell icons when `icons` is None.
+pub(crate) unsafe fn paint_search_body_into(dc: HDC, w: i32, ht: i32, accent: u32, scope: SearchScope, scope_open: bool, scope_hot: i32, rows: &[(Option<HICON>, String, String)], sel: i32, hot: i32, scroll: i32) {
+    let tint = pane_tint_for(accent);
+    let field_bg = field_bg_for(accent);
+    let sub_col = style::mix(WHITE, tint, 0.35);
+    draw::fill(dc, rc(0, 0, 1, ht), 0x0032_3232);
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let (fh, fn_, fs, fscope) = (draw::font(28, 300, style::ui_face()), draw::font(14, 600, style::ui_face()), draw::font(12, 400, style::ui_face()), draw::font(13, 400, style::ui_face()));
+    let title = settings::lbl("Search", winrust_common::t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"));
+    draw::text(dc, title, rc(sc(34), sc(16), w - sc(34), sc(54)), WHITE, fh, DT_LEFT);
+
+    // Scope button (`Everywhere  v`) on a subtle dark glass pill with chevron at the right.
+    let sb = scope_button_rect();
+    if scope_hot == -2 {
+        draw::round(dc, sb, field_bg, sc(3));
+    }
+    let slbl = scope_label(scope);
+    draw::text(dc, slbl, rc(sb.left, sb.top, sb.right - sc(30), sb.bottom), WHITE, fscope, DT_LEFT | DT_SINGLELINE);
+    let old_sf = SelectObject(dc, fscope as _);
+    let mut ssz = std::mem::zeroed();
+    let swide: Vec<u16> = slbl.encode_utf16().collect();
+    GetTextExtentPoint32W(dc, swide.as_ptr(), swide.len() as i32, &mut ssz);
+    SelectObject(dc, old_sf);
+    gicons::chevron_down(g, (sb.left + ssz.cx + sc(12)) as f32, ((sb.top + sb.bottom) / 2) as f32, (sc(4) as f32).max(3.0), WHITE, (w as f32 / PANE_W as f32).max(1.0));
+
+    // Search field: dark-accent surface (seamless with the EDIT child's solid background), light border, accent button.
+    let b = box_rect();
+    draw::round(dc, b, field_bg, sc(4));
+    gicons::stroke_alpha(g, b, WHITE, 130, 1.0);
+    let mb = magnifier_btn_rect();
+    draw::fill(dc, rc(mb.left, mb.top + 1, mb.right - 1, mb.bottom - 1), accent);
+    gicons::draw(g, gicons::Kind::Magnifier, rc(mb.left + sc(8), mb.top + sc(8), mb.right - sc(8), mb.bottom - sc(8)), WHITE, 0, (w as f32 / PANE_W as f32).max(1.0));
+
+    // Results rows (icon at +12, text at +48 as existing tests check).
+    let content_h = rows.len() as i32 * sc(ROW_H);
+    let max = (content_h - (ht - list_top())).max(0);
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, 0, list_top(), w, ht);
+    for (i, (ic, name, sub)) in rows.iter().enumerate() {
+        let rr = row_at(i as i32, scroll);
+        if rr.bottom <= list_top() {
+            continue;
+        }
+        if rr.top >= ht {
+            break;
+        }
+        if i as i32 == sel || i as i32 == hot {
+            gicons::fill_alpha(g, rr, WHITE, if i as i32 == sel { 40 } else { 24 });
+        }
+        if let Some(ic) = ic {
             if !ic.is_null() {
-                DrawIconEx(dc, rr.left + sc(12), (rr.top + rr.bottom - sc(24)) / 2, ic, sc(24), sc(24), 0, std::ptr::null_mut(), DI_NORMAL);
+                DrawIconEx(dc, rr.left + sc(12), (rr.top + rr.bottom - sc(24)) / 2, *ic, sc(24), sc(24), 0, null_mut(), DI_NORMAL);
             }
-            let (name, sub) = labels(r);
-            draw::text(dc, &name, rc(rr.left + sc(48), rr.top + sc(6), rr.right - sc(10), rr.top + sc(28)), p.text, fn_, DT_LEFT | DT_END_ELLIPSIS);
-            draw::text(dc, &sub, rc(rr.left + sc(48), rr.top + sc(28), rr.right - sc(10), rr.bottom - sc(4)), p.dim, fs, DT_LEFT | DT_PATH_ELLIPSIS);
         }
-        RestoreDC(dc, saved);
-        if max > 0 {
-            let track = rc(w - sc(5), list_top() + sc(4), w - sc(2), ht - sc(4));
-            let shown = (ht - list_top()).max(1);
-            let thumb_h = ((track.bottom - track.top) as i64 * shown as i64 / content_h.max(1) as i64) as i32;
-            let travel = track.bottom - track.top - thumb_h.max(sc(18));
-            let thumb_y = track.top + (travel as i64 * with(|s| s.scroll) as i64 / max as i64) as i32;
-            draw::round(dc, track, style::mix(p.bg, p.text, 0.08), sc(2));
-            draw::round(dc, rc(track.left, thumb_y, track.right, thumb_y + thumb_h.max(sc(18))), style::mix(p.bg, p.text, 0.28), sc(2));
-        }
-        for f in [fh, fn_, fs] {
-            DeleteObject(f as _);
-        }
+        draw::text(dc, name, rc(rr.left + sc(48), rr.top + sc(6), rr.right - sc(10), rr.top + sc(28)), WHITE, fn_, DT_LEFT | DT_END_ELLIPSIS);
+        draw::text(dc, sub, rc(rr.left + sc(48), rr.top + sc(28), rr.right - sc(10), rr.bottom - sc(4)), sub_col, fs, DT_LEFT | DT_PATH_ELLIPSIS);
+    }
+    RestoreDC(dc, saved);
+    if max > 0 {
+        let track = rc(w - sc(5), list_top() + sc(4), w - sc(2), ht - sc(4));
+        let shown = (ht - list_top()).max(1);
+        let thumb_h = ((track.bottom - track.top) as i64 * shown as i64 / content_h.max(1) as i64) as i32;
+        let travel = track.bottom - track.top - thumb_h.max(sc(18));
+        let thumb_y = track.top + (travel as i64 * scroll as i64 / max as i64) as i32;
+        gicons::fill_alpha(g, track, WHITE, 22);
+        gicons::fill_alpha(g, rc(track.left, thumb_y, track.right, thumb_y + thumb_h.max(sc(18))), WHITE, 95);
+    }
+
+    // Scope dropdown options painted on top of rows while open.
+    if scope_open {
+        paint_scope_options(dc, g, accent, scope, scope_hot);
+    }
+
+    for f in [fh, fn_, fs, fscope] {
+        DeleteObject(f as _);
+    }
+    GdipDeleteGraphics(g);
+}
+
+fn apply_scope(h: HWND, scope: SearchScope) {
+    with(|s| {
+        s.scope = scope;
+        s.scope_open = false;
+        s.scope_hot = -1;
+        s.results = filter_scope(&s.raw, scope);
+        s.sel = 0;
+        s.hot = -1;
+        s.scroll = 0;
+        s.scroll_target = 0;
+        s.scroll_t0 = None;
+        s.content_h = s.results.len() as i32 * sc(ROW_H);
     });
+    invalidate(h);
+}
+
+unsafe fn paint(h: HWND, wdc: HDC) {
+    let _part = glass::scope(glass::Part::Panels);
+    let mut cr: RECT = std::mem::zeroed();
+    GetClientRect(h, &mut cr);
+    let (w, ht) = (cr.right.max(1), cr.bottom.max(1));
+    let (own, rest, fade, results, sel, hot, _, accent, scope, scope_open, scope_hot) = with(|s| {
+        (s.own, s.rest, s.fade, s.results.clone(), s.sel, s.hot, s.scroll, start81::person_snapshot().accent, s.scope, s.scope_open, s.scope_hot)
+    });
+    let tint = pane_tint_for(accent);
+    let alpha = glass::panel_glass_alpha().max(150);
+    let mut canvas = if glass::is_per_pixel(h) { glass::Canvas::new(wdc, w, ht) } else { None };
+    let (dc, bmp) = match &canvas {
+        Some(c) => (c.dc, null_mut()),
+        None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, w, ht)),
+    };
+    if dc.is_null() || (canvas.is_none() && bmp.is_null()) {
+        if !bmp.is_null() { DeleteObject(bmp as _); }
+        if !dc.is_null() { DeleteDC(dc); }
+        return;
+    }
+    let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp as _) };
+    let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, tint, false);
+    if !blurred {
+        draw::fill(dc, rc(0, 0, w, ht), tint);
+    }
+    if let Some(c) = canvas.as_mut() {
+        c.snapshot();
+    }
+    let content_h = results.len() as i32 * sc(ROW_H);
+    let max = (content_h - (ht - list_top())).max(0);
+    with(|s| {
+        s.content_h = content_h;
+        s.scroll = s.scroll.clamp(0, max);
+    });
+    let scroll = with(|s| s.scroll);
+    // Resolve icons BEFORE painting into rows (icon() borrows S mutably, outside of `with`).
+    let mut icons = Vec::with_capacity(results.len());
+    for r in &results {
+        icons.push(icon(r));
+    }
+    let rows: Vec<(Option<HICON>, String, String)> = results.iter().enumerate().map(|(i, r)| {
+        let (name, sub) = labels(r);
+        (Some(icons[i]), name, sub)
+    }).collect();
+    paint_search_body_into(dc, w, ht, accent, scope, scope_open, scope_hot, &rows, sel, hot, scroll);
+    match canvas.as_mut() {
+        Some(c) => {
+            c.matte_tinted(alpha, tint, 0, alpha);
+            glass::present(wdc, c, fade);
+        }
+        None => {
+            BitBlt(wdc, 0, 0, w, ht, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp as _);
+            DeleteDC(dc);
+        }
+    }
 }
 
 fn at_scrolled(x: i32, y: i32, n: usize, scroll: i32) -> i32 {
@@ -419,7 +713,7 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
     }
     if m == WM_MOUSEWHEEL {
         let delta = (wp >> 16) as u16 as i16 as i32;
-        scroll_by(GetParent(h), -delta / 120 * 3 * sc(ROW_H));
+        scroll_by(GetParent(h), -delta / 120 * 2 * sc(ROW_H));
         return 0;
     }
     if m == WM_KEYDOWN {
@@ -458,6 +752,26 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     match m {
+        WM_TIMER if wp == T_SCROLL => {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let mx = max_scroll(cr.bottom);
+            let done = with(|s| {
+                let Some(t0) = s.scroll_t0 else {
+                    s.scroll_target = s.scroll;
+                    return true;
+                };
+                let (v, moving) = draw::smooth_scroll_value(s.scroll_from, s.scroll_target, t0.elapsed().as_millis() as u32, SCROLL_DUR_MS);
+                s.scroll = v.clamp(0, mx);
+                !moving
+            });
+            if done {
+                KillTimer(h, T_SCROLL);
+                with(|s| s.scroll_t0 = None);
+            }
+            invalidate(h);
+            0
+        }
         WM_TIMER if wp == T_ANIM => {
             step();
             0
@@ -522,8 +836,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if with(|s| s.seq) == wp {
                 cancel_down(h);
                 with(|s| {
-                    s.content_h = v.len() as i32 * sc(ROW_H);
-                    (s.results, s.sel, s.hot, s.scroll) = (v, 0, -1, 0);
+                    let filtered = filter_scope(&v, s.scope);
+                    s.content_h = filtered.len() as i32 * sc(ROW_H);
+                    s.raw = v;
+                    (s.results, s.sel, s.hot, s.scroll) = (filtered, 0, -1, 0);
+                    s.scroll_target = 0;
+                    s.scroll_t0 = None;
                 });
                 InvalidateRect(h, null(), 0);
             }
@@ -531,9 +849,40 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_CTLCOLOREDIT => {
             let dc = wp as HDC;
-            SetTextColor(dc, pal().text);
-            SetBkColor(dc, pill());
+            SetTextColor(dc, WHITE);
+            let accent = start81::person_snapshot().accent;
+            SetBkColor(dc, field_bg_for(accent));
             with(|s| s.brush)
+        }
+        m if m == style::msg() => {
+            // Live accent change: refresh the magnifier button, field background and glass tint without closing.
+            let accent = start81::person_snapshot().accent;
+            let new_brush = CreateSolidBrush(field_bg_for(accent)) as isize;
+            let edit = with(|s| s.edit as HWND);
+            let old = with(|s| std::mem::replace(&mut s.brush, new_brush));
+            if old != 0 {
+                DeleteObject(old as _);
+            }
+            let _part = glass::scope(glass::Part::Panels);
+            if glass::is_per_pixel(h) {
+                glass::apply(h, pane_tint_for(accent));
+            }
+            if !edit.is_null() {
+                InvalidateRect(edit, null(), 0);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(h, T_ANIM);
+            KillTimer(h, T_QUERY);
+            KillTimer(h, T_REFOCUS);
+            KillTimer(h, T_HOLD);
+            KillTimer(h, T_SCROLL);
+            if with(|s| s.wnd as HWND) == h {
+                with(|s| { s.open = false; s.wnd = 0; s.edit = 0; s.t0 = None; s.opening = false; s.down = None; s.scroll_t0 = None; });
+            }
+            0
         }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
@@ -558,18 +907,36 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 let delta = d.last_y - y;
                 d.last_y = y;
+                if d.dragging {
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(d.t_last).as_secs_f32() * 1000.0;
+                    d.t_last = now;
+                    if (4.0..=80.0).contains(&dt) {
+                        let inst = delta as f32 / dt;
+                        d.vy = d.vy * 0.25 + inst * 0.75;
+                    } else if dt > 80.0 {
+                        d.vy = 0.0;
+                    }
+                }
                 Some((d.dragging, delta))
             });
             if let Some((dragging, delta)) = drag {
                 if dragging {
                     KillTimer(h, T_HOLD);
-                    scroll_by(h, delta);
+                    scroll_drag_by(h, delta);
                     return 0;
                 }
             }
+            let scope_open = with(|s| s.scope_open);
+            let sh = scope_hit(x, y, scope_open);
             let n = with(|s| s.results.len());
-            let i = at(x, y, n);
-            if with(|s| std::mem::replace(&mut s.hot, i)) != i {
+            let i = if sh != -1 || scope_open { -1 } else { at(x, y, n) };
+            let changed_hot = with(|s| {
+                let a = std::mem::replace(&mut s.hot, i);
+                let b = std::mem::replace(&mut s.scope_hot, sh);
+                a != i || b != sh
+            });
+            if changed_hot {
                 InvalidateRect(h, null(), 0);
             }
             let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: h, dwHoverTime: 0 };
@@ -582,8 +949,34 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_LBUTTONDOWN => {
+            let scope_open = with(|s| s.scope_open);
+            let sh = scope_hit(x, y, scope_open);
+            if sh == -2 {
+                with(|s| {
+                    s.scope_open = !s.scope_open;
+                    s.scope_hot = -1;
+                });
+                invalidate(h);
+                return 0;
+            }
+            if sh >= 0 && scope_open {
+                apply_scope(h, SCOPES[sh as usize]);
+                if !offscreen() {
+                    SetFocus(with(|s| s.edit as HWND));
+                }
+                return 0;
+            }
+            if scope_open {
+                with(|s| (s.scope_open, s.scope_hot) = (false, -1));
+                invalidate(h);
+            }
+            if draw::inside(&magnifier_btn_rect(), x, y) {
+                KillTimer(h, T_QUERY);
+                query(h);
+                return 0;
+            }
             let n = with(|s| s.results.len());
-            let i = at(x, y, n);
+            let i = if scope_open { -1 } else { at(x, y, n) };
             if i < 0 {
                 return 0;
             }
@@ -591,7 +984,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let touch = touch_input();
             with(|s| {
                 s.sel = i;
-                s.down = Some(Down { index: i, x, y, last_y: y, touch, dragging: false, menu: false });
+                s.down = Some(Down { index: i, x, y, last_y: y, touch, dragging: false, menu: false, vy: 0.0, t_last: Instant::now() });
             });
             SetCapture(h);
             if touch {
@@ -601,12 +994,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_LBUTTONUP => {
+            if with(|s| s.scope_open) {
+                return 0;
+            }
             let down = with(|s| s.down.take());
             KillTimer(h, T_HOLD);
             if GetCapture() == h {
                 ReleaseCapture();
             }
             if let Some(d) = down {
+                if d.dragging && d.touch && !style::reduce_motion() && d.t_last.elapsed().as_millis() < 90 {
+                    scroll_by(h, (d.vy * 240.0) as i32);
+                }
                 let n = with(|s| s.results.len());
                 if !d.dragging && !d.menu && at(x, y, n) == d.index {
                     launch(d.index);
@@ -625,7 +1024,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_MOUSEWHEEL => {
             let delta = (wp >> 16) as u16 as i16 as i32;
-            scroll_by(h, -delta / 120 * 3 * sc(ROW_H));
+            scroll_by(h, -delta / 120 * 2 * sc(ROW_H));
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -664,6 +1063,23 @@ mod tests {
         Foundation::{CloseHandle, GetLastError, HANDLE},
         System::LibraryLoader::GetModuleHandleW,
     };
+
+    #[test]
+    fn destroyed_search_window_handle_is_forgotten_and_never_reported_open() {
+        unsafe {
+            register(GetModuleHandleW(null_mut()));
+            let prev = with(|s| (s.wnd, s.open));
+            let wnd = draw::new_window(CLS, false); // hidden WS_POPUP: never shown in this test
+            assert!(!wnd.is_null());
+            with(|s| { s.wnd = wnd as isize; s.open = true; });
+            assert!(is_open());
+            DestroyWindow(wnd);
+            assert_eq!(with(|s| s.wnd), 0);
+            assert!(!with(|s| s.open));
+            assert!(!is_open());
+            with(|s| { s.wnd = prev.0; s.open = prev.1; s.t0 = None; });
+        }
+    }
 
     #[test]
     fn apps_come_first_once() {
@@ -931,7 +1347,10 @@ mod tests {
             assert!(pump(20_000, || with(|s| s.results.len()) == MAX_ROWS), "the overflowing query never answered");
             assert!(max_scroll(sc(720)) > 4 * sc(ROW_H), "the test pane does not overflow");
             SendMessageW(wnd, WM_MOUSEWHEEL, (-120i32 as u16 as usize) << 16, 0);
-            assert_eq!(with(|s| s.scroll), 3 * sc(ROW_H), "the wheel did not scroll three rows");
+            assert_eq!(with(|s| s.scroll_target), 2 * sc(ROW_H), "the wheel targeted two smooth-scrolled rows");
+            with(|s| s.scroll_t0 = s.scroll_t0.map(|t| t - Duration::from_millis(400)));
+            SendMessageW(wnd, WM_TIMER, T_SCROLL as usize, 0);
+            assert_eq!(with(|s| s.scroll), 2 * sc(ROW_H), "the smooth wheel glide settled on two rows");
             let r = row(6);
             assert_eq!(at_scrolled((r.left + r.right) / 2, (r.top + r.bottom) / 2, MAX_ROWS, with(|s| s.scroll)), 6);
             let x = sc(100);
@@ -1024,6 +1443,96 @@ mod tests {
             for s in servers {
                 let _ = s.join();
             }
+        }
+    }
+
+    #[test]
+    fn search_scope_filter_labels_and_glass_layout_are_pure_and_exact() {
+        settings::set_en_preview_labels(true);
+        assert_eq!(SCOPES.map(scope_label), ["Everywhere", "Apps", "Settings", "Files"]);
+        settings::set_en_preview_labels(false);
+
+        let v = vec![
+            APP.to_string(),
+            r"C:\docs\notes.txt".to_string(),
+            r"C:\Windows\System32\desk.cpl".to_string(),
+            "ms-settings:display".to_string(),
+            r"C:\ProgramData\Microsoft\Windows\Start Menu\Administrative Tools\Tools.lnk".to_string(),
+        ];
+        assert_eq!(filter_scope(&v, SearchScope::Everywhere).len(), 5);
+        assert_eq!(filter_scope(&v, SearchScope::Apps), vec![APP.to_string()]);
+        assert_eq!(filter_scope(&v, SearchScope::Files), vec![r"C:\docs\notes.txt".to_string()]);
+        assert_eq!(filter_scope(&v, SearchScope::Settings).len(), 3);
+
+        let overlaps = |a: &RECT, b: &RECT| a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        let sb = scope_button_rect();
+        let b = box_rect();
+        assert!(!overlaps(&sb, &b));
+        assert!(sb.bottom < b.top && b.top == sc(HEAD_H));
+        let mb = magnifier_btn_rect();
+        assert_eq!(mb.right, b.right);
+        assert_eq!(mb.left, b.right - sc(30));
+        assert!(scope_option_rect(0).top >= b.bottom, "open scope options never cover the search box or magnifier button");
+        assert!(scope_hit(sb.left + 2, sb.top + 2, false) == -2);
+        assert_eq!(scope_hit(scope_option_rect(0).left + 2, scope_option_rect(0).top + 2, false), -1);
+        for i in 0..SCOPES.len() {
+            let r = scope_option_rect(i);
+            assert_eq!(scope_hit(r.left + 4, (r.top + r.bottom) / 2, true), i as i32);
+            if i > 0 {
+                assert!(!overlaps(&scope_option_rect(i - 1), &r));
+            }
+        }
+        // Five rows end well above the bottom of a 720 logical screen, and box leaves enough overflow for `many`.
+        assert!(row_at(4, 0).bottom < row_at(5, 0).top + sc(ROW_H));
+        assert!(sc(HEAD_H) + sc(BOX_H) + sc(16) + MAX_ROWS as i32 * sc(ROW_H) - (sc(720) - list_top()) > 4 * sc(ROW_H));
+    }
+
+    #[test]
+    fn offscreen_search_glass_pane_renders_scope_and_magnifier_on_accent_glass() {
+        unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
+            settings::set_en_preview_labels(true);
+            let shot_dir = std::env::var_os("WINRUST_CHARMS_SHOT_DIR").map(std::path::PathBuf::from);
+            let accent = 0x00B4_1746;
+            let s = (sc(100) as f32 / 100.0).max(1.0);
+            let (w, ht) = ((PANE_W as f32 * s).round() as i32, (720.0 * s).round() as i32);
+            let sample: Vec<(Option<HICON>, String, String)> = vec![
+                (None, "Notepad".into(), "App".into()),
+                (None, "notes.txt".into(), r"C:\docs".into()),
+                (None, "Notebook".into(), r"C:\docs\notebook".into()),
+            ];
+            let screen_dc = GetDC(null_mut());
+            for (name, scope, sopen) in [
+                ("search_charm_glass", SearchScope::Everywhere, false),
+                ("search_charm_scope_open_glass", SearchScope::Apps, true),
+            ] {
+                if let Some(mut c) = glass::Canvas::new(screen_dc, w, ht) {
+                    draw::fill(c.dc, rc(0, 0, w, ht), 0x0062_3460); // simulated purple desktop blur
+                    c.snapshot();
+                    paint_search_body_into(c.dc, w, ht, accent, scope, sopen, -1, &sample, 0, -1, 0);
+                    c.matte_tinted(205, pane_tint_for(accent), 0, 205);
+                    let px = c.raw_pixels();
+                    // Magnifier button is live accent on its interior right edge, field never white.
+                    let mb = magnifier_btn_rect();
+                    let mbx = (mb.left + mb.right) / 2;
+                    let mby = mb.top + sc(3);
+                    let center_px = px[(mby * w + (mb.left + 4)) as usize];
+                    let accent_bgr_dib = ((accent & 0xFF) << 16) | (accent & 0xFF00) | ((accent >> 16) & 0xFF);
+                    assert_eq!(center_px & 0x00FF_FFFF, accent_bgr_dib, "magnifier square is in live accent color");
+                    let _ = mbx;
+                    let field_px = px[((box_rect().top + sc(4)) * w + (box_rect().left + 4)) as usize] & 0x00FF_FFFF;
+                    assert_ne!(field_px, 0x00FF_FFFF, "search field interior is dark, never white");
+                    if let Some(dir) = &shot_dir {
+                        write_bmp(dir.join(format!("{name}.bmp")).as_os_str(), &px, w, ht);
+                    }
+                    drop(c);
+                }
+            }
+            ReleaseDC(null_mut(), screen_dc);
+            settings::set_en_preview_labels(false);
         }
     }
 }

@@ -32,17 +32,10 @@ unsafe fn bring_window(w: HWND) {
     bring(w);
 }
 
-/// Settings is contextual in Windows 8.1: with that Start open, personalize its own background and tiles. In every other
-/// context open WinRust Settings, never substitute the notification Action Center for the Settings charm.
+/// Settings charm opens the glass Settings pane on the right. With Windows 8.1 Start open, Personalize is an in-pane
+/// view inside that Settings flyout (and the Settings charm itself shows the Settings root over Start, like 8.1).
 fn settings_charm() {
-    unsafe {
-        if fly::personalize_start() {
-            return;
-        }
-        fly::close();
-        let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
-        open(&wide(&format!(r"{pf}\rust-settings\rust-settings.exe")));
-    }
+    unsafe { charms::open_settings_charm() };
 }
 
 /// Where the charm menus open: near the right edge, where the charms were.

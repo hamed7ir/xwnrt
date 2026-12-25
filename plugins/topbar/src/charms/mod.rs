@@ -19,7 +19,10 @@ mod action;
 mod bar;
 mod draw;
 pub(crate) mod edge;
+mod gicons;
+mod qcards;
 mod search;
+pub(crate) mod settings;
 mod switcher;
 
 use std::{
@@ -123,11 +126,17 @@ pub enum Pane {
     Switcher,
     Search,
     Action,
+    Settings,
 }
 
 /// A corner of the mouse (the hook thread posts it) or a swipe (the touch input).
 pub(crate) const WM_CORNER: u32 = WM_APP + 0x31; // wp: 0 = right (charms), 1 = left (switcher)
 pub(crate) const WM_OUTSIDE_CLICK: u32 = WM_APP + 0x32;
+
+/// Pure outside-click dismissal decision: bitmask of open panes to close (`open & !inside`), or 0 while modal dialogs run.
+pub(crate) const fn outside_close_mask(open: u32, inside: u32, modal: bool) -> u32 {
+    if modal { 0 } else { open & !inside }
+}
 
 thread_local! {
     static MSGWND: Cell<isize> = const { Cell::new(0) };
@@ -152,6 +161,8 @@ pub unsafe fn init(hi: HINSTANCE, h: Host) {
     switcher::register(hi);
     search::register(hi);
     action::register(hi);
+    settings::register(hi);
+    qcards::register(hi);
     edge::start(m);
     edge::capture::start(hi, m);
 }
@@ -170,7 +181,36 @@ pub unsafe fn open(p: Pane) {
         Pane::Switcher => switcher::open(),
         Pane::Search => search::open(),
         Pane::Action => action::open(),
+        Pane::Settings => settings::open_root(),
     }
+    edge::capture::refresh();
+}
+
+/// Settings charm: opens the Settings glass pane (or closes it if already showing root from the charm).
+pub(crate) unsafe fn open_settings_charm() {
+    open(Pane::Settings);
+}
+
+/// Opens Settings directly on its Personalize view without toggling it closed (bridge for Start's Personalize).
+/// Never closes Start and never steals focus from it. Returns false if the pane window could not be created.
+pub(crate) unsafe fn open_personalize() -> bool {
+    close_all(Some(Pane::Settings));
+    let ok = settings::open_personalize();
+    edge::capture::refresh();
+    ok
+}
+
+pub(crate) fn try_open_uri(uri: &str) {
+    if let Some(h) = HOST.get() {
+        (h.open)(uri);
+    }
+}
+
+/// Header search magnifier on the 8.1 Start screen: brings up the Search charm (without toggling an already-open one
+/// closed) and leaves Start itself open behind it.
+pub(crate) unsafe fn open_search_charm() {
+    close_all(Some(Pane::Search));
+    search::open();
     edge::capture::refresh();
 }
 
@@ -199,6 +239,8 @@ pub fn open_pane() -> Option<Pane> {
         Some(Pane::Search)
     } else if action::is_open() {
         Some(Pane::Action)
+    } else if settings::is_open() {
+        Some(Pane::Settings)
     } else {
         None
     }
@@ -210,12 +252,37 @@ unsafe fn close(p: Pane) {
         Pane::Switcher => switcher::close(),
         Pane::Search => search::close(),
         Pane::Action => action::close(),
+        Pane::Settings => settings::close(),
+    }
+}
+
+/// Closes the charm panes that float over 8.1 Start when Start itself closes or hides (including Start-as-desktop's
+/// Desktop reveal), so Settings/Personalize, Search or Action panes never linger on the desktop underneath. Also closes
+/// any quick-action cards. The classic charm bar and the switcher are left alone. Does not touch `fly`.
+pub(crate) unsafe fn close_with_start() {
+    close(Pane::Settings);
+    qcards::close();
+    close(Pane::Search);
+    close(Pane::Action);
+}
+
+/// Keeps open charm panes above a (re)shown or reactivated 8.1 Start without owner coupling. Cheap: checks thread-local
+/// flags first, so when no pane is open it makes zero Win32 calls.
+pub(crate) unsafe fn lift_open_panes_above_start() {
+    if crate::fly::start_hwnd().is_null() {
+        return;
+    }
+    if settings::is_open() {
+        settings::lift_above_start();
+    }
+    if search::is_open() {
+        search::lift_above_start();
     }
 }
 
 /// Closes every pane but `keep`.
 pub unsafe fn close_all(keep: Option<Pane>) {
-    for p in [Pane::Charms, Pane::Switcher, Pane::Search, Pane::Action] {
+    for p in [Pane::Charms, Pane::Switcher, Pane::Search, Pane::Action, Pane::Settings] {
         if Some(p) != keep {
             close(p);
         }
@@ -263,15 +330,59 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_OUTSIDE_CLICK => {
+            // Bits: Charms=1, Switcher=2, Search=4, Action=8, Settings(+qcards)=16. Close every open charm pane that this
+            // click did NOT land inside (or on a window owned by); previously Search/Action never closed here and a
+            // Settings outside-click left the charm bar open.
+            let modal = settings::modal() || switcher::modal();
+            let mut open_mask = 0u32;
+            for (bit, open) in [
+                (1u32, bar::is_open()),
+                (2, switcher::is_open()),
+                (4, search::is_open()),
+                (8, action::is_open()),
+                (16, settings::is_open() || qcards::is_open()),
+            ] {
+                if open {
+                    open_mask |= bit;
+                }
+            }
+            let mut inside_mask = 0u32;
             let mut target = wp as HWND;
-            let pane = open_pane();
-            if pane == Some(Pane::Switcher) && switcher::modal() { return 0; }
             while !target.is_null() {
-                if (pane == Some(Pane::Switcher) && switcher::owns(target)) ||
-                    (pane == Some(Pane::Charms) && bar::owns(target)) { return 0; }
+                if bar::owns(target) {
+                    inside_mask |= 1;
+                }
+                if switcher::owns(target) {
+                    inside_mask |= 2;
+                }
+                if search::owns(target) {
+                    inside_mask |= 4;
+                }
+                if action::owns(target) {
+                    inside_mask |= 8;
+                }
+                if settings::owns(target) {
+                    inside_mask |= 16;
+                }
                 target = GetWindow(GetAncestor(target, GA_ROOT), GW_OWNER);
             }
-            if matches!(pane, Some(Pane::Switcher | Pane::Charms)) { close_all(None); }
+            let to_close = outside_close_mask(open_mask, inside_mask, modal);
+            if to_close & 1 != 0 {
+                close(Pane::Charms);
+            }
+            if to_close & 2 != 0 {
+                close(Pane::Switcher);
+            }
+            if to_close & 4 != 0 {
+                close(Pane::Search);
+            }
+            if to_close & 8 != 0 {
+                close(Pane::Action);
+            }
+            if to_close & 16 != 0 {
+                close(Pane::Settings);
+                qcards::close(); // also close orphan qcards if Settings window was already closing
+            }
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),
@@ -290,5 +401,162 @@ mod tests {
         // what the settings write (style::set_charms), and a hand edit with spaces
         assert_eq!(parse_config("on=1\r\nedges=1\r\ncorners=0\r\n"), Config { on: true, edges: true, corners: false });
         assert_eq!(parse_config(" edges = 0 \n"), Config { on: true, edges: false, corners: true });
+    }
+}
+
+#[cfg(test)]
+mod phase5_tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::{
+        Graphics::{
+            Gdi::{CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, SelectObject, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, BI_RGB, HDC, GetCurrentObject, OBJ_BRUSH, OBJ_FONT, OBJ_PEN},
+            GdiPlus::{GdiplusStartup, GdiplusStartupInput},
+        },
+        System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS},
+    };
+
+    #[test]
+    fn outside_close_mask_closes_all_unclicked_open_panes_and_respects_modal() {
+        assert_eq!(outside_close_mask(31, 0, false), 31, "click outside every pane closes all five panes");
+        assert_eq!(outside_close_mask(31, 16, false), 15, "click inside Settings keeps Settings only");
+        assert_eq!(outside_close_mask(20, 4, false), 16, "click inside Search keeps Search, closes Settings");
+        assert_eq!(outside_close_mask(16, 0, true), 0, "modal file picker never triggers outside dismissal");
+        assert_eq!(outside_close_mask(0, 0, false), 0);
+    }
+
+    #[test]
+    fn minute_clock_timer_delay_bounds_are_safe() {
+        for _ in 0..16 {
+            let ms = bar::ms_to_next_minute();
+            assert!((150..=60_000).contains(&ms), "next-minute timer delay {ms} out of safe range");
+        }
+    }
+
+    #[test]
+    fn admin_tools_visibility_and_tiles_layout_keys_invalidate_cleanly() {
+        let adm = r"C:\ProgramData\Microsoft\Windows\Start Menu\Administrative Tools\Device Manager.lnk";
+        assert!(!settings::admin_tools_item_visible(false, adm, false), "admin shortcut hidden when toggle off");
+        assert!(settings::admin_tools_item_visible(false, adm, true), "admin shortcut shown when toggle on");
+        assert!(settings::admin_tools_item_visible(true, adm, false), "Desktop list never filtered by Apps admin-tools toggle");
+        assert!(settings::admin_tools_item_visible(false, r"C:\Tools\notepad.exe", false), "ordinary app unaffected");
+
+        assert_ne!(settings::apps_row_pitch(true), settings::apps_row_pitch(false), "more_apps toggling changes row pitch (AppsLay.key)");
+        assert_eq!(settings::apps_row_pitch(true), 38);
+        assert_eq!(settings::apps_row_pitch(false), 46);
+        assert_ne!(settings::tile_grid(true), settings::tile_grid(false), "more_tiles toggling changes HomeLay step/gap key");
+        assert_ne!(settings::tile_grid(true).0, settings::tile_grid(false).0);
+        // The AppsLay cache key's high admin-tools bit and low pitch bits do not collide across the 4 combinations.
+        let keys: std::collections::HashSet<u32> = [(false, false), (false, true), (true, false), (true, true)]
+            .into_iter()
+            .map(|(more_apps, admin_on)| (settings::apps_row_pitch(more_apps) as u32) | ((admin_on as u32) << 24))
+            .collect();
+        assert_eq!(keys.len(), 4, "AppsLay key bits unique for all 4 Tiles combinations");
+    }
+
+    #[test]
+    fn phase4_painters_restore_dc_selected_objects_every_paint() {
+        unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
+            let (w, h) = (640i32, 1080i32);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            let dc: HDC = CreateCompatibleDC(null_mut());
+            assert!(!bmp.is_null() && !dc.is_null());
+            let old = SelectObject(dc, bmp as _);
+            let f0 = GetCurrentObject(dc, OBJ_FONT as u32);
+            let p0 = GetCurrentObject(dc, OBJ_PEN as u32);
+            let b0 = GetCurrentObject(dc, OBJ_BRUSH as u32);
+            settings::set_en_preview_labels(true);
+            let accent = 0x00B4_1746u32;
+            for _ in 0..100 {
+                bar::paint_bar_foreground(dc, h, 2);
+                bar::paint_clock_content(dc, 630, 180, 1.5, "10:54", "Thursday", "December 24", 3, 78);
+                qcards::paint_card_content(dc, 102, 354, 1.5, qcards::CardMode::Volume, 78, accent, 0);
+                qcards::paint_card_content(dc, 102, 354, 1.5, qcards::CardMode::Brightness, -1, accent, 0);
+                qcards::paint_card_content(dc, 294, 255, 1.5, qcards::CardMode::Power, 0, accent, 1);
+                let rows = vec![(None, "Notepad".to_string(), "App".to_string())];
+                search::paint_search_body_into(dc, 486, 1080, accent, search::SearchScope::Everywhere, true, 0, &rows, 0, -1, 0);
+            }
+            settings::set_en_preview_labels(false);
+            assert_eq!(GetCurrentObject(dc, OBJ_FONT as u32), f0, "DC default font must be restored after paints");
+            assert_eq!(GetCurrentObject(dc, OBJ_PEN as u32), p0, "DC pen must be restored");
+            assert_eq!(GetCurrentObject(dc, OBJ_BRUSH as u32), b0, "DC brush must be restored");
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(bmp as _);
+        }
+    }
+
+    #[test]
+    #[ignore] // process-wide GR_GDIOBJECTS is perturbed by parallel tests: run explicitly with --ignored --test-threads=1
+    fn phase4_painters_no_gdi_handle_leak_single_threaded() {
+        unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
+
+            let (w, h) = (640i32, 1080i32);
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = w;
+            bmi.bmiHeader.biHeight = -h;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut core::ffi::c_void = null_mut();
+            let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            let dc: HDC = CreateCompatibleDC(null_mut());
+            assert!(!dc.is_null());
+            let old = SelectObject(dc, bmp as _);
+
+            settings::set_en_preview_labels(true);
+            let accent = 0x00B4_1746u32;
+            let cases: Vec<(&str, Box<dyn Fn()>)> = vec![
+                ("bar_foreground", Box::new(|| { draw::fill(dc, draw::rc(0, 0, w, h), 0x0018_1028); bar::paint_bar_foreground(dc, h, 2); })),
+                ("clock_card", Box::new(|| { draw::fill(dc, draw::rc(0, 0, w, h), 0x0018_1028); bar::paint_clock_content(dc, 630, 180, 1.5, "10:54", "Thursday", "December 24", 3, 78); })),
+                ("card_volume", Box::new(|| { draw::fill(dc, draw::rc(0, 0, 300, 360), 0x0018_1028); qcards::paint_card_content(dc, 102, 354, 1.5, qcards::CardMode::Volume, 78, accent, 0); })),
+                ("card_bright_off", Box::new(|| { draw::fill(dc, draw::rc(0, 0, 300, 360), 0x0018_1028); qcards::paint_card_content(dc, 102, 354, 1.5, qcards::CardMode::Brightness, -1, accent, 0); })),
+                ("card_power", Box::new(|| { draw::fill(dc, draw::rc(0, 0, 300, 360), 0x0018_1028); qcards::paint_card_content(dc, 294, 255, 1.5, qcards::CardMode::Power, 0, accent, 1); })),
+                ("search_closed", Box::new(|| { draw::fill(dc, draw::rc(0, 0, 486, 1080), 0x0018_1028); let rows = vec![(None, "Notepad".to_string(), "App".to_string())]; search::paint_search_body_into(dc, 486, 1080, accent, search::SearchScope::Everywhere, false, -1, &rows, 0, -1, 0); })),
+                ("search_open", Box::new(|| { draw::fill(dc, draw::rc(0, 0, 486, 1080), 0x0018_1028); let rows = vec![(None, "Notepad".to_string(), "App".to_string())]; search::paint_search_body_into(dc, 486, 1080, accent, search::SearchScope::Apps, true, 0, &rows, 0, -1, 0); })),
+            ];
+
+            let mut deltas = Vec::new();
+            let mut bad = Vec::new();
+            for (name, f) in &cases {
+                // Warm up each case once, measure GDI objects before and after 50 iterations.
+                f();
+                windows_sys::Win32::Graphics::Gdi::GdiFlush();
+                let g0 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) as i32;
+                for _ in 0..50 {
+                    f();
+                }
+                windows_sys::Win32::Graphics::Gdi::GdiFlush();
+                let g1 = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) as i32;
+                deltas.push(format!("{name}:{g0}->{g1}(+{})", g1 - g0));
+                if g1 - g0 > 2 {
+                    bad.push(format!("{name} +{}", g1 - g0));
+                }
+            }
+            settings::set_en_preview_labels(false);
+
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(bmp as _);
+            assert!(bad.is_empty(), "GDI leaks: {bad:?}; all deltas: {deltas:?}");
+        }
     }
 }

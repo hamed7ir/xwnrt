@@ -1,24 +1,41 @@
 //! winrust-rt: the charm bar (Search, Share, Start, Devices, Settings down the right edge) and the clock card it brings
-//! along at the bottom left (time, date, network, battery). Both slide in; the bar takes the keyboard (arrows, Enter,
-//! Esc) and closes when it loses it.
-use super::draw::{self, rc, sc};
-use std::{cell::Cell, ptr::null, time::Instant};
-use windows_sys::Win32::{
-    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-    Globalization::{GetDateFormatW, GetTimeFormatW},
-    Graphics::Gdi::*,
-    System::{Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS}, SystemInformation::GetLocalTime},
-    UI::{Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP}, WindowsAndMessaging::*},
+//! along at the bottom left (time, date, network, battery). The bar keeps the classic WinRust look (width `sc(86)`, centered
+//! 5 x `sc(96)` stack, Segoe icon glyphs, 4-square Start mark and palette glass); only the clock card has the redesigned
+//! glass matching the charm bar's exact glass (same glass_on / draw::paint tint and alpha) with stacked Wi-Fi / battery
+//! vector icons, large light time and weekday/date filling the card,
+//! updated once per minute by a timer that runs ONLY while the card is visible. Both slide in; the bar takes the keyboard
+//! and closes on Escape.
+use super::{
+    draw::{self, rc, sc},
+    gicons, settings,
 };
-use winrust_common::style::{self, pal};
+use std::{cell::Cell, ptr::{null, null_mut}, time::Instant};
+use windows_sys::Win32::{
+    Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, SYSTEMTIME, WPARAM},
+    Globalization::{GetDateFormatW, GetTimeFormatW},
+    Graphics::{
+        Gdi::*,
+        GdiPlus::{GdipCreateFromHDC, GdipDeleteGraphics, GdipSetSmoothingMode, GpGraphics, SmoothingModeAntiAlias},
+    },
+    System::{Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS}, SystemInformation::GetLocalTime},
+    UI::{
+        Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP},
+        WindowsAndMessaging::*,
+    },
+};
+use winrust_common::{style, style::pal};
+#[cfg(test)]
+use winrust_common::glass;
 
 const BAR_W: i32 = 86;
 const ITEM_H: i32 = 96;
-const CARD_W: i32 = 420;
-const CARD_H: i32 = 150;
+const CARD_W: i32 = 456;
+const CARD_H: i32 = 124; // accent glass clock card height (logical px)
 const CLS: &str = "winrust_charms_bar";
 const CARD_CLS: &str = "winrust_charms_clock";
 const T_ANIM: usize = 1;
+const T_CLOCK: usize = 2;
+const WHITE: u32 = 0x00FF_FFFF;
 
 #[derive(Clone, Copy)]
 struct State {
@@ -27,16 +44,17 @@ struct State {
     open: bool,
     t0: Option<Instant>,
     opening: bool,
-    hot: i32,     // the charm under the pointer or the keyboard (-1 none)
-    own: bool,    // WinRust's own blur under the bar
+    hot: i32, // the charm under the pointer or the keyboard (-1 none)
+    own: bool, // WinRust's own blur under the bar
     own_card: bool,
-    rest: RECT,   // where the bar rests
+    rest: RECT, // where the bar rests
     card_rest: RECT,
     fade: u8,
+    clock_aligned: bool,
 }
 
 thread_local! {
-    static S: Cell<State> = const { Cell::new(State { bar: 0, card: 0, open: false, t0: None, opening: false, hot: -1, own: false, own_card: false, rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, card_rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0 }) };
+    static S: Cell<State> = const { Cell::new(State { bar: 0, card: 0, open: false, t0: None, opening: false, hot: -1, own: false, own_card: false, rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, card_rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0, clock_aligned: false }) };
 }
 
 pub(super) unsafe fn owns(target: HWND) -> bool {
@@ -55,15 +73,109 @@ fn set(f: impl FnOnce(&mut State)) {
     S.set(s);
 }
 
-/// The five charms: glyph and name.
+fn now_scale() -> f32 {
+    (sc(100) as f32 / 100.0).max(1.0)
+}
+
+/// The five charms in the original bar: glyph and name.
 fn charms() -> [(&'static str, &'static str); 5] {
     [
-        ("\u{E721}", winrust_common::t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索")),
-        ("\u{E72D}", winrust_common::t!("Поделиться", "Share", ja: "共有", pt: "Compartilhar", zh: "共享")),
-        ("", winrust_common::t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始")), // drawn: four squares
-        ("\u{E772}", winrust_common::t!("Устройства", "Devices", ja: "デバイス", pt: "Dispositivos", zh: "设备")),
-        ("\u{E713}", winrust_common::t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置")),
+        ("\u{E721}", settings::lbl("Search", winrust_common::t!("Поиск", "Search", ja: "検索", pt: "Pesquisar", zh: "搜索"))),
+        ("\u{E72D}", settings::lbl("Share", winrust_common::t!("Поделиться", "Share", ja: "共有", pt: "Compartilhar", zh: "共享"))),
+        ("", settings::lbl("Start", winrust_common::t!("Пуск", "Start", ja: "スタート", pt: "Iniciar", zh: "开始"))), // drawn: four squares
+        ("\u{E772}", settings::lbl("Devices", winrust_common::t!("Устройства", "Devices", ja: "デバイス", pt: "Dispositivos", zh: "设备"))),
+        ("\u{E713}", settings::lbl("Settings", winrust_common::t!("Параметры", "Settings", ja: "設定", pt: "Configurações", zh: "设置"))),
     ]
+}
+
+fn mkfont_s(scale: f32, px: i32, weight: i32) -> HFONT {
+    unsafe { CreateFontW(-((px as f32 * scale).round() as i32).max(1), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, draw::wide("Segoe UI").as_ptr()) }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ClockBoxes {
+    pub wifi: RECT,
+    pub battery: RECT,
+    pub time: RECT,
+    pub day: RECT,
+    pub date: RECT,
+}
+
+/// Pure layout of the bottom-left clock card's inner boxes for a measured time width (`time_w` in device pixels).
+/// No width cap squeezing day/date: callers pass `clock_fit_fonts` so measured time + day/date always fit together.
+pub(crate) fn clock_boxes(scale: f32, w: i32, h: i32, time_w: i32) -> ClockBoxes {
+    let l = |v: i32| (v as f32 * scale).round() as i32;
+    let cx = l(28);
+    // Square icon boxes keep gicons' 24x24 grid proportions exact.
+    let wifi = rc(cx - l(14), l(20), cx + l(14), l(48));
+    let battery = rc(cx - l(14), l(74), cx + l(14), l(102));
+    let tx = l(52);
+    let right = w - l(14);
+    let time = rc(tx, l(10), (tx + time_w + l(4)).min(right - l(20)), h - l(10));
+    let rx = time.right + l(12);
+    let day = rc(rx, l(28), right, l(60));
+    let date = rc(rx, l(64), right, l(96));
+    ClockBoxes { wifi, battery, time, day, date }
+}
+
+/// Pure font auto-fit for clock card: keeps the base 68 / 26 / 22 logical px proportions whenever they already fit, and
+/// otherwise scales all three down by one shared factor so measured `time` plus the wider of `day`/`date` fit inside
+/// `card_w` with comfortable slack — neither time nor date is ever clipped or ellipsized (fixes 12-hour `"2:52 AM"`).
+pub(crate) fn clock_fit_fonts(scale: f32, card_w: i32, tw0: i32, dw0: i32, dtw0: i32, base_t: i32, base_d: i32, base_s: i32) -> (i32, i32, i32) {
+    let l = |v: i32| (v as f32 * scale).round() as i32;
+    let tx = l(52);
+    let right = card_w - l(14);
+    let reserved = l(4) + l(12) + l(10); // time slack + column gap + extra safety margin for integer rounding
+    let avail = (right - tx - reserved).max(1);
+    let need = tw0.max(1) + dw0.max(dtw0).max(1);
+    let f = ((avail as f32) / (need as f32)).min(1.0);
+    (
+        ((base_t as f32 * f).round() as i32).max(20),
+        ((base_d as f32 * f).round() as i32).max(13),
+        ((base_s as f32 * f).round() as i32).max(12),
+    )
+}
+
+unsafe fn measure_text_w(dc: HDC, font: HFONT, text: &str) -> i32 {
+    let old = SelectObject(dc, font as _);
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut sz = windows_sys::Win32::Foundation::SIZE { cx: 0, cy: 0 };
+    let r = GetTextExtentPoint32W(dc, wide.as_ptr(), wide.len() as i32, &mut sz);
+    SelectObject(dc, old);
+    if r != 0 { sz.cx } else { 0 }
+}
+
+/// Pure foreground painter: stacked Wi-Fi/battery left, large time filling card height and weekday/date right, with
+/// auto-fitted fonts so time, weekday and date never clip or ellipsize on 24-hour or 12-hour (`AM`/`PM`) strings.
+pub(crate) unsafe fn paint_clock_content(dc: HDC, w: i32, h: i32, scale: f32, time: &str, day: &str, date: &str, wifi_lit: u32, batt_pct: u8) {
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let f0 = mkfont_s(scale, 68, 300);
+    let d0 = mkfont_s(scale, 26, 400);
+    let s0 = mkfont_s(scale, 22, 400);
+    let (tw0, dw0, dtw0) = (measure_text_w(dc, f0, time), measure_text_w(dc, d0, day), measure_text_w(dc, s0, date));
+    DeleteObject(f0 as _);
+    DeleteObject(d0 as _);
+    DeleteObject(s0 as _);
+
+    let (tp, dp, sp) = clock_fit_fonts(scale, w, tw0, dw0, dtw0, 68, 26, 22);
+    let ft = mkfont_s(scale, tp, 300);
+    let fd = mkfont_s(scale, dp, 400);
+    let fs = mkfont_s(scale, sp, 400);
+    let tw = measure_text_w(dc, ft, time);
+    let b = clock_boxes(scale, w, h, tw);
+    gicons::draw(g, gicons::Kind::Wifi, b.wifi, WHITE, wifi_lit.min(4), scale);
+    gicons::draw(g, gicons::Kind::Battery, b.battery, WHITE, batt_pct.min(100) as u32, scale);
+    draw::text(dc, time, b.time, WHITE, ft, DT_LEFT);
+    draw::text(dc, day, b.day, WHITE, fd, DT_LEFT);
+    draw::text(dc, date, b.date, WHITE, fs, DT_LEFT);
+    DeleteObject(ft as _);
+    DeleteObject(fd as _);
+    DeleteObject(fs as _);
+    GdipDeleteGraphics(g);
 }
 
 pub unsafe fn register(hi: HINSTANCE) {
@@ -75,29 +187,45 @@ pub fn is_open() -> bool {
     st().open
 }
 
+pub(crate) fn ms_to_next_minute() -> u32 {
+    unsafe {
+        let mut t: SYSTEMTIME = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        let ms = (60u32.saturating_sub(t.wSecond as u32)) * 1000u32;
+        ms.saturating_sub(t.wMilliseconds as u32).max(150)
+    }
+}
+
 pub unsafe fn open() {
     let (mon, _) = draw::monitor();
     let (w, h) = (sc(BAR_W), mon.bottom - mon.top);
     let rest = rc(mon.right - w, mon.top, mon.right, mon.bottom);
-    let card_rest = rc(mon.left + sc(48), mon.bottom - sc(56) - sc(CARD_H), mon.left + sc(48) + sc(CARD_W), mon.bottom - sc(56));
+    let card_rest = rc(mon.left + sc(48), mon.bottom - sc(52) - sc(CARD_H), mon.left + sc(48) + sc(CARD_W), mon.bottom - sc(52));
     let mut s = st();
     if s.bar == 0 {
         s.bar = draw::new_window(CLS, true) as isize;
         s.card = draw::new_window(CARD_CLS, false) as isize;
     }
     let (bar, card) = (s.bar as HWND, s.card as HWND);
-    SetWindowPos(bar, HWND_TOPMOST, rest.left + w, rest.top, w, h, SWP_NOACTIVATE);
+    let reduce = style::reduce_motion();
+    let init_x = if reduce { rest.left } else { rest.left + w };
+    SetWindowPos(bar, HWND_TOPMOST, init_x, rest.top, w, h, SWP_NOACTIVATE);
     SetWindowPos(card, HWND_TOPMOST, card_rest.left, card_rest.top, sc(CARD_W), sc(CARD_H), SWP_NOACTIVATE);
+    // Identical palette glass on bar and clock card so they always match (including glass accent-tint and alpha).
     s.own = draw::glass_on(bar, rest);
     s.own_card = draw::glass_on(card, card_rest);
-    (s.open, s.t0, s.opening, s.hot, s.rest, s.card_rest, s.fade) = (true, Some(Instant::now()), true, -1, rest, card_rest, 0);
+    (s.open, s.t0, s.opening, s.hot, s.rest, s.card_rest, s.fade, s.clock_aligned) = (true, if reduce { None } else { Some(Instant::now()) }, !reduce, -1, rest, card_rest, if reduce { 255 } else { 0 }, false);
     S.set(s);
-    draw::set_fade(bar, 0);
-    draw::set_fade(card, 0);
+    draw::set_fade(bar, if reduce { 255 } else { 0 });
+    draw::set_fade(card, if reduce { 255 } else { 0 });
     ShowWindow(card, SW_SHOWNOACTIVATE);
     ShowWindow(bar, SW_SHOWNOACTIVATE);
     draw::focus(bar);
-    SetTimer(bar, T_ANIM, 15, None);
+    if !reduce {
+        SetTimer(bar, T_ANIM, 15, None);
+    }
+    // Minute update timer runs ONLY while the clock card is visible.
+    SetTimer(card, T_CLOCK, ms_to_next_minute(), None);
 }
 
 pub unsafe fn close() {
@@ -105,8 +233,19 @@ pub unsafe fn close() {
     if !s.open {
         return;
     }
-    set(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
-    SetTimer(s.bar as HWND, T_ANIM, 15, None);
+    KillTimer(s.card as HWND, T_CLOCK);
+    let reduce = style::reduce_motion();
+    set(|s| {
+        s.open = false;
+        s.t0 = if reduce { None } else { Some(Instant::now()) };
+        s.opening = false;
+    });
+    if reduce {
+        ShowWindow(s.bar as HWND, SW_HIDE);
+        ShowWindow(s.card as HWND, SW_HIDE);
+    } else {
+        SetTimer(s.bar as HWND, T_ANIM, 15, None);
+    }
 }
 
 /// One frame of the slide (and the card's fade).
@@ -129,13 +268,14 @@ unsafe fn step() {
         KillTimer(bar, T_ANIM);
         set(|s| s.t0 = None);
         if !s.opening {
+            KillTimer(card, T_CLOCK);
             ShowWindow(bar, SW_HIDE);
             ShowWindow(card, SW_HIDE);
         }
     }
 }
 
-/// Where charm `i` sits in the bar (client coordinates).
+/// Where charm `i` sits in the classic bar (client coordinates).
 fn item_rect(i: i32, h: i32) -> RECT {
     let (w, ih) = (sc(BAR_W), sc(ITEM_H));
     let top = (h - 5 * ih) / 2;
@@ -146,14 +286,15 @@ fn item_at(x: i32, y: i32, h: i32) -> i32 {
     (0..5).find(|&i| draw::inside(&item_rect(i, h), x, y)).unwrap_or(-1)
 }
 
-/// What charm `i` does.
+/// What charm `i` does on the classic bar: Search pane, Share (glass Share pane), Start, Devices (glass Devices pane),
+/// Settings (glass Settings root). Start stays open underneath except when toggling Start itself.
 unsafe fn act(i: i32) {
     let host = super::host();
     match i {
         0 => super::open(super::Pane::Search),
         1 => {
             super::close_all(None);
-            (host.snip)(); // a picture of the screen to share (the bar's snip)
+            (host.snip)();
         }
         2 => {
             super::close_all(None);
@@ -171,34 +312,37 @@ unsafe fn act(i: i32) {
     }
 }
 
+/// Original bar foreground: Segoe icon glyphs, four-square Start mark (accent when hovered), dim labels, hover pill.
+pub(crate) unsafe fn paint_bar_foreground(dc: HDC, ht: i32, hot: i32) {
+    let p = pal();
+    draw::fill(dc, rc(0, 0, 1, ht), p.line);
+    let (fg, fl) = (draw::font(26, 400, style::icon_face()), draw::font(12, 400, style::ui_face()));
+    for (i, (glyph, name)) in charms().iter().enumerate() {
+        let r = item_rect(i as i32, ht);
+        if hot == i as i32 {
+            draw::round(dc, rc(r.left + sc(6), r.top + sc(4), r.right - sc(6), r.bottom - sc(4)), p.hover, sc(8));
+        }
+        let g = rc(r.left, r.top + sc(14), r.right, r.top + sc(52));
+        if i == 2 {
+            let c = if hot == 2 { p.accent } else { p.text };
+            let (cx, cy, q, gap) = ((g.left + g.right) / 2, (g.top + g.bottom) / 2, sc(9), sc(2));
+            for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
+                let (x0, y0) = (cx + dx * (q + gap) + if dx == 0 { gap / 2 } else { -gap / 2 }, cy + dy * (q + gap) + if dy == 0 { gap / 2 } else { -gap / 2 });
+                draw::fill(dc, rc(x0, y0, x0 + q, y0 + q), c);
+            }
+        } else {
+            draw::text(dc, glyph, g, p.text, fg, DT_CENTER);
+        }
+        draw::text(dc, name, rc(r.left, r.top + sc(56), r.right, r.top + sc(80)), p.dim, fl, DT_CENTER);
+    }
+    DeleteObject(fg as _);
+    DeleteObject(fl as _);
+}
+
 unsafe fn paint_bar(h: HWND, wdc: HDC) {
     let s = st();
-    draw::paint(h, wdc, s.own, s.rest, s.fade, |dc, w, ht| {
-        let p = pal();
-        draw::fill(dc, rc(0, 0, 1, ht), p.line); // the edge towards the screen
-        let (fg, fl) = (draw::font(26, 400, style::icon_face()), draw::font(12, 400, style::ui_face()));
-        for (i, (glyph, name)) in charms().iter().enumerate() {
-            let r = item_rect(i as i32, ht);
-            if s.hot == i as i32 {
-                draw::round(dc, rc(r.left + sc(6), r.top + sc(4), r.right - sc(6), r.bottom - sc(4)), p.hover, sc(8));
-            }
-            let g = rc(r.left, r.top + sc(14), r.right, r.top + sc(52));
-            if i == 2 {
-                // Start: four squares (the accent when lit)
-                let c = if s.hot == 2 { p.accent } else { p.text };
-                let (cx, cy, q, gap) = ((g.left + g.right) / 2, (g.top + g.bottom) / 2, sc(9), sc(2));
-                for (dx, dy) in [(-1, -1), (0, -1), (-1, 0), (0, 0)] {
-                    let (x0, y0) = (cx + dx * (q + gap) + if dx == 0 { gap / 2 } else { -gap / 2 }, cy + dy * (q + gap) + if dy == 0 { gap / 2 } else { -gap / 2 });
-                    draw::fill(dc, rc(x0, y0, x0 + q, y0 + q), c);
-                }
-            } else {
-                draw::text(dc, glyph, g, p.text, fg, DT_CENTER);
-            }
-            draw::text(dc, name, rc(r.left, r.top + sc(56), r.right, r.top + sc(80)), p.dim, fl, DT_CENTER);
-        }
-        DeleteObject(fg as _);
-        DeleteObject(fl as _);
-        let _ = w;
+    draw::paint(h, wdc, s.own, s.rest, s.fade, |dc, _w, ht| {
+        paint_bar_foreground(dc, ht, s.hot);
     });
 }
 
@@ -221,46 +365,31 @@ unsafe fn now_text() -> (String, String, String) {
 
 unsafe fn paint_card(h: HWND, wdc: HDC) {
     let s = st();
+    // Same glass painter as paint_bar (draw::paint -> p.bg + matte(panel_glass_alpha())): card glass == bar glass.
     draw::paint(h, wdc, s.own_card, s.card_rest, s.fade, |dc, w, ht| {
-        let p = pal();
-        let (time, day, date) = now_text();
-        let (ft, fd, fg, fs) = (draw::font(64, 300, style::ui_face()), draw::font(20, 400, style::ui_face()), draw::font(16, 400, style::icon_face()), draw::font(13, 400, style::ui_face()));
-        // the time big, the day and the date beside it
-        let mut tr = rc(0, 0, 0, 0);
-        let tw: Vec<u16> = time.encode_utf16().collect();
-        let old = SelectObject(dc, ft as _);
-        DrawTextW(dc, tw.as_ptr(), tw.len() as i32, &mut tr, DT_CALCRECT | DT_SINGLELINE | DT_NOPREFIX);
-        SelectObject(dc, old);
-        let x0 = sc(20);
-        draw::text(dc, &time, rc(x0, sc(14), x0 + tr.right + sc(4), sc(100)), p.text, ft, DT_LEFT);
-        let x1 = x0 + tr.right + sc(18);
-        draw::text(dc, &day, rc(x1, sc(28), w - sc(12), sc(56)), p.text, fd, DT_LEFT | DT_END_ELLIPSIS);
-        draw::text(dc, &date, rc(x1, sc(56), w - sc(12), sc(84)), p.dim, fd, DT_LEFT | DT_END_ELLIPSIS);
-        // network and battery along the bottom
+        let scale = now_scale();
         let host = super::host();
-        let (ng, nt) = match (host.net)() {
-            super::Net::Wifi(_) => ("\u{E701}", "Wi‑Fi".to_string()),
-            super::Net::NoInternet(_) => ("\u{E701}", winrust_common::t!("Нет интернета", "No internet", ja: "インターネットなし", pt: "Sem internet", zh: "无 Internet").to_string()),
-            super::Net::Cable => ("\u{E839}", "Ethernet".to_string()),
-            super::Net::Offline => ("\u{E871}", winrust_common::t!("Нет сети", "Not connected", ja: "未接続", pt: "Não conectado", zh: "未连接").to_string()),
+        let lit = match (host.net)() {
+            super::Net::Wifi(q) | super::Net::NoInternet(q) => gicons::wifi_lit_bars(q),
+            super::Net::Cable => 4,
+            super::Net::Offline => 0,
         };
-        let y = ht - sc(40);
-        draw::text(dc, ng, rc(x0, y, x0 + sc(24), y + sc(28)), p.text, fg, DT_CENTER);
-        draw::text(dc, &nt, rc(x0 + sc(30), y, x0 + sc(170), y + sc(28)), p.dim, fs, DT_LEFT | DT_END_ELLIPSIS);
         let mut ps: SYSTEM_POWER_STATUS = std::mem::zeroed();
-        if GetSystemPowerStatus(&mut ps) != 0 && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
-            let bx = x0 + sc(190);
-            let charging = ps.ACLineStatus == 1;
-            draw::text(dc, if charging { "\u{E83E}" } else { "\u{E83F}" }, rc(bx, y, bx + sc(24), y + sc(28)), p.text, fg, DT_CENTER);
-            draw::text(dc, &format!("{} %", ps.BatteryLifePercent), rc(bx + sc(30), y, w - sc(12), y + sc(28)), p.dim, fs, DT_LEFT);
-        }
-        for f in [ft, fd, fg, fs] {
-            DeleteObject(f as _);
-        }
+        let batt = if GetSystemPowerStatus(&mut ps) != 0 && ps.BatteryFlag & 128 == 0 && ps.BatteryLifePercent <= 100 {
+            ps.BatteryLifePercent as u8
+        } else {
+            0
+        };
+        let (time, day, date) = now_text();
+        paint_clock_content(dc, w, ht, scale, &time, &day, &date, lit, batt);
     });
 }
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == style::msg() || m == WM_SETTINGCHANGE {
+        InvalidateRect(h, null(), 0);
+        return 0;
+    }
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     let height = || {
         let mut r = rc(0, 0, 0, 0);
@@ -295,7 +424,6 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         0x02A3 => {
-            // WM_MOUSELEAVE
             set(|s| s.hot = -1);
             InvalidateRect(h, null(), 0);
             0
@@ -323,9 +451,23 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 }
 
 unsafe extern "system" fn card_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == style::msg() || m == WM_SETTINGCHANGE {
+        // Palette / accent change while open: repaint with the same glass logic as the charm bar.
+        InvalidateRect(h, null(), 0);
+        return 0;
+    }
     match m {
+        WM_TIMER if wp == T_CLOCK => {
+            if !st().clock_aligned {
+                KillTimer(h, T_CLOCK);
+                SetTimer(h, T_CLOCK, 60_000, None);
+                set(|s| s.clock_aligned = true);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
         WM_ERASEBKGND => 1,
-        WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let dc = BeginPaint(h, &mut ps);
@@ -344,6 +486,7 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{ffi::c_void, path::PathBuf};
 
     #[test]
     fn the_five_charms_stack_in_the_middle() {
@@ -352,5 +495,170 @@ mod tests {
         assert_eq!(a.top - 0, h - e.bottom, "centred");
         assert_eq!(item_at(sc(BAR_W) / 2, (a.top + a.bottom) / 2, h), 0);
         assert_eq!(item_at(sc(BAR_W) / 2, 2, h), -1);
+    }
+
+    fn overlaps(a: &RECT, b: &RECT) -> bool {
+        a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+    }
+
+    #[test]
+    fn clock_card_layout_is_nonoverlapping_and_compact() {
+        assert_eq!(BAR_W, 86);
+        assert_eq!(CARD_W, 456);
+        assert_eq!(CARD_H, 124);
+        for (scale, w, h) in [(1.0f32, 456i32, 124i32), (1.5f32, 684i32, 186i32)] {
+            // Both 24-hour ("10:54") and wide 12-hour ("11:59 PM") base measurements must fit without overlap/clipping.
+            for (tw0, dw0, dtw0) in [(132, 95, 110), (252, 118, 142)] {
+                let (tp, dp, sp) = clock_fit_fonts(scale, w, (tw0 as f32 * scale) as i32, (dw0 as f32 * scale) as i32, (dtw0 as f32 * scale) as i32, 68, 26, 22);
+                assert!(tp >= 20 && dp >= 13 && sp >= 12);
+                let ratio = tp as f32 / 68.0;
+                // Approximate fitted measured widths (fonts scale linearly within 1 px rounding; reserved margin covers it).
+                let tw_fit = ((tw0 as f32 * scale) * ratio).round() as i32;
+                let rw_fit = ((dtw0.max(dw0) as f32 * scale) * (sp as f32 / 22.0)).round() as i32;
+                let cb = clock_boxes(scale, w, h, tw_fit);
+                for r in [cb.wifi, cb.battery, cb.time, cb.day, cb.date] {
+                    assert!(r.left >= 0 && r.right <= w && r.top >= 0 && r.bottom <= h, "clock box outside card");
+                    assert!(r.right > r.left && r.bottom > r.top, "clock box empty");
+                }
+                assert!(!overlaps(&cb.wifi, &cb.battery));
+                assert!(!overlaps(&cb.wifi, &cb.time));
+                assert!(!overlaps(&cb.battery, &cb.time));
+                assert!(!overlaps(&cb.time, &cb.day));
+                assert!(!overlaps(&cb.day, &cb.date));
+                assert_eq!(cb.wifi.right - cb.wifi.left, cb.wifi.bottom - cb.wifi.top, "square wifi icon box");
+                assert!(cb.time.bottom - cb.time.top >= (100.0 * scale) as i32, "time fills card height");
+                assert!(cb.day.right - cb.day.left >= rw_fit && cb.date.right - cb.date.left >= rw_fit, "day/date box fits full measured width (no clipping)");
+            }
+        }
+    }
+
+    #[test]
+    fn offscreen_classic_bar_and_redesigned_clock_card_render_over_simulated_wallpaper() {
+        unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, null_mut()), 0);
+            let shot_dir = std::env::var_os("WINRUST_CHARMS_SHOT_DIR").map(PathBuf::from);
+            let text_scale = now_scale();
+            settings::set_en_preview_labels(true);
+
+            let (sw, sh) = (1920i32, 1080i32);
+            let mut bg = vec![0u32; (sw * sh) as usize];
+            for y in 0..sh {
+                for x in 0..sw {
+                    let wave = ((x as f32 * 0.004 + (y as f32 * 0.006).sin() * 3.0).sin() + 1.0) * 0.5;
+                    let (r, g, b) = (28 + (wave * 48.0) as u32, 44 + (wave * 52.0) as u32, 78 + (wave * 62.0) as u32);
+                    bg[(y * sw + x) as usize] = (r << 16) | (g << 8) | b;
+                }
+            }
+            let over = |dst: &mut Vec<u32>, src: &[u32], ow: i32, oh: i32, dx: i32, dy: i32| {
+                for oy in 0..oh {
+                    for ox in 0..ow {
+                        let tx = dx + ox;
+                        let ty = dy + oy;
+                        if tx < 0 || tx >= sw || ty < 0 || ty >= sh {
+                            continue;
+                        }
+                        let p = src[(oy * ow + ox) as usize];
+                        let a = (p >> 24) & 255;
+                        let inv = 255 - a;
+                        let d = dst[(ty * sw + tx) as usize];
+                        let r = ((p >> 16 & 255) + (d >> 16 & 255) * inv / 255).min(255);
+                        let g = ((p >> 8 & 255) + (d >> 8 & 255) * inv / 255).min(255);
+                        let b = ((p & 255) + (d & 255) * inv / 255).min(255);
+                        dst[(ty * sw + tx) as usize] = (r << 16) | (g << 8) | b;
+                    }
+                }
+            };
+
+            let screen_dc = GetDC(null_mut());
+            let bw = sc(BAR_W);
+            if let Some(mut bc) = glass::Canvas::new(screen_dc, bw, sh) {
+                draw::fill(bc.dc, rc(0, 0, bw, sh), pal().bg);
+                bc.snapshot();
+                paint_bar_foreground(bc.dc, sh, 2);
+                bc.matte_tinted(205, pal().bg, 0, 205);
+                over(&mut bg, &bc.raw_pixels(), bw, sh, sw - bw, 0);
+                drop(bc);
+            }
+
+            let card_bg = pal().bg;
+            let (cw, ch) = (sc(CARD_W), sc(CARD_H));
+            if let Some(mut cc) = glass::Canvas::new(screen_dc, cw, ch) {
+                draw::fill(cc.dc, rc(0, 0, cw, ch), card_bg);
+                cc.snapshot();
+                paint_clock_content(cc.dc, cw, ch, text_scale, "10:54", "Thursday", "December 24", 3, 78);
+                cc.matte(glass::panel_glass_alpha());
+                if let Some(dir) = &shot_dir {
+                    write_bmp_at(dir, "clock_card_glass", cw, ch, &cc.raw_pixels());
+                }
+                over(&mut bg, &cc.raw_pixels(), cw, ch, sc(48), sh - sc(52) - ch);
+                drop(cc);
+            }
+            // Render a 12-hour AM/PM case too (the exact clipping report from Surface 2: "2:52 AM" / "Decemb...").
+            if let Some(mut cc12) = glass::Canvas::new(screen_dc, cw, ch) {
+                draw::fill(cc12.dc, rc(0, 0, cw, ch), card_bg);
+                cc12.snapshot();
+                paint_clock_content(cc12.dc, cw, ch, text_scale, "2:52 AM", "Friday", "December 24", 3, 30);
+                cc12.matte(glass::panel_glass_alpha());
+                if let Some(dir) = &shot_dir {
+                    write_bmp_at(dir, "clock_card_12h_fit", cw, ch, &cc12.raw_pixels());
+                }
+                drop(cc12);
+            }
+            ReleaseDC(null_mut(), screen_dc);
+            if let Some(dir) = &shot_dir {
+                write_bmp_at(dir, "scene_charms_bar_and_clock_card", sw, sh, &bg);
+            }
+
+            // Non-blur fallback fill for clock card is identical to the bar's non-blur fill (pal().bg via draw::paint).
+            let mut bmi: BITMAPINFO = std::mem::zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = cw;
+            bmi.bmiHeader.biHeight = -ch;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB as u32;
+            let mut bits: *mut c_void = null_mut();
+            let bmp = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!bmp.is_null() && !bits.is_null());
+            let dc = CreateCompatibleDC(null_mut());
+            let old = SelectObject(dc, bmp as _);
+            draw::fill(dc, rc(0, 0, cw, ch), pal().bg);
+            paint_clock_content(dc, cw, ch, text_scale, "10:54", "Thursday", "December 24", 3, 78);
+            GdiFlush();
+            let raw = std::slice::from_raw_parts(bits as *const u32, (cw * ch) as usize);
+            let bg_cref = pal().bg;
+            let bg_dib = (bg_cref & 0xFF) << 16 | (bg_cref & 0xFF00) | (bg_cref >> 16 & 0xFF);
+            assert_eq!(raw[6 * cw as usize + 4] & 0x00FF_FFFF, bg_dib, "non-blur clock card fill matches bar pal().bg exactly");
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            DeleteObject(bmp as _);
+            settings::set_en_preview_labels(false);
+        }
+    }
+
+    fn write_bmp_at(dir: &PathBuf, name: &str, w: i32, h: i32, px: &[u32]) {
+        std::fs::create_dir_all(dir).ok();
+        let (wu, hu) = (w as usize, h as usize);
+        let mut buf = Vec::with_capacity(54 + wu * hu * 4);
+        buf.extend_from_slice(b"BM");
+        buf.extend_from_slice(&(54u32 + (wu * hu * 4) as u32).to_le_bytes());
+        buf.extend_from_slice(&[0; 4]);
+        buf.extend_from_slice(&54u32.to_le_bytes());
+        buf.extend_from_slice(&40u32.to_le_bytes());
+        buf.extend_from_slice(&w.to_le_bytes());
+        buf.extend_from_slice(&(-h).to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&32u16.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&((wu * hu * 4) as u32).to_le_bytes());
+        buf.extend_from_slice(&[0; 16]);
+        for &p in px {
+            let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+            buf.extend_from_slice(&((r << 16) | (g << 8) | b).to_le_bytes());
+        }
+        std::fs::write(dir.join(format!("{name}.bmp")), buf).ok();
     }
 }

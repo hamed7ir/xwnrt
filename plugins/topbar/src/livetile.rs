@@ -311,6 +311,18 @@ pub(super) fn end() {
     }
 }
 
+/// Clears cached live-tile faces and decoded data so tiles rebuild from fresh sources (Settings > Tiles > Clear personal
+/// info from my tiles). Runtime-only user action; never called from unit tests. Off-list preferences are kept intact.
+pub(crate) fn clear_personal_faces() {
+    end();
+    LAST_READ.set(0);
+    if let Ok(mut s) = LAST_SIG.lock() {
+        *s = 0;
+    }
+    start_read();
+    super::invalidate_starts();
+}
+
 /// (period, first turn) in ticks of wave `w`; the first turn comes after 5 s at the earliest.
 fn wave_cfg(w: usize) -> (u32, u32) {
     (6 + w as u32, 5 + w as u32)

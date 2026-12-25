@@ -353,13 +353,31 @@ pub struct Start81Personalization {
 }
 
 impl Start81Personalization {
-    pub const DEFAULT: Self = Self { pattern: 1, background: 0x0030_2018, accent: 0x00D7_7800, desktop: false };
+    /// Windows 8.1 default violet theme (Shot 3 / Purple Ribbons `20001`): background `#2F1663`, accent `#4617B4`.
+    pub const DEFAULT_BG_VIOLET: u32 = 0x0063_162F; // COLORREF: R=0x2F, G=0x16, B=0x63
+    pub const DEFAULT_ACCENT_VIOLET: u32 = 0x00B4_1746; // COLORREF: R=0x46, G=0x17, B=0xB4 (#4617B4)
+    pub const DEFAULT: Self = Self { pattern: 1, background: Self::DEFAULT_BG_VIOLET, accent: Self::DEFAULT_ACCENT_VIOLET, desktop: false };
     /// Stable imported IDs occupy 30000..34200; this also leaves the original/custom values unchanged.
     pub const MAX_PATTERN: u16 = 34_200;
 }
 
 fn start81_personalization_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start81-personalization.txt"))
+}
+
+/// Pure upgrade of an untouched factory-default 8.1 personalization to the violet 8.1 default theme: only the exact
+/// old factory navy background with default pattern 1 and the old blue (or neutral grey `5E5E5E`) accent are migrated;
+/// any user-picked pattern, background, non-default hue or wallpaper mode is kept as chosen.
+fn migrate_default_personalization(mut p: Start81Personalization) -> Start81Personalization {
+    if p.pattern == 1 && !p.desktop && p.background == 0x0030_2018 {
+        let old_blue = p.accent == 0x00D7_7800;
+        let grey = (p.accent & 0xFF) == ((p.accent >> 8) & 0xFF) && (p.accent & 0xFF) == ((p.accent >> 16) & 0xFF);
+        if old_blue || grey {
+            p.background = Start81Personalization::DEFAULT_BG_VIOLET;
+            p.accent = Start81Personalization::DEFAULT_ACCENT_VIOLET;
+        }
+    }
+    p
 }
 
 fn start81_personalization_in(s: &str) -> Start81Personalization {
@@ -374,7 +392,7 @@ fn start81_personalization_in(s: &str) -> Start81Personalization {
             _ => {}
         }
     }
-    p
+    migrate_default_personalization(p)
 }
 
 pub fn start81_personalization() -> Start81Personalization {
@@ -614,8 +632,59 @@ pub fn custom_colors() -> Option<[u32; 7]> {
 /// Sets colour `i` (COLORREF; None = back to the style's own) and tells the other WinRust windows to repaint.
 pub fn set_custom_color(i: usize, c: Option<u32>) {
     let mut cur = read_colors();
+    if i >= 7 {
+        return;
+    }
     cur[i] = c.unwrap_or(u32::MAX);
     save_colors(cur);
+}
+
+/// Sets several custom palette slots at once: one `colors.txt` write, one cache update and one broadcast (so Global
+/// accent syncing bg + hover + active + accent never races four separate broadcasts against each other).
+pub fn set_custom_colors_batch(updates: &[(usize, Option<u32>)]) {
+    let mut cur = read_colors();
+    let mut any = false;
+    for &(i, v) in updates {
+        if i < 7 {
+            cur[i] = v.unwrap_or(u32::MAX);
+            any = true;
+        }
+    }
+    if any {
+        save_colors(cur);
+    }
+}
+
+/// Live-drag batch update of several custom palette slots in memory only (no file write, no broadcast).
+pub fn set_custom_colors_live_batch(updates: &[(usize, Option<u32>)]) {
+    let _ = custom_colors();
+    let mut lock = COLORS.lock().unwrap_or_else(|e| e.into_inner());
+    if lock.iter().all(|&v| v == u32::MAX) {
+        *lock = read_colors();
+    }
+    let mut any = false;
+    for &(i, v) in updates {
+        if i < 7 {
+            lock[i] = v.unwrap_or(u32::MAX);
+            any = true;
+        }
+    }
+    drop(lock);
+    if any {
+        COLORS_AT.store(now_ms(), Relaxed);
+    }
+}
+
+/// In-memory only update for live slider drags (no file write, no broadcast; the caller repaints what it wants).
+pub fn set_custom_color_live(i: usize, c: Option<u32>) {
+    if i >= 7 {
+        return;
+    }
+    let _ = custom_colors();
+    let mut cur = { *COLORS.lock().unwrap_or_else(|e| e.into_inner()) };
+    cur[i] = c.unwrap_or(u32::MAX);
+    *COLORS.lock().unwrap_or_else(|e| e.into_inner()) = cur;
+    COLORS_AT.store(now_ms(), Relaxed);
 }
 
 /// Back to the style's own colours and opacity.
@@ -881,6 +950,30 @@ mod tests {
         let mut one = [u32::MAX; 7];
         one[0] = rgb(1, 2, 3);
         assert_eq!(parse_colors("bg=010203\nzz=1;text=GG"), one);
+    }
+
+    #[test]
+    fn violet_default_theme_and_factory_migration_never_clobber_user_choices() {
+        assert_eq!(Start81Personalization::DEFAULT.background, 0x0063_162F);
+        assert_eq!(Start81Personalization::DEFAULT.accent, 0x00B4_1746);
+        assert_eq!(Start81Personalization::DEFAULT.pattern, 1);
+        // Untouched old factory navy + old blue or neutral grey accent migrates to violet default.
+        let mig_grey = start81_personalization_in("pattern=1\nbackground=302018\naccent=5E5E5E\ndesktop=0\n");
+        assert_eq!(mig_grey.background, Start81Personalization::DEFAULT_BG_VIOLET);
+        assert_eq!(mig_grey.accent, Start81Personalization::DEFAULT_ACCENT_VIOLET);
+        let mig_blue = start81_personalization_in("pattern=1\nbackground=302018\naccent=D77800\ndesktop=0\n");
+        assert_eq!(mig_blue, Start81Personalization::DEFAULT);
+        // User-customized pattern / background / hue / wallpaper is never overwritten.
+        let custom_bg = start81_personalization_in("pattern=1\nbackground=302018\naccent=00AB62\ndesktop=0\n");
+        assert_eq!(custom_bg.background, 0x0030_2018);
+        assert_eq!(custom_bg.accent, 0x0000_AB62);
+        let custom_pat = start81_personalization_in("pattern=5\nbackground=302018\naccent=5E5E5E\ndesktop=0\n");
+        assert_eq!(custom_pat.pattern, 5);
+        assert_eq!(custom_pat.background, 0x0030_2018);
+        let desk = start81_personalization_in("pattern=1\nbackground=302018\naccent=D77800\ndesktop=1\n");
+        assert!(desk.desktop);
+        assert_eq!(desk.background, 0x0030_2018);
+        assert_eq!(migrate_default_personalization(Start81Personalization::DEFAULT), Start81Personalization::DEFAULT);
     }
 
     #[test]

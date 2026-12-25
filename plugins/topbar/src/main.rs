@@ -37,6 +37,8 @@ mod wmi;
 mod touchpad; // winrust-rt: the on-screen touchpad (the bar's touchpad button)
 mod charms; // winrust-rt: charms in the way of Windows 8.1 (charm bar, app switcher, search, action center)
 mod charms_host; // winrust-rt: what the charms use of the bar
+pub(crate) mod start81_swatches; // Windows 8.1 Personalize swatch palette (plain numeric colors)
+pub(crate) mod winaccent; // Windows accent <-> WinRust accent sync (loop-free)
 use {tray::*, status::*, run::*, shot::*, lang::*, settings::*};
 use windows::{
     Win32::{
@@ -2282,16 +2284,24 @@ unsafe fn now_ms() -> u64 {
 }
 
 /// Eased 0..1 hover value of one element: glides toward `on` (1) / off (0) instead of jumping. Sets BUSY while it moves,
-/// the painter then schedules another frame.
+/// the painter then schedules another frame. Settled unhovered keys are not kept in the map, so scrolling screens with
+/// position-keyed tiles never grow `HV` without bound.
 unsafe fn hv(key: i32, on: bool) -> f32 {
     let now = now_ms();
     let target = if on { 1.0 } else { 0.0 };
     let v = HV.with_borrow_mut(|m| {
+        if !on && !m.contains_key(&key) {
+            return 0.0;
+        }
         let e = m.entry(key).or_insert((0.0, now));
         let dt = now.saturating_sub(e.1).min(50) as f32; // a long pause must not make the first frame jump
         e.1 = now;
         e.0 = if e.0 < target { (e.0 + dt / 130.0).min(target) } else { (e.0 - dt / 180.0).max(target) };
-        e.0
+        let value = e.0;
+        if !on && value == 0.0 {
+            m.remove(&key);
+        }
+        value
     });
     if v != target {
         BUSY.set(true);
@@ -2633,6 +2643,46 @@ pub(crate) unsafe fn bring(w: HWND) {
     }
 }
 
+thread_local! {
+    static PAINT_G: std::cell::Cell<(HDC, *mut GpGraphics)> = const { std::cell::Cell::new((std::ptr::null_mut(), std::ptr::null_mut())) };
+}
+
+/// One GDI+ Graphics shared by every fill/stroke drawn into `dc` during a single paint pass. Creating a `GpGraphics`
+/// from an HDC for every tile/hover ring was one of the largest per-frame costs on ARM32 software GDI. Drop this guard
+/// before `RestoreDC` and before presenting the memory DC to the screen so pending GDI+ draws are flushed first.
+pub(crate) struct PaintGraphics {
+    prev: (HDC, *mut GpGraphics),
+    own: *mut GpGraphics,
+}
+
+pub(crate) unsafe fn begin_paint_graphics(dc: HDC) -> PaintGraphics {
+    let prev = PAINT_G.with(|c| c.get());
+    let mut own: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut own) == 0 && !own.is_null() {
+        PAINT_G.with(|c| c.set((dc, own)));
+    } else {
+        own = null_mut();
+    }
+    PaintGraphics { prev, own }
+}
+
+impl Drop for PaintGraphics {
+    fn drop(&mut self) {
+        PAINT_G.with(|c| c.set(self.prev));
+        if !self.own.is_null() {
+            unsafe { GdipDeleteGraphics(self.own) };
+        }
+    }
+}
+
+/// Returns the active shared `GpGraphics` for `dc` (or null when outside a paint pass / for another DC).
+pub(crate) unsafe fn paint_g_for(dc: HDC) -> *mut GpGraphics {
+    PAINT_G.with(|c| {
+        let (gdc, g) = c.get();
+        if gdc == dc { g } else { null_mut() }
+    })
+}
+
 /// Fills `r` (right / bottom exclusive) in colour `c`; `rad` > 0 rounds the corners (rad = corner diameter), anti-aliased
 /// through GDI+. Plain GDI for square boxes and when GDI+ is not available.
 unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
@@ -2641,8 +2691,11 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     if w <= 0.0 || h <= 0.0 {
         return;
     }
-    let mut g: *mut GpGraphics = null_mut();
-    if rad <= 0 || GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+    let mut own: *mut GpGraphics = null_mut();
+    let shared = if rad > 0 { paint_g_for(dc) } else { null_mut() };
+    let g = if rad > 0 && !shared.is_null() {
+        shared
+    } else if rad <= 0 || GdipCreateFromHDC(dc, &mut own) != 0 || own.is_null() {
         let b = CreateSolidBrush(c);
         if rad <= 0 {
             FillRect(dc, &r, b);
@@ -2654,7 +2707,9 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
         }
         DeleteObject(b);
         return;
-    }
+    } else {
+        own
+    };
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     GdipSetPixelOffsetMode(g, PixelOffsetModeHalf); // pixel i spans [i, i+1): straight edges stay crisp
     let (x, y, d) = (r.left as f32, r.top as f32, (rad as f32).min(w).min(h));
@@ -2670,14 +2725,34 @@ unsafe fn fill(dc: HDC, r: RECT, c: u32, rad: i32) {
     GdipFillPath(g, br as *mut GpBrush, path);
     GdipDeleteBrush(br as *mut GpBrush);
     GdipDeletePath(path);
-    GdipDeleteGraphics(g);
+    if !own.is_null() {
+        GdipDeleteGraphics(own);
+    }
 }
 
 unsafe fn text(dc: HDC, s: &str, mut r: RECT, c: u32, flags: u32) {
     SetBkMode(dc, TRANSPARENT as i32); // never paint the DC's opaque background box behind a label (the unread badge showed a white "12")
     SetTextColor(dc, c);
-    let w = wide(s);
-    DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+    // Labels are short: encode on the stack so a frame painting 150 tiles/rows makes zero heap allocations per label.
+    let mut buf = [0u16; 512];
+    let mut n = 0usize;
+    let mut overflow = false;
+    for u in s.encode_utf16() {
+        if n < buf.len() - 1 {
+            buf[n] = u;
+            n += 1;
+        } else {
+            overflow = true;
+            break;
+        }
+    }
+    if overflow {
+        let w = wide(s);
+        DrawTextW(dc, w.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
+        return;
+    }
+    buf[n] = 0;
+    DrawTextW(dc, buf.as_ptr(), -1, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS);
 }
 
 unsafe fn icon_of(h: HWND) -> HICON {
@@ -3620,6 +3695,43 @@ unsafe fn pin_exe(path: &str, args: &str) {
     }
 }
 
+/// Whether `path` (an `.exe` or `.lnk` app path) is already on the taskband pins list. Runtime only (resolves `.lnk`).
+pub(crate) unsafe fn taskbar_pin_active(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let exe = if path.to_lowercase().ends_with(".lnk") { lnk_target(&wide(path)) } else { path.to_lowercase() };
+    PINS.with_borrow(|p| p.iter().any(|p| p.target == exe))
+}
+
+/// Adds a shortcut for `path` to the Windows taskbar pins folder via `pin_exe` (no-op if already pinned). Runtime only.
+pub(crate) unsafe fn taskbar_pin_path(path: &str) {
+    pin_exe(path, "");
+}
+
+/// Starts a desktop program with separate argument strings (e.g. `control.exe` + `/name`, `Microsoft.Personalization`)
+/// with normal foreground rights and no console window. Runtime only — never called from unit tests.
+pub(crate) unsafe fn exec_program(exe: &str, args: &[&str]) {
+    AllowSetForegroundWindow(u32::MAX);
+    let _ = Command::new(exe).args(args).creation_flags(NO_WINDOW).spawn();
+}
+
+/// Removes taskbar pins whose target matches `path` (a `.exe` or `.lnk` path), via the ordinary `unpin` path. Runtime only.
+pub(crate) unsafe fn taskbar_unpin_path(path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let exe = if path.to_lowercase().ends_with(".lnk") { lnk_target(&wide(path)) } else { path.to_lowercase() };
+    if exe.is_empty() {
+        return;
+    }
+    let mut hits: Vec<usize> = PINS.with_borrow(|p| p.iter().enumerate().filter(|(_, p)| p.target == exe).map(|(i, _)| i).collect());
+    hits.sort_unstable_by(|a, b| b.cmp(a)); // remove from the end so indices stay valid
+    for i in hits {
+        unpin(i);
+    }
+}
+
 /// Files dropped on the bar: on the Start button they are added to Start (the panel opens and the new row pulses),
 /// anywhere else they are pinned to the bar.
 unsafe fn on_drop(hwnd: HWND, hd: HDROP) {
@@ -4357,6 +4469,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }) => {
             settings::apply_opacity(hwnd);
             second::reglass();
+            InvalidateRect(hwnd, null(), 0);
+            if wp != SPI_SETDESKWALLPAPER as usize {
+                winaccent::on_external_system_color_event();
+            }
+        }
+        // Windows accent changed through Settings / Personalization: keep Start Personalize and our accent in sync
+        // (one-way adoption; WinRust never writes the registry back from this path).
+        WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+            winaccent::on_external_system_color_event();
             InvalidateRect(hwnd, null(), 0);
         }
         WM_DESTROY => {

@@ -108,6 +108,9 @@ pub fn ease_out(t: f32) -> f32 {
 /// How long a pane takes to slide in or out (ms): short, like the bar's flyouts.
 pub const SLIDE_MS: f32 = 190.0;
 
+/// Shared charm-pane logical width (8.1-faithful compact width per the user's amendment).
+pub const PANE_W: i32 = 324;
+
 /// The monitor a pane opens on (the one under the pointer) and its work area.
 pub unsafe fn monitor() -> (RECT, RECT) {
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
@@ -135,8 +138,24 @@ pub unsafe fn glass_on(h: HWND, rest: RECT) -> bool {
     own
 }
 
+/// Like `glass_on`, with an explicit tint COLORREF (for the accent-tinted Settings/Personalize glass pane).
+pub unsafe fn glass_on_tinted(h: HWND, rest: RECT, tint: u32) -> bool {
+    let _part = glass::scope(glass::Part::Panels);
+    let own = if glass::per_pixel_now() {
+        glass::per_pixel(h, true);
+        glass::apply(h, tint);
+        false
+    } else {
+        glass::popup(h, tint)
+    };
+    winrust_common::backdrop::forget(h);
+    glass::live_pin(h, rest);
+    own
+}
+
 /// The same for a pane with a real control (the search box): solid under Windows' blur kinds (DWM would blend the box
 /// per pixel, glass.rs), WinRust's own blur otherwise (true). Not on screen yet (the live blur's capture).
+#[allow(dead_code)] // kept for panes with native controls; glass Search uses glass_on_tinted for accent glass
 pub unsafe fn glass_controls(h: HWND, rest: RECT) -> bool {
     let _part = glass::scope(glass::Part::Panels);
     let look = glass::window_look(h, style::pal().bg, true);
@@ -214,6 +233,30 @@ pub unsafe fn focus(h: HWND) {
     winrust_common::fg::force(h);
 }
 
+/// Keeps a charm pane in the topmost band above Start without owner coupling: detaches any previous owner (so Start's
+/// window handle being destroyed/recreated can NEVER destroy the pane) and re-asserts HWND_TOPMOST without activating.
+pub unsafe fn keep_above_start(wnd: HWND) {
+    if wnd.is_null() || IsWindow(wnd) == 0 {
+        return;
+    }
+    // NEVER make a charm pane owned by Start's window handle (`GWLP_HWNDPARENT`): Windows DESTROYS all owned popups when
+    // an owner HWND is destroyed, and `fly` routinely destroys old Start handles as fade-out ghosts. Instead keep the
+    // pane unowned (owner = 0 detaches any old owner) and simply re-assert topmost band placement without activation.
+    SetWindowLongPtrW(wnd, GWLP_HWNDPARENT, 0);
+    SetWindowPos(wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+/// Pure smooth-scroll easing (cubic ease-out): returns `(position, still_moving)`. Settles exactly on `to` by `dur_ms`;
+/// `dur_ms == 0` or equal endpoints return `(to, false)` immediately.
+pub fn smooth_scroll_value(from: i32, to: i32, elapsed_ms: u32, dur_ms: u32) -> (i32, bool) {
+    if dur_ms == 0 || from == to || elapsed_ms >= dur_ms {
+        return (to, false);
+    }
+    let t = elapsed_ms as f32 / dur_ms as f32;
+    let v = (from as f32 + (to - from) as f32 * (1.0 - (1.0 - t).powi(3))).round() as i32;
+    if v == to { (to, false) } else { (v, true) }
+}
+
 /// A pane slides from `from` to `to` (x offsets) over SLIDE_MS: (offset now, fade now, still moving).
 pub fn slide(t0: std::time::Instant, from: i32, to: i32, opening: bool) -> (i32, u8, bool) {
     let t = (t0.elapsed().as_secs_f32() * 1000.0 / SLIDE_MS).min(1.0);
@@ -234,5 +277,18 @@ mod tests {
         assert!(ease_out(0.5) > 0.5, "fast out");
         let (x, fade, moving) = slide(std::time::Instant::now() - std::time::Duration::from_millis(1000), 100, 0, true);
         assert_eq!((x, fade, moving), (0, 255, false));
+    }
+}
+
+#[cfg(test)]
+mod smooth_tests {
+    #[test]
+    fn smooth_scroll_eases_and_settles_exactly() {
+        assert_eq!(super::smooth_scroll_value(0, 200, 0, 180), (0, true));
+        let (mid, moving) = super::smooth_scroll_value(0, 200, 90, 180);
+        assert!(moving && mid > 0 && mid < 200);
+        assert_eq!(super::smooth_scroll_value(0, 200, 180, 180), (200, false));
+        assert_eq!(super::smooth_scroll_value(200, 0, 0, 0), (0, false));
+        assert_eq!(super::smooth_scroll_value(50, 50, 10, 180), (50, false));
     }
 }

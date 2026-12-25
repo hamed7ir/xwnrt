@@ -13,9 +13,9 @@ mod start11;
 #[path = "start7.rs"]
 mod start7;
 #[path = "start81.rs"]
-mod start81;
+pub(crate) mod start81;
 #[path = "start81dll.rs"]
-mod start81dll;
+pub(crate) mod start81dll;
 #[path = "start_profile.rs"]
 mod start_profile;
 #[path = "livetile.rs"]
@@ -342,6 +342,8 @@ fn score(name: &str, q: &str) -> Option<u8> {
 // ---------- apps pinned to the Start panel (empty at first; added from right-click menus) ----------
 
 static PINNED: Mutex<Vec<String>> = Mutex::new(Vec::new()); // paths of .lnk / .exe files, in the order they were added
+/// Bumped on every `PINNED` mutation so `Data::now()` can validate its cached snapshot without cloning the pin list.
+static PINS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
@@ -349,6 +351,7 @@ fn pin_file() -> PathBuf {
 
 fn pinned_load() {
     *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    PINS_GEN.fetch_add(1, Relaxed);
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -393,21 +396,29 @@ pub fn start_pin(path: &str) -> bool {
     true
 }
 
+/// The open 8.1/popup Start window handle while it is Start (for charm panes to take as their Z-order owner). Never
+/// used to activate or close Start; returns NULL when Start is not the open flyout or its window is gone.
+pub(crate) fn start_hwnd() -> HWND {
+    let h = FH.get();
+    if FLY.get() == Some(Kind::Start) && !h.is_null() && unsafe { IsWindow(h) } != 0 { h } else { null_mut() }
+}
+
 pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
 
-pub(crate) fn settings_opens_start(start_open: bool, model: i18n::style::StartMenu) -> bool {
-    start_open && model == i18n::style::StartMenu::Win81
-}
-
-/// The Settings charm's Start-specific destination. False tells its host to open WinRust Settings instead.
-pub(crate) unsafe fn personalize_start() -> bool {
-    if !settings_opens_start(is_open(Kind::Start), start::model()) {
-        return false;
+/// Repaints both Start windows (full-screen flyout and Start-as-desktop) after an external Personalize change.
+pub(crate) fn invalidate_starts() {
+    unsafe {
+        let fh = FH.get();
+        if !fh.is_null() {
+            InvalidateRect(fh, null(), 0);
+        }
+        let sd = SD_HWND.get();
+        if !sd.is_null() {
+            InvalidateRect(sd, null(), 0);
+        }
     }
-    start::personalize();
-    true
 }
 
 pub fn any_open() -> bool {
@@ -426,6 +437,7 @@ pub fn start_toggle(path: &str) {
         Some(i) => drop(p.remove(i)),
         None => p.push(path.to_string()),
     }
+    PINS_GEN.fetch_add(1, Relaxed);
     let _ = std::fs::write(pin_file(), p.join("\n"));
 }
 
@@ -437,6 +449,7 @@ pub fn start_pin_at(path: &str, at: usize) {
     }
     let at = at.min(p.len());
     p.insert(at, path.to_string());
+    PINS_GEN.fetch_add(1, Relaxed);
     let _ = std::fs::write(pin_file(), p.join("\n"));
 }
 
@@ -456,6 +469,7 @@ fn pins_move(k: usize, j: usize) {
     if k != j && k < p.len() && j < p.len() {
         let x = p.remove(k);
         p.insert(j, x);
+        PINS_GEN.fetch_add(1, Relaxed);
     }
 }
 
@@ -1296,6 +1310,9 @@ pub fn context_menu(x: i32) {
 pub fn close() {
     let h = FH.replace(null_mut());
     let was = FLY.replace(None);
+    if was == Some(Kind::Start) {
+        unsafe { crate::charms::close_with_start(); } // panes opened over Start close with it (never stranded on the desktop)
+    }
     if h.is_null() {
         return;
     }
@@ -1488,6 +1505,7 @@ pub fn toggle(k: Kind) {
             Kind::Cal => crate::notif::refresh(),
             Kind::Start => {
                 ICON_REDRAW.set(false);
+                crate::charms::settings::load_tiles_flags_from_disk();
                 start::begin(); // winrust-rt: the chosen model, a fresh state (start.rs)
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 std::thread::spawn(move || load_apps(sc(30))); // apps installed since the last open show up; only changes repaint
@@ -1554,6 +1572,9 @@ pub fn toggle(k: Kind) {
         }
         SetTimer(hw, 1, 1000, None);
         SetTimer(hw, 3, 16, None);
+        if k == Kind::Start {
+            crate::charms::lift_open_panes_above_start();
+        }
     }
 }
 
@@ -1728,6 +1749,12 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         // winrust-rt: the Start models (start.rs)
+        Act::Item(l, _) if l == start::LIST_DESKTOP => {
+            start81::desktop_open();
+            close();
+            reveal_desktop();
+            start81::clear_selection();
+        }
         Act::Item(l, i) => match start::request_item(l, i, rect) {
             start::ItemOpen::Opened => close(),
             start::ItemOpen::Animating => {
@@ -1740,6 +1767,8 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         Act::Desktop => {
             start81::desktop_open();
             close();
+            reveal_desktop();
+            start81::clear_selection();
         }
         Act::Back => start::switch_view(start::View::Home),
         Act::PowerMenu => {
@@ -1791,6 +1820,117 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
 }
 
 pub use winrust_common::power::sleep_now;
+
+// ---- Windows 8.1 Settings charm bridges (runtime only except in-memory snapshots; never run side effects in tests) ----
+
+pub(crate) const WM_CHARM_NETS: u32 = WM_APP + 0x79;
+/// (ssid, signal quality 0..100, connected, secure)
+pub(crate) type CharmNet = (String, i32, bool, bool);
+
+/// True when the 8.1 Start-as-desktop screen is enabled and currently shown.
+pub(crate) fn start_desktop_visible() -> bool {
+    i18n::style::start_as_desktop() && SD_VISIBLE.get() && unsafe { IsWindow(SD_HWND.get()) != 0 }
+}
+
+/// Pure in-memory snapshot of Wi-Fi networks already scanned into `NETS` (no driver calls).
+pub(crate) fn charm_nets_snapshot() -> Vec<CharmNet> {
+    NETS.with_borrow(|n| n.iter().map(|x| (x.ssid.clone(), x.q, x.connected, x.secure)).collect())
+}
+
+/// Wi-Fi radio on state using the same predicate as the Quick tile's Wi-Fi switch.
+pub(crate) fn charm_wifi_on() -> bool {
+    !(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty()))
+}
+
+/// Scans WLAN on a worker thread and posts `Box<Vec<CharmNet>>` (`lp`, `wp` = 1 on success) to `notify`. Runtime only.
+pub(crate) fn charm_nets_refresh(notify: HWND) {
+    if notify.is_null() {
+        return;
+    }
+    let target = notify as usize;
+    std::thread::spawn(move || unsafe {
+        for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+        let (nets, _) = read_nets_worker();
+        let list: Vec<CharmNet> = nets.into_iter().map(|x| (x.ssid, x.q, x.connected, x.secure)).collect();
+        let raw = Box::into_raw(Box::new(list));
+        if PostMessageW(target as HWND, WM_CHARM_NETS, 1, raw as isize) == 0 {
+            drop(Box::from_raw(raw));
+        }
+    });
+}
+
+/// Flips the Wi-Fi radio via the existing radio-switch path. Runtime only.
+pub(crate) unsafe fn charm_wifi_set_radio(on: bool) {
+    wifi_radio(on);
+}
+
+/// Current Airplane mode state (`None` unknown -> `false` display state, exact bit preserved for mapping).
+pub(crate) fn charm_airplane_on() -> bool {
+    crate::quick::airplane().unwrap_or(false)
+}
+
+/// Toggles Airplane mode via the existing quick-toggle implementation. Runtime only.
+pub(crate) fn charm_airplane_toggle() {
+    crate::quick::set(true, !crate::quick::airplane().unwrap_or(false));
+}
+
+/// Joins or opens settings for a network by SSID without opening a context menu (Networks sub-page tap). Runtime only.
+pub(crate) unsafe fn charm_net_activate(ssid: &str) {
+    let n = NETS.with_borrow(|l| l.iter().find(|x| x.ssid == ssid).map(|x| (x.connected, x.profile.clone(), x.auth, x.secure, x.g)));
+    let Some((connected, profile, auth, secure, iface)) = n else { return };
+    if connected {
+        return;
+    } else if let Some(p) = profile {
+        wifi_connect(&p, &iface);
+        start_connecting(ssid);
+    } else if !secure {
+        let net = Net { ssid: ssid.to_string(), q: 0, secure, profile: None, connected: false, auth, g: iface };
+        wifi_join(&net, "");
+    } else {
+        open(&wide("ms-settings:network-wifi"));
+    }
+    read_nets(false); // refresh cached NETS in the background (best effort if the flyout window exists)
+}
+
+/// Executes one explicit 8.1 Power flyout choice immediately: 0 = Sleep, 1 = Shut down (`shutdown /s /t 0`), 2 = Restart
+/// (`shutdown /r /t 0`). Runtime only — NEVER called from unit tests.
+pub(crate) fn charm_power_exec(choice: u8) {
+    match choice {
+        0 => {
+            std::thread::spawn(|| sleep_now());
+        }
+        1 => {
+            let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+        }
+        _ => {
+            let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+        }
+    }
+}
+
+/// Cached brightness 0..100 or -1 when unknown/unsupported (pure atomic read).
+pub(crate) fn charm_brightness_get() -> i32 {
+    BRIGHT.load(Relaxed)
+}
+
+/// Starts a worker-thread brightness read (never blocks UI). Runtime only.
+pub(crate) fn charm_brightness_refresh() {
+    read_brightness();
+}
+
+/// Applies brightness via the existing route helper and updates the cached value for immediate label feedback.
+/// Runtime only — never called in unit tests.
+pub(crate) fn charm_brightness_set(v: i32) {
+    let v = v.clamp(0, 100);
+    BRIGHT.store(v, Relaxed);
+    set_brightness(v);
+}
+
+/// Runtime-only Settings > Tiles > Clear button action; clears cached live-tile personal data. Never called in tests.
+pub(crate) fn clear_tile_personal_info() {
+    livetile::clear_personal_faces();
+}
+
 
 // ---------- painting ----------
 
@@ -1933,6 +2073,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     } else {
         0
     };
+    // Shared GDI+ graphics for Start's tiles/rings of this pass; dropped before RestoreDC and present below.
+    // Kept to Kind::Start so other panels' SelectClipRgn glass setup never interacts with a live GpGraphics.
+    let paint_g = if k == Kind::Start { Some(unsafe { crate::begin_paint_graphics(dc) }) } else { None };
     let prad = panel_rad(k); // winrust-rt: the Start models have their own corners
     // winrust-rt: the background layer, copied from the last paint while nothing it depends on changed. The full-screen
     // Start screen has none: the 8.1 model draws (and keeps) its own background over the whole screen.
@@ -2440,6 +2583,7 @@ unsafe fn paint(hw: HWND, k: Kind) {
         }
     }
 
+    drop(paint_g); // flush and release shared GDI+ graphics into `dc` before RestoreDC / present BitBlt
     if dirty_full_start {
         RestoreDC(dc, dirty_clip);
     }
@@ -2474,6 +2618,38 @@ thread_local! {
     static SD_HWND: Cell<HWND> = const { Cell::new(null_mut()) };
     static SD_VISIBLE: Cell<bool> = const { Cell::new(false) };
     static SD_CLASS: Cell<bool> = const { Cell::new(false) };
+    static SD_MEM: RefCell<Option<(HWND, i32, i32, HDC, HBITMAP, HGDIOBJ)>> = const { RefCell::new(None) };
+}
+
+/// Releases the cached backbuffer of the 8.1 Start-as-desktop window (on close or size change).
+fn clear_sd_mem() {
+    if let Some((_, _, _, d, b, o)) = SD_MEM.take() {
+        unsafe {
+            SelectObject(d, o);
+            DeleteObject(b as _);
+            DeleteDC(d);
+        }
+    }
+}
+
+/// Repaints after a `start::drag` step: only old+new lifted sprite rects when the sprite moved inside its target cell,
+/// otherwise the whole Start window (scroll offsets or reflowed tiles affect every visible tile).
+unsafe fn invalidate_drag(hw: HWND) {
+    match start::take_drag_dirty() {
+        Some(rc) if rc.right > rc.left && rc.bottom > rc.top => { InvalidateRect(hw, &rc, 0); }
+        _ => { InvalidateRect(hw, null(), 0); }
+    }
+}
+
+/// Partial hover invalidation for 8.1 Start (no `hit_rects()` Vec clone per hover change).
+unsafe fn invalidate_hover_pair(hw: HWND, old: Option<Act>, new: Option<Act>) {
+    for action in [old, new].into_iter().flatten() {
+        if let Some(mut rect) = start::rect_for_act(action) {
+            let pad = sc(4); // include the hover / keyboard stroke outside the hit rectangle
+            rect = RECT { left: rect.left - pad, top: rect.top - pad, right: rect.right + pad, bottom: rect.bottom + pad };
+            InvalidateRect(hw, &rect, 0);
+        }
+    }
 }
 
 /// Window HWND of the Start-as-desktop window (null when off); `start` uses it to target icon-worker notifications.
@@ -2533,6 +2709,20 @@ pub fn sync_start_desktop() {
     unsafe { sd_place(h); InvalidateRect(h, null(), 0) };
 }
 
+/// Reveals the icon desktop from Start-as-desktop (no-op when Start-as-desktop is off or already hidden). Used by the
+/// 8.1 Desktop tile so it switches to the desktop cleanly without needing the Start button.
+pub(crate) fn reveal_desktop() {
+    if !i18n::style::start_as_desktop() {
+        return;
+    }
+    let h = SD_HWND.get();
+    if !h.is_null() && unsafe { IsWindow(h) } != 0 && SD_VISIBLE.get() {
+        unsafe { crate::charms::close_with_start(); }
+        unsafe { ShowWindow(h, SW_HIDE) };
+        SD_VISIBLE.set(false);
+    }
+}
+
 /// The Start button with Start-as-desktop on: hides the Start desktop to reveal the icon desktop, or brings it back.
 fn toggle_start_desktop() {
     if !i18n::style::start_as_desktop() {
@@ -2543,6 +2733,7 @@ fn toggle_start_desktop() {
         sync_start_desktop();
         return;
     }
+    unsafe { crate::charms::close_with_start(); }
     unsafe { ShowWindow(h, SW_HIDE) };
     SD_VISIBLE.set(false);
 }
@@ -2578,23 +2769,45 @@ unsafe fn sd_paint(hw: HWND) {
     let mut cr: RECT = zeroed();
     GetClientRect(hw, &mut cr);
     let (w, h) = (cr.right.max(1), cr.bottom.max(1));
-    let mem = CreateCompatibleDC(wdc);
-    let bmp = CreateCompatibleBitmap(wdc, w, h);
-    let ob = SelectObject(mem, bmp as _);
+    let cache_ready = SD_MEM.with_borrow(|m| m.as_ref().is_some_and(|m| m.0 == hw && m.1 == w && m.2 == h));
+    let mem = if cache_ready {
+        SD_MEM.with_borrow(|m| m.as_ref().map(|m| m.3)).unwrap_or(null_mut())
+    } else {
+        clear_sd_mem();
+        let d = CreateCompatibleDC(wdc);
+        let b = CreateCompatibleBitmap(wdc, w, h);
+        if d.is_null() || b.is_null() {
+            if !b.is_null() { DeleteObject(b as _); }
+            if !d.is_null() { DeleteDC(d); }
+            BitBlt(wdc, 0, 0, w, h, null_mut(), 0, 0, SRCCOPY);
+            EndPaint(hw, &ps);
+            return;
+        }
+        let o = SelectObject(d, b as _);
+        SD_MEM.set(Some((hw, w, h, d, b, o)));
+        d
+    };
+    let dirty_clip = if cache_ready {
+        let saved = SaveDC(mem);
+        IntersectClipRect(mem, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
+        saved
+    } else {
+        0
+    };
     SetBkMode(mem, TRANSPARENT as i32);
     BUSY.set(false);
     let [f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, _f_gs, f_label] = paint_fonts();
     let of = SelectObject(mem, f_txt);
     {
+        let _paint_g = crate::begin_paint_graphics(mem);
         let fonts = start::Fonts::new(f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_label);
         start::paint(mem, cr, &fonts);
         SelectObject(mem, f_txt); // put a base font back before Fonts drops its own
-    }
+    } // `_paint_g` dropped here: GDI+ flushed into `mem` before BitBlt below
     SelectObject(mem, of);
-    BitBlt(wdc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, ob);
-    DeleteObject(bmp as _);
-    DeleteDC(mem);
+    if dirty_clip != 0 { RestoreDC(mem, dirty_clip); }
+    let out = if cache_ready { ps.rcPaint } else { cr };
+    BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, mem, out.left, out.top, SRCCOPY);
     EndPaint(hw, &ps);
     if BUSY.get() {
         SetTimer(hw, 2, 16, None);
@@ -2607,9 +2820,11 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16 & 0xffff) as i16 as i32);
     match msg {
         WM_PAINT => { sd_paint(hw); return 0; }
+        m if m == i18n::style::msg() => { start81::reload_person_from_store(); return 0; }
         WM_ERASEBKGND => return 1,
-        WM_CLOSE => { ShowWindow(hw, SW_HIDE); SD_VISIBLE.set(false); return 0; }
+        WM_CLOSE => { crate::charms::close_with_start(); ShowWindow(hw, SW_HIDE); SD_VISIBLE.set(false); return 0; }
         WM_DESTROY => {
+            clear_sd_mem();
             for t in [1, 2, 7, 8] { KillTimer(hw, t); }
             if SD_HWND.get() == hw { SD_HWND.set(null_mut()); SD_VISIBLE.set(false); }
             return 0;
@@ -2631,7 +2846,7 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             match touch_pointer_step(msg, START_TOUCH_ID.get(), id, cancelled) {
                 TouchStep::Press => start_pointer_press(hw, pt.x, pt.y, id, pi.pointerFlags),
                 TouchStep::Drag => {
-                    if start::pressing() && start::drag(pt.x, pt.y) { InvalidateRect(hw, null(), 0); }
+                    if start::pressing() && start::drag(pt.x, pt.y) { invalidate_drag(hw); }
                 }
                 TouchStep::Release => {
                     start_pointer_release_dispatch(hw, pt.x, pt.y, id);
@@ -2712,7 +2927,7 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     SEL.set(0);
                     start::query_changed();
                 }
-            } else if !start::personalizing() {
+            } else if !start::personalizing() && !start81::appbar_open() {
                 if c == 13 {
                     if let Some(a) = start::focused() {
                         run_act(a, RECT { left: 0, top: 0, right: 0, bottom: 0 }, 0);
@@ -2747,11 +2962,14 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 if wp & 0x0001 == 0 {
                     start::cancel_press();
                 } else if start::drag(x, y) {
-                    InvalidateRect(hw, null(), 0);
+                    invalidate_drag(hw);
                 }
             }
             let o = start::hit(x, y).map(|a| a.1);
-            if OVER.replace(o) != o { InvalidateRect(hw, null(), 0); }
+            let old = OVER.replace(o);
+            if old != o {
+                invalidate_hover_pair(hw, old, o);
+            }
             return 0;
         }
         WM_LBUTTONDOWN => {
@@ -2768,9 +2986,18 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let hit = start::release(x, y);
             ReleaseCapture();
             match hit {
-                Some(start::Released::Click(rc, a)) => run_act(a, rc, x),
+                Some(start::Released::Click(rc, a)) => { if !start81::tap_intercept(a, rc) { run_act(a, rc, x); } }
                 Some(start::Released::Menu(a)) => { start_context(hw, a, x, y); }
-                None => {}
+                Some(start::Released::BarHoldDone) => {}
+                None => { start81::outside_tap_if_win81(); }
+            }
+            InvalidateRect(hw, null(), 0);
+            return 0;
+        }
+        WM_RBUTTONUP => {
+            if START_TOUCH_ID.get().is_some() { return 0; }
+            if let Some((_, a)) = act_at(Kind::Start, x, y) {
+                start_context(hw, a, x, y);
             }
             InvalidateRect(hw, null(), 0);
             return 0;
@@ -2787,6 +3014,11 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 unsafe fn start_context(hw: HWND, a: Act, x: i32, y: i32) -> bool {
     if start::item_launching() {
         return true; // no context menu may interrupt the retained-tile launch
+    }
+    if start::model() == i18n::style::StartMenu::Win81 && !start::personalizing() && matches!(a, Act::Item(..) | Act::Desktop) {
+        start81::select_context(a);
+        InvalidateRect(hw, null(), 0);
+        return false; // 8.1 selection app bar replaces the native context menu and keeps Start open
     }
     match a {
         Act::Item(l, i) => {
@@ -2882,13 +3114,16 @@ unsafe fn start_pointer_release_dispatch(hw: HWND, x: i32, y: i32, id: u32) {
     match hit {
         Some(start::Released::Click(rc, a)) => {
             start::input_trace(&format!("dispatch click action={a:?}"));
-            run_act(a, rc, x);
+            if !start81::tap_intercept(a, rc) {
+                run_act(a, rc, x);
+            }
         }
         Some(start::Released::Menu(a)) => {
             start::input_trace(&format!("dispatch menu action={a:?}"));
             start_context(hw, a, x, y);
         }
-        None => {}
+        Some(start::Released::BarHoldDone) => {}
+        None => { start81::outside_tap_if_win81(); }
     }
     if FLY.get().is_some() {
         InvalidateRect(hw, null(), 0);
@@ -2957,6 +3192,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     if hw != FH.get() {
         return DefWindowProcW(hw, msg, wp, lp); // ghost or a window still being created
     }
+    if msg == i18n::style::msg() {
+        start81::reload_person_from_store();
+        return 0;
+    }
     if msg == NETS_MSG {
         let (nets, conn): (Vec<Net>, Option<Conn>) = *Box::from_raw(lp as *mut (Vec<Net>, Option<Conn>));
         if wp == NET_GEN.load(Relaxed) as usize && matches!(FLY.get(), Some(Kind::Wifi | Kind::Quick)) {
@@ -2984,8 +3223,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
             // A charm pane (switcher, search, etc.) activates while Start is open: keep Start open so the user can
             // use both at once; charms close themselves when the user swipes again or clicks elsewhere.
-            if k == Kind::Start && super::charms::open_pane().is_some() {
-                return 0;
+            if k == Kind::Start && (super::charms::open_pane().is_some() || super::charms::settings::modal()) {
+                return 0; // also stay open while a Personalize modal file picker is up (even if pane flag flickers)
             }
             // winrust-rt: the on-screen keyboard takes the activation when it appears (a tap in a text field asks for
             // it): that is not a click outside, so the panel stays and takes the keys back once the keyboard has
@@ -3004,6 +3243,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 DEACT.set((Some(k), now_ms()));
                 close();
             }
+        }
+        WM_ACTIVATE if k == Kind::Start => {
+            // Reactivating topmost Start puts it above non-owned topmost panes in Z-order: lift open panes back above.
+            crate::charms::lift_open_panes_above_start();
         }
         WM_TIMER if wp == 9 => {
             // winrust-rt: the on-screen keyboard took the activation (see WM_ACTIVATE)
@@ -3065,7 +3308,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 TouchStep::Drag => {
                     if start::pressing() && start::drag(pt.x, pt.y) {
                         start_fit(hw);
-                        InvalidateRect(hw, null(), 0);
+                        invalidate_drag(hw);
                     }
                 }
                 TouchStep::Release => start_pointer_release_dispatch(hw, pt.x, pt.y, id),
@@ -3169,11 +3412,15 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             }
             if k == Kind::Start && start::pressing() {
-                if wp & 0x0001 == 0 {
-                    start::cancel_press(); // winrust-rt: the button went up where we did not hear it (a menu took it)
-                } else if start::drag(x, y) {
-                    start_fit(hw); // (the Windows 10 panel's edge is being dragged: its new size)
-                    InvalidateRect(hw, null(), 0); // winrust-rt: a press became a drag: it scrolls (touch)
+                // Touch presses run on WM_POINTER* (no MK_LBUTTON in wp), so Windows' compatibility WM_MOUSEMOVE must
+                // never cancel/drag them (on-device log: cancel-press ~78 ms after touch-down -> hold ignored=no-press).
+                match start::mouse_move_press_action(START_TOUCH_ID.get().is_some(), start::press_is_touch(), wp & 0x0001 != 0) {
+                    1 => start::cancel_press(),
+                    2 if start::drag(x, y) => {
+                        start_fit(hw); // (the Windows 10 panel's edge is being dragged: its new size)
+                        invalidate_drag(hw); // lifted tile inside its cell repaints only old+new sprite rects
+                    }
+                    _ => {}
                 }
             }
             if let Some((t, down, _)) = TILE_GRAB.get() {
@@ -3199,13 +3446,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let old = OVER.replace(o);
             if old != o || DRAG.get() != 0 {
                 if k == Kind::Start && start::fullscreen() && DRAG.get() == 0 {
-                    for action in [old, o].into_iter().flatten() {
-                        if let Some((mut rect, _)) = start::hit_rects().into_iter().find(|(_, a)| *a == action) {
-                            let pad = sc(4); // include the hover / keyboard stroke outside the hit rectangle
-                            rect = RECT { left: rect.left - pad, top: rect.top - pad, right: rect.right + pad, bottom: rect.bottom + pad };
-                            InvalidateRect(hw, &rect, 0);
-                        }
-                    }
+                    invalidate_hover_pair(hw, old, o);
                 } else {
                     InvalidateRect(hw, null(), 0);
                 }
@@ -3238,7 +3479,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             match hit {
                 Some(start::Released::Click(rc, a)) => {
                     start::input_trace(&format!("dispatch click action={a:?}"));
-                    run_act(a, rc, x);
+                    if !start81::tap_intercept(a, rc) {
+                        run_act(a, rc, x);
+                    }
                 }
                 Some(start::Released::Menu(a)) => {
                     start::input_trace(&format!("dispatch menu action={a:?}"));
@@ -3246,7 +3489,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                         return 0;
                     }
                 }
-                None => {}
+                Some(start::Released::BarHoldDone) => {}
+                None => { start81::outside_tap_if_win81(); }
             }
             if FLY.get().is_some() {
                 InvalidateRect(hw, null(), 0);
@@ -3416,6 +3660,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 }
             } else if k == Kind::Start && start::personalizing() && c != 13 {
                 // The 8.1 customization pane has no search field: ordinary keys must not expose Start's results below it.
+            } else if k == Kind::Start && start81::appbar_open() {
+                // Selection app bar open: Enter / typed letters stay on the selection until it is dismissed.
             } else if k == Kind::Start {
                 if c == 13 {
                     // winrust-rt: Enter runs the model's focused entry (the best result while typing)
@@ -3488,17 +3734,7 @@ mod tile_glide_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{flip_layout, score, settings_opens_start, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
-
-    #[test]
-    fn settings_customizes_only_an_open_windows81_start() {
-        use winrust_common::style::StartMenu;
-        assert!(settings_opens_start(true, StartMenu::Win81));
-        assert!(!settings_opens_start(false, StartMenu::Win81));
-        for model in [StartMenu::Win11, StartMenu::Win10, StartMenu::Win7] {
-            assert!(!settings_opens_start(true, model));
-        }
-    }
+    use super::{flip_layout, score, init, is_open, toggle, close_now, Kind, FLY, FH, GetModuleHandleW, SetProcessDPIAware, null, null_mut, DestroyWindow, IsWindow};
 
     #[test]
     fn start_touch_pointer_router_claims_touch_and_routes_one_contact() {

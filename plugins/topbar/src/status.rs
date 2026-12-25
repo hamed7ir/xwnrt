@@ -30,6 +30,12 @@ pub(crate) unsafe fn set_volume(v: i32) {
     }
 }
 
+/// In-memory cached volume percent (0..100; defaults to 50 before the first read). Pure memory read, safe anywhere.
+pub(crate) fn cached_volume() -> i32 {
+    let (v, _) = VOL.get();
+    if v < 0 { 50 } else { v.clamp(0, 100) }
+}
+
 pub(crate) unsafe fn add_volume(delta: i32) {
     if let Some(e) = endpoint() {
         let v = (VOL.get().0.max(0) + delta).clamp(0, 100);

@@ -13,7 +13,7 @@ use windows_sys::Win32::{
 };
 use winrust_common::style::{self, pal};
 
-const PANE_W: i32 = 400;
+const PANE_W: i32 = draw::PANE_W;
 const CLS: &str = "winrust_charms_action";
 const T_ANIM: usize = 1;
 const T_TICK: usize = 2;
@@ -66,6 +66,11 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
 
 pub unsafe fn register(hi: HINSTANCE) {
     draw::register(hi, CLS, Some(proc_));
+}
+
+/// True when `target` is the Action pane window or one of its child controls.
+pub(super) unsafe fn owns(target: HWND) -> bool {
+    S.with_borrow(|s| s.wnd != 0 && (target == s.wnd as HWND || IsChild(s.wnd as HWND, target) != 0))
 }
 
 pub fn is_open() -> bool {
