@@ -155,13 +155,16 @@ pub unsafe fn glass_on(h: HWND, rest: RECT) -> bool {
 }
 
 /// The same for a pane with a real control (the search box): solid under Windows' blur kinds (DWM would blend the box
-/// per pixel, glass.rs), WinRust's own blur otherwise (true). Not on screen yet (the live blur's capture).
-#[allow(dead_code)] // kept for panes with native controls that need solid-under-DWM-blur glass
+/// per pixel, glass.rs), WinRust's own blur otherwise (true), and per-pixel `Canvas` with the control's rect kept out of
+/// the glass bands under Clear (the caller paints `matte_bands` + `glass::bands` around the control). Never leaves
+/// `WinRustPerPixel` with `extend_frame(-1)` over a real GDI child control, whose alpha-0 pixels would show raw wallpaper.
 pub unsafe fn glass_controls(h: HWND, rest: RECT) -> bool {
     let _part = glass::scope(glass::Part::Panels);
     let look = glass::window_look(h, style::pal().bg, true);
     if look == glass::Look::Glass {
-        glass::bands(h, [0; 4]); // under Clear: no glass part (the box spans the pane)
+        glass::per_pixel(h, true); // plain window (not LWA_ALPHA), DWM reads alpha only outside the control's bands
+    } else if glass::is_per_pixel(h) {
+        glass::per_pixel(h, false);
     }
     winrust_common::backdrop::forget(h);
     glass::live_pin(h, rest);

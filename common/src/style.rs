@@ -348,7 +348,8 @@ pub fn set_start_opt(key: &str, on: bool) {
 /// The Windows 8.1 Start screen's independently recolorable ornament, background and tile accent.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct Start81Personalization {
-    /// 0 none; 1..7 original 8.1-inspired; 8 custom image; 9..16 original 8-inspired; 30000+ stable DLL resource IDs.
+    /// 0 none; 8 custom user wallpaper; 9..16 legacy line patterns (not in pickers); 34_300..=34_307 bundled art styles;
+    /// 30000..=34200 stable DLL resource IDs.
     pub pattern: u16,
     pub background: u32, // COLORREF, 0x00BBGGRR
     pub accent: u32,     // COLORREF, deliberately independent of the desktop / taskbar accent
@@ -359,9 +360,15 @@ impl Start81Personalization {
     /// Windows 8.1 default violet theme (Shot 3 / Purple Ribbons `20001`): background `#2F1663`, accent `#4617B4`.
     pub const DEFAULT_BG_VIOLET: u32 = 0x0063_162F; // COLORREF: R=0x2F, G=0x16, B=0x63
     pub const DEFAULT_ACCENT_VIOLET: u32 = 0x00B4_1746; // COLORREF: R=0x46, G=0x17, B=0xB4 (#4617B4)
-    pub const DEFAULT: Self = Self { pattern: 1, background: Self::DEFAULT_BG_VIOLET, accent: Self::DEFAULT_ACCENT_VIOLET, desktop: false };
-    /// Stable imported IDs occupy 30000..34200; this also leaves the original/custom values unchanged.
-    pub const MAX_PATTERN: u16 = 34_200;
+    /// Bundled art pattern range (`34_300..=34_307`); keeps `M_PATTERN (30_000) + MAX_PATTERN = 64_307` inside `u16` and
+    /// stays above imported DLL pattern IDs (`30_000..=34_200`).
+    pub const ART_PATTERN_FIRST: u16 = 34_300;
+    pub const ART_PATTERN_LAST: u16 = 34_307;
+    /// `Gemini_Generated_Image (2)` purple waves: the default 8.1 Start style matching the violet theme.
+    pub const ART_PATTERN_VIOLET_WAVES: u16 = 34_300;
+    pub const DEFAULT: Self = Self { pattern: Self::ART_PATTERN_VIOLET_WAVES, background: Self::DEFAULT_BG_VIOLET, accent: Self::DEFAULT_ACCENT_VIOLET, desktop: false };
+    /// Highest valid pattern ID (bundled art styles end at 34_307; imported IDs 30_000..=34_200 fit below it).
+    pub const MAX_PATTERN: u16 = 34_307;
 }
 
 fn start81_personalization_file() -> Option<PathBuf> {
@@ -376,9 +383,17 @@ fn migrate_default_personalization(mut p: Start81Personalization) -> Start81Pers
         let old_blue = p.accent == 0x00D7_7800;
         let grey = (p.accent & 0xFF) == ((p.accent >> 8) & 0xFF) && (p.accent & 0xFF) == ((p.accent >> 16) & 0xFF);
         if old_blue || grey {
+            p.pattern = Start81Personalization::ART_PATTERN_VIOLET_WAVES;
             p.background = Start81Personalization::DEFAULT_BG_VIOLET;
             p.accent = Start81Personalization::DEFAULT_ACCENT_VIOLET;
         }
+    } else if p.pattern == 1
+        && !p.desktop
+        && p.background == Start81Personalization::DEFAULT_BG_VIOLET
+        && p.accent == Start81Personalization::DEFAULT_ACCENT_VIOLET
+    {
+        // Untouched violet default from earlier Kit 89 builds: line ornament 1 upgrades to Violet Waves art style.
+        p.pattern = Start81Personalization::ART_PATTERN_VIOLET_WAVES;
     }
     p
 }
@@ -976,7 +991,14 @@ mod tests {
     fn violet_default_theme_and_factory_migration_never_clobber_user_choices() {
         assert_eq!(Start81Personalization::DEFAULT.background, 0x0063_162F);
         assert_eq!(Start81Personalization::DEFAULT.accent, 0x00B4_1746);
-        assert_eq!(Start81Personalization::DEFAULT.pattern, 1);
+        assert_eq!(Start81Personalization::DEFAULT.pattern, Start81Personalization::ART_PATTERN_VIOLET_WAVES);
+        // Untouched violet pattern-1 users upgrade to Violet Waves; custom accent on pattern 1 is left untouched.
+        let violet_line = start81_personalization_in("pattern=1\nbackground=63162F\naccent=B41746\ndesktop=0\n");
+        assert_eq!(violet_line, Start81Personalization::DEFAULT);
+        let custom_accent_line = start81_personalization_in("pattern=1\nbackground=63162F\naccent=00AB62\ndesktop=0\n");
+        assert_eq!((custom_accent_line.pattern, custom_accent_line.accent), (1, 0x0000_AB62));
+        assert_eq!(start81_personalization_in("pattern=34307\n").pattern, 34_307);
+        assert_eq!(start81_personalization_in("pattern=34308\n").pattern, Start81Personalization::DEFAULT.pattern);
         // Untouched old factory navy + old blue or neutral grey accent migrates to violet default.
         let mig_grey = start81_personalization_in("pattern=1\nbackground=302018\naccent=5E5E5E\ndesktop=0\n");
         assert_eq!(mig_grey.background, Start81Personalization::DEFAULT_BG_VIOLET);

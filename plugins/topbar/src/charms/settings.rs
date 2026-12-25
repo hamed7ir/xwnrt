@@ -70,9 +70,10 @@ const T_SWITCH: usize = 7;
 const T_WIFI_SETTLE: usize = 8;
 const SCROLL_DUR_MS: u32 = 170;
 
-/// Default style tab's built-in procedural pattern IDs (`0` = plain background, `1..=7` 8.1-inspired, `9..=16` 8-inspired;
-/// `8` stays the user's custom image chosen via `Custom image…`). Never depends on a DLL, always selectable and recolorable.
-const DEFAULT_TAB_PATTERNS: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16];
+/// Personalize default tab: plain (`0`) + our 8 bundled art styles (old line-drawn default styles removed from pickers).
+/// The user's own custom wallpaper comes from the `Custom image…` button below (`pattern == 8`), and `Wallpaper` tile
+/// keeps desktop background as Start background.
+const DEFAULT_TAB_PATTERNS: [u16; 9] = [0, 34_300, 34_301, 34_302, 34_303, 34_304, 34_305, 34_306, 34_307];
 const SLOTS_PER_PAGE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -417,17 +418,23 @@ pub(crate) fn quick_full_label(q: QuickItem) -> &'static str {
 }
 
 /// Segoe icon-font glyph for the extra topbar-style quick items; None = drawn with the Settings vector `gicons` icons.
-pub(crate) fn quick_glyph(q: QuickItem) -> Option<&'static str> {
+/// Every quick-grid button draws a vector `gicons` icon on the same 24-unit grid and stroke weight as the original six.
+pub(crate) fn quick_kind(q: QuickItem) -> gicons::Kind {
     match q {
-        QuickItem::Wifi | QuickItem::Volume | QuickItem::Screen | QuickItem::Notifications | QuickItem::Power | QuickItem::Keyboard => None,
-        QuickItem::Bluetooth => Some("\u{E702}"),
-        QuickItem::Airplane => Some("\u{E709}"),
-        QuickItem::EnergySaver => Some("\u{E945}"),
-        QuickItem::NightLight => Some("\u{E708}"),
-        QuickItem::Hotspot => Some("\u{E704}"),
-        QuickItem::Accessibility => Some("\u{E776}"),
-        QuickItem::Project => Some("\u{E7F4}"),
-        QuickItem::LiveCaptions => Some("\u{E7F0}"),
+        QuickItem::Wifi => gicons::Kind::Wifi,
+        QuickItem::Volume => gicons::Kind::Speaker,
+        QuickItem::Screen => gicons::Kind::Screen,
+        QuickItem::Notifications => gicons::Kind::Notifications,
+        QuickItem::Power => gicons::Kind::Power,
+        QuickItem::Keyboard => gicons::Kind::Keyboard,
+        QuickItem::Bluetooth => gicons::Kind::Bluetooth,
+        QuickItem::Airplane => gicons::Kind::Airplane,
+        QuickItem::EnergySaver => gicons::Kind::EnergySaver,
+        QuickItem::NightLight => gicons::Kind::NightLight,
+        QuickItem::Hotspot => gicons::Kind::Hotspot,
+        QuickItem::Accessibility => gicons::Kind::Accessibility,
+        QuickItem::Project => gicons::Kind::Project,
+        QuickItem::LiveCaptions => gicons::Kind::LiveCaptions,
     }
 }
 
@@ -761,10 +768,10 @@ fn initial_pat_tab(p: &Start81Personalization) -> u8 {
     if p.desktop || p.pattern == 8 {
         return 0;
     }
-    // Imported pattern IDs are 30_000..31_999 (Win 8) and 32_000..=34_200 (8.1); everything else is a built-in style.
+    // Imported pattern IDs are 30_000..31_999 (Win 8) and 32_000..=34_200 (8.1); art styles 34_300.. are in tab 0.
     if (30_000..32_000).contains(&p.pattern) {
         2
-    } else if p.pattern >= 32_000 {
+    } else if (32_000..=34_200).contains(&p.pattern) {
         1
     } else {
         0
@@ -807,7 +814,7 @@ fn slot_selected(t: SlotTile, p: &Start81Personalization) -> bool {
     }
 }
 
-/// Pure Personalize transition for a pattern thumbnail tile. Built-in default styles keep the user's chosen
+/// Pure Personalize transition for a pattern thumbnail tile. Bundled art styles adopt their curated (bg, accent); other
 /// background/accent (and remain selectable even with both DLLs imported!); 8.1 catalog previews adopt their measured
 /// default (bg, accent) pair like 8.1; Win 8 previews keep current colors (like legacy apply_style_defaults).
 fn apply_slot_tile(m: &mut Model, tile: SlotTile) -> Eff {
@@ -817,6 +824,13 @@ fn apply_slot_tile(m: &mut Model, tile: SlotTile) -> Eff {
         SlotTile::Pattern(pat) => {
             m.p.pattern = pat;
             m.p.desktop = false;
+            // Art styles adopt their matching default (background, accent) pair like 8.1 styles; both stay editable.
+            if let Some((bg, acc)) = start81::art_default_colors(pat) {
+                m.p.background = bg;
+                m.p.accent = acc;
+                m.bg_hue = sw::nearest_hue(bg);
+                m.acc_hue = sw::nearest_hue(acc);
+            }
         }
         SlotTile::Preview(pv) => {
             if let Some(pat) = start81::pattern_for_preview(pv) {
@@ -1486,19 +1500,8 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 let ix = (r.left + r.right - ib) / 2;
                 let icon_rc = rc(ix, r.top + l(5), ix + ib, r.top + l(5) + ib);
                 let icon_ink = if quick_radio_on_cached(qi) == Some(true) { style::mix(style::pal().accent, WHITE, 0.22) } else { WHITE };
-                if let Some(glyph) = quick_glyph(qi) {
-                    draw::text(dc, glyph, icon_rc, icon_ink, small_glyph_font(dc, scale), DT_CENTER);
-                } else {
-                    let (kind, param) = match qi {
-                        QuickItem::Wifi => (gicons::Kind::Wifi, net_lit),
-                        QuickItem::Volume => (gicons::Kind::Speaker, 0),
-                        QuickItem::Screen => (gicons::Kind::Screen, 0),
-                        QuickItem::Notifications => (gicons::Kind::Notifications, 0),
-                        QuickItem::Power => (gicons::Kind::Power, 0),
-                        _ => (gicons::Kind::Keyboard, 0),
-                    };
-                    gicons::draw(g, kind, icon_rc, icon_ink, param, scale);
-                }
+                let param = if matches!(qi, QuickItem::Wifi) { net_lit } else { 0 };
+                gicons::draw(g, quick_kind(qi), icon_rc, icon_ink, param, scale);
                 let qlbl = quick_label(qi, &ssid, vol_pct);
                 draw::text(dc, &qlbl, rc(r.left + l(1), r.top + l(35), r.right - l(1), r.bottom - l(1)), WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
             }
@@ -1755,9 +1758,11 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     } else {
                         gicons::fill_alpha(g, r, WHITE, 10);
                     }
-                    if let Some(glyph) = quick_glyph(q) {
-                        draw::text(dc, glyph, rc(r.left + l(8), r.top, r.left + l(36), r.bottom), WHITE, small_glyph_font(dc, scale), DT_CENTER);
-                    }
+                    let isz = l(24);
+                    let ix0 = r.left + l(8);
+                    let iy0 = r.top + (r.bottom - r.top - isz) / 2;
+                    let icon_ink = if quick_radio_on_cached(q) == Some(true) { style::mix(style::pal().accent, WHITE, 0.22) } else { WHITE };
+                    gicons::draw(g, quick_kind(q), rc(ix0, iy0, ix0 + isz, iy0 + isz), icon_ink, 0, scale);
                     draw::text(dc, quick_full_label(q), rc(r.left + l(40), r.top, r.right - l(76), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     let add_r = rc(r.right - l(66), r.top + l(10), r.right - l(4), r.bottom - l(10));
                     gicons::fill_alpha(g, add_r, style::pal().accent, 200);
@@ -3565,19 +3570,18 @@ mod tests {
 
     #[test]
     fn style_tabs_paging_defaults_and_dual_dll_previews_never_hijack_each_other() {
-        // Default tab is independent of DLL previews and always includes all 16 built-in styles + wallpaper on one page.
+        // Default tab lists plain + 8 bundled art styles + wallpaper (old line styles removed), all on one page.
         let p81 = [20_001, 20_201, 20_501, 22_001];
         let pw8 = [10_000, 10_100, 10_200];
         let default_tiles = tab_tiles(0, &p81, &pw8);
-        assert_eq!(default_tiles.len(), 17, "16 built-ins + wallpaper");
+        assert_eq!(default_tiles.len(), 10, "plain + 8 art styles + desktop wallpaper");
         let (page0, cur0, pages0) = page_window(&default_tiles, 0);
-        assert_eq!((page0.len(), cur0, pages0), (17, 0, 1), "Default tab fits on one page");
+        assert_eq!((page0.len(), cur0, pages0), (10, 0, 1), "Default tab fits on one page");
+        assert!(page0.contains(&SlotTile::Wallpaper), "desktop background option kept");
         let built_ins: Vec<u16> = page0.iter().filter_map(|t| match t { SlotTile::Pattern(p) => Some(*p), _ => None }).collect();
-        for want in 1..=7u16 {
-            assert!(built_ins.contains(&want), "built-in {want} selectable");
-        }
-        for want in 9..=16u16 {
-            assert!(built_ins.contains(&want), "built-in {want} selectable");
+        assert_eq!(built_ins[1..], start81::ART_PATTERNS);
+        for old_line in [1u16, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15, 16] {
+            assert!(!built_ins.contains(&old_line), "old line style {old_line} removed from default tab");
         }
 
         // 8.1 tab lists only 8.1 previews; Win 8 tab only Win 8 previews; multi-page tabs paginate cleanly without scroll.
@@ -4390,12 +4394,14 @@ mod pre_pgo_feature_tests {
         assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Hotspot)), Some(6));
         assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::NightLight)), Some(7));
         assert_eq!(topbar_tile_for(quick_action_kind(QuickItem::Project)), Some(8));
+        for &q in &QUICK_POOL {
+            let k = quick_kind(q);
+            assert!(!format!("{k:?}").is_empty());
+        }
+        assert_ne!(quick_kind(QuickItem::Bluetooth), quick_kind(QuickItem::Wifi));
+        assert_ne!(quick_kind(QuickItem::Airplane), quick_kind(QuickItem::NightLight));
         for &q in &[QuickItem::Wifi, QuickItem::Volume, QuickItem::Screen, QuickItem::Notifications, QuickItem::Power, QuickItem::Keyboard] {
             assert_eq!(topbar_tile_for(quick_action_kind(q)), None);
-            assert!(quick_glyph(q).is_none());
-        }
-        for &q in &QUICK_POOL[6..] {
-            assert!(quick_glyph(q).is_some(), "{q:?} has an icon glyph");
         }
         assert_eq!(quick_label(QuickItem::Volume, "x", 64), "64");
         assert_eq!(quick_label(QuickItem::Wifi, "", 50), lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")));

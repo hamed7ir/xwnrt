@@ -301,11 +301,13 @@ fn clear_resource_bitmaps() {
     // owner (PATTERN_BG) and is freed on the next successful compose's atomic swap in paint_imported_background.
     DLL_GEN.set(DLL_GEN.get().wrapping_add(1));
     PATTERN_BG_RETRY.set(0);
+    clear_art_thumbs();
 }
 
 /// Unloads the catalog module on Start close/open to keep RAM down, WITHOUT bumping DLL_GEN or dropping PATTERN_BG:
 /// if pattern / background / accent are unchanged, the cached bitmap key still matches and frame 1 blits it directly.
 fn unload_dll_keep_cache() {
+    clear_art_thumbs();
     DLL.take();
     DLL_ATTEMPT.take();
     DLL_READY.set(false);
@@ -507,6 +509,78 @@ pub(crate) fn person_snapshot() -> i18n::style::Start81Personalization {
 
 pub(crate) fn pattern_for_preview(preview: u16) -> Option<u16> {
     imported_pattern(preview)
+}
+
+// ---- Bundled Start art styles (user-created artwork; IDs 34_300..=34_307, above DLL IDs and inside u16 menu space) ----
+
+pub(crate) const ART_PATTERNS: [u16; 8] = [34_300, 34_301, 34_302, 34_303, 34_304, 34_305, 34_306, 34_307];
+
+const ART_JPEGS: [&[u8]; 8] = [
+    include_bytes!("../assets/start81-art/violet-waves.jpg"),  // 0: Gemini_Generated_Image (2) -> DEFAULT Violet Waves
+    include_bytes!("../assets/start81-art/blossoms.jpg"),      // 1: (7)
+    include_bytes!("../assets/start81-art/safari.jpg"),        // 2: (6)
+    include_bytes!("../assets/start81-art/emerald-waves.jpg"), // 3: (5)
+    include_bytes!("../assets/start81-art/islands.jpg"),       // 4: (4)
+    include_bytes!("../assets/start81-art/robots.jpg"),        // 5: (3)
+    include_bytes!("../assets/start81-art/poppies.jpg"),       // 6: Gemini_Generated_Image.jpeg
+    include_bytes!("../assets/start81-art/paisley.jpg"),       // 7: (1)
+];
+
+const ART_LABELS: [&str; 8] = [
+    "Violet Waves",
+    "Blossoms",
+    "Safari",
+    "Emerald Waves",
+    "Islands",
+    "Robots",
+    "Poppies",
+    "Paisley",
+];
+
+/// Curated default (background COLORREF, accent COLORREF) per art style. Background and accent stay independently
+/// changeable afterwards; Violet Waves uses the exact default violet theme pair.
+fn art_default_colors_inner(idx: usize) -> (u32, u32) {
+    match idx {
+        0 => (i18n::style::Start81Personalization::DEFAULT_BG_VIOLET, i18n::style::Start81Personalization::DEFAULT_ACCENT_VIOLET),
+        1 => (0x001A_0A22, 0x0094_54DC), // Blossoms: deep plum bg, rose accent
+        2 => (0x0028_142C, 0x0020_A8E8), // Safari: plum-brown bg, amber accent
+        3 => (0x001C_2608, 0x008A_C42E), // Emerald Waves: forest bg, emerald accent
+        4 => (0x004E_4216, 0x004E_C1F2), // Islands: teal-slate bg, warm sun accent
+        5 => (0x003C_220E, 0x00D9_B34F), // Robots: navy bg, steel-cyan accent
+        6 => (0x0012_0A34, 0x0044_44E0), // Poppies: dark wine bg, crimson accent
+        _ => (0x0032_2A06, 0x00B8_C626), // Paisley: deep teal bg, turquoise accent
+    }
+}
+
+pub(crate) fn art_index(pattern: u16) -> Option<usize> {
+    ART_PATTERNS.iter().position(|&p| p == pattern)
+}
+
+pub(crate) fn art_default_colors(pattern: u16) -> Option<(u32, u32)> {
+    art_index(pattern).map(art_default_colors_inner)
+}
+
+fn art_label(pattern: u16) -> Option<&'static str> {
+    art_index(pattern).map(|i| ART_LABELS[i])
+}
+
+fn art_bytes(idx: usize) -> &'static [u8] {
+    ART_JPEGS[idx.min(ART_JPEGS.len() - 1)]
+}
+
+thread_local! {
+    /// Small bounded cache of recolored thumbnail DIBs: `(pattern, background, accent, tw, th, dib)` (max 16).
+    static ART_THUMBS: RefCell<Vec<(u32, u32, u32, i32, i32, isize)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn clear_art_thumbs() {
+    ART_THUMBS.with(|c| {
+        for e in c.borrow_mut().drain(..) {
+            if e.5 != 0 {
+                unsafe { DeleteObject(e.5 as _) };
+            }
+        }
+    });
 }
 
 pub(crate) fn default_colors_for_preview(preview: u16) -> Option<(u32, u32)> {
@@ -1249,69 +1323,30 @@ fn recolor_pixels(px: &mut [u32], background: u32, accent: u32) {
 
 /// Decodes an already loaded GDI+ image. With `tint`, the resource is recolored to `background`/`accent`;
 /// without it the resource's authored RGB is preserved (picker thumbnails). The caller owns `img`.
-unsafe fn decode_image(img: *mut GpImage, background: u32, accent: u32, max_long: u32, tint: bool) -> Option<(isize, i32, i32)> {
+/// Decode and recolor a custom pattern once. White becomes the accent, black the background, gray a proportional blend;
+/// alpha is composited over the background. Large sources shrink to at most 512 px on their long axis.
+unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) -> Option<(isize, i32, i32)> {
+    let mut img: *mut GpImage = null_mut();
+    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
+        return None;
+    }
+    let guard = StreamImage { img, stream: null_mut() };
     let (mut iw, mut ih) = (0u32, 0u32);
-    GdipGetImageWidth(img, &mut iw);
-    GdipGetImageHeight(img, &mut ih);
-    if iw == 0 || ih == 0 {
+    GdipGetImageWidth(guard.img, &mut iw);
+    GdipGetImageHeight(guard.img, &mut ih);
+    if iw < 8 || ih < 8 {
         return None;
     }
     let long = iw.max(ih);
+    let max_long = 384u32;
     let (w, h) = if long > max_long {
         (((iw as u64 * max_long as u64) / long as u64).max(1) as i32, ((ih as u64 * max_long as u64) / long as u64).max(1) as i32)
     } else {
         (iw as i32, ih as i32)
     };
-    let mut bmi: BITMAPINFO = std::mem::zeroed();
-    bmi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..std::mem::zeroed() };
-    let mut bits: *mut c_void = null_mut();
-    let dib = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
-    if dib.is_null() || bits.is_null() {
-        if !dib.is_null() { DeleteObject(dib as _); }
-        return None;
-    }
-    let dc = CreateCompatibleDC(null_mut());
-    if dc.is_null() {
-        DeleteObject(dib as _);
-        return None;
-    }
-    let old = SelectObject(dc, dib as _);
-    std::ptr::write_bytes(bits, 0, (w * h) as usize * 4);
-    let mut graphics = null_mut();
-    let mut ok = GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null();
-    if ok {
-        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-        ok = GdipDrawImageRectI(graphics, img, 0, 0, w, h) == 0;
-        GdipDeleteGraphics(graphics);
-    }
-    SelectObject(dc, old);
-    DeleteDC(dc);
-    if !ok {
-        DeleteObject(dib as _);
-        return None;
-    }
-    let px = std::slice::from_raw_parts_mut(bits as *mut u32, (w * h) as usize);
-    if tint {
-        recolor_pixels(px, background, accent);
-    } else {
-        for p in px {
-            // GDI+ already decoded the source's exact BGRA. BitBlt consumes an opaque DIB, so retain RGB.
-            *p = 0xFF00_0000 | (*p & 0x00FF_FFFF);
-        }
-    }
-    Some((dib as isize, w, h))
-}
-
-/// Decode and recolor a custom pattern once. White becomes the accent, black the background, gray a proportional blend;
-/// alpha is composited over the background. Large sources shrink to at most 512 px on their long axis.
-unsafe fn decode_custom(path: &std::path::Path, background: u32, accent: u32) -> Option<(isize, i32, i32)> {
-    let mut img = null_mut();
-    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
-        return None;
-    }
-    let out = decode_image(img, background, accent, 512, true);
-    GdipDisposeImage(img);
-    out
+    let (dib, bits) = draw_image_cover_dib(guard.img, w, h)?;
+    art_recolor_pixels(std::slice::from_raw_parts_mut(bits, (w * h) as usize), background, accent);
+    Some((dib, w, h))
 }
 
 unsafe fn release_com(object: *mut c_void) {
@@ -1349,7 +1384,9 @@ unsafe fn load_stream_image(bytes: &[u8]) -> Option<StreamImage> {
         Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
     };
     use windows_sys::Win32::Foundation::GlobalFree;
-    if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+    let png_magic = bytes.len() >= 24 && bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+    let jpg_magic = bytes.len() >= 24 && bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if !png_magic && !jpg_magic {
         return None;
     }
     let memory = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
@@ -1548,40 +1585,20 @@ unsafe fn custom_bitmap(background: u32, accent: u32) -> (isize, i32, i32) {
     (now.0, now.1, now.2)
 }
 
-/// Tiles a bitmap in Start's coordinate system. Taking the source phase from the destination coordinates is important:
-/// a thumbnail at (x, y) must show the same crop as that part of the full screen, not restart the texture at its own top left.
-unsafe fn paint_tiled(dc: HDC, area: RECT, bmp: isize, w: i32, h: i32) {
-    if bmp == 0 || w <= 0 || h <= 0 {
-        return; // a missing / invalid source leaves the plain background, never a black bitmap
+unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
+    let (bmp, w, h) = custom_bitmap(background, accent);
+    if bmp == 0 || w <= 0 || h <= 0 || area.right <= area.left || area.bottom <= area.top {
+        return;
     }
     let src = CreateCompatibleDC(dc);
     if src.is_null() {
         return;
     }
     let old = SelectObject(src, bmp as _);
-    let saved = SaveDC(dc);
-    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
-    let mut y = area.top;
-    while y < area.bottom {
-        let sy = y.rem_euclid(h);
-        let ch = (h - sy).min(area.bottom - y);
-        let mut x = area.left;
-        while x < area.right {
-            let sx = x.rem_euclid(w);
-            let cw = (w - sx).min(area.right - x);
-            BitBlt(dc, x, y, cw, ch, src, sx, sy, SRCCOPY);
-            x += cw;
-        }
-        y += ch;
-    }
-    RestoreDC(dc, saved);
+    SetStretchBltMode(dc, HALFTONE);
+    StretchBlt(dc, area.left, area.top, area.right - area.left, area.bottom - area.top, src, 0, 0, w, h, SRCCOPY);
     SelectObject(src, old);
     DeleteDC(src);
-}
-
-unsafe fn paint_custom(dc: HDC, area: RECT, background: u32, accent: u32) {
-    let (bmp, w, h) = custom_bitmap(background, accent);
-    paint_tiled(dc, area, bmp, w, h);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1771,6 +1788,223 @@ unsafe fn blit_cached_pattern(dc: HDC, e: (i32, i32, u32, u32, u32, u32, isize),
     ok
 }
 
+/// Pure `imageres`-style recoloring for bundled art and user wallpapers: the dominant source background maps to the
+/// chosen `background` COLORREF and detail (RGB distance from that source background) maps through `accent` into a
+/// lighter highlight shade of `accent`, so both background and accent pickers work while highlights never flatten.
+/// Pixels are DIB-order u32 (`0x00BBGGRR` read with R in bits 16..23, matching `recolor_pixels`). Pure math.
+fn art_recolor_pixels(px: &mut [u32], background: u32, accent: u32) {
+    if px.is_empty() {
+        return;
+    }
+    let step = (px.len() / 4096).max(1);
+    let mut buckets: std::collections::HashMap<u32, (u32, u32, u32, u32)> = std::collections::HashMap::new();
+    for i in (0..px.len()).step_by(step) {
+        let (r, g, b) = ((px[i] >> 16) & 255, (px[i] >> 8) & 255, px[i] & 255);
+        let key = (r >> 4) | ((g >> 4) << 4) | ((b >> 4) << 8);
+        let e = buckets.entry(key).or_insert((0, 0, 0, 0));
+        e.0 += r as u32;
+        e.1 += g as u32;
+        e.2 += b as u32;
+        e.3 += 1;
+    }
+    let Some((_, v)) = buckets.iter().max_by_key(|(_, v)| v.3) else { return };
+    let (sr, sg, sb, n) = *v;
+    let bg_rgb = ((sr / n) as f32, (sg / n) as f32, (sb / n) as f32);
+    let dist = |p: u32| -> f32 {
+        let (r, g, b) = ((p >> 16) & 255, (p >> 8) & 255, p & 255);
+        let (dr, dg, db) = (r as f32 - bg_rgb.0, g as f32 - bg_rgb.1, b as f32 - bg_rgb.2);
+        (dr * dr + dg * dg + db * db).sqrt()
+    };
+    let mut samples: Vec<u32> = Vec::with_capacity(4096);
+    for i in (0..px.len()).step_by(step) {
+        let d = dist(px[i]);
+        samples.push((d * 4.0).min(1020.0) as u32);
+    }
+    samples.sort_unstable();
+    let p92 = samples.get(samples.len() * 92 / 100).copied().unwrap_or(256) as f32 / 4.0;
+    let scale = p92.max(28.0);
+    let hi_col = mix(accent, 0x00FF_FFFF, 0.55);
+    for p in px.iter_mut() {
+        let w = (dist(*p) / scale).clamp(0.0, 1.0).powf(0.9);
+        let color = if w <= 0.5 { mix(background, accent, w * 2.0) } else { mix(accent, hi_col, (w - 0.5) * 2.0) };
+        *p = colorref_to_dib_pixel(color);
+    }
+}
+
+/// Draws `img` cover-cropped (aspect preserved, no black bars) into a fresh 32-bit top-down DIB of `(w, h)` and returns
+/// `(dib, raw_bits_ptr)`. Caller owns the DIB. Never paints glass/alpha; pixels are opaque.
+unsafe fn draw_image_cover_dib(img: *mut GpImage, w: i32, h: i32) -> Option<(isize, *mut u32)> {
+    if img.is_null() || w <= 0 || h <= 0 {
+        return None;
+    }
+    let (mut iw, mut ih) = (0u32, 0u32);
+    GdipGetImageWidth(img, &mut iw);
+    GdipGetImageHeight(img, &mut ih);
+    if iw < 8 || ih < 8 {
+        return None;
+    }
+    let mut bmi: BITMAPINFO = std::mem::zeroed();
+    bmi.bmiHeader = BITMAPINFOHEADER {
+        biSize: size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB as u32,
+        ..std::mem::zeroed()
+    };
+    let mut bits: *mut c_void = null_mut();
+    let dib = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+    if dib.is_null() || bits.is_null() {
+        if !dib.is_null() { DeleteObject(dib as _); }
+        return None;
+    }
+    let dc = CreateCompatibleDC(null_mut());
+    if dc.is_null() {
+        DeleteObject(dib as _);
+        return None;
+    }
+    let old = SelectObject(dc, dib as _);
+    std::ptr::write_bytes(bits as *mut u8, 0, (w * h) as usize * 4);
+    let mut graphics: *mut GpGraphics = null_mut();
+    let mut ok = GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null();
+    if ok {
+        GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
+        GdipSetCompositingQuality(graphics, CompositingQualityHighQuality);
+        let (sx, sy, sw, sh) = cover_crop(iw as i32, ih as i32, w, h);
+        ok = GdipDrawImageRectRectI(graphics, img, 0, 0, w, h, sx, sy, sw, sh, UnitPixel, null_mut(), 0, null_mut()) == 0;
+        GdipDeleteGraphics(graphics);
+    }
+    SelectObject(dc, old);
+    DeleteDC(dc);
+    if !ok {
+        DeleteObject(dib as _);
+        return None;
+    }
+    Some((dib as isize, bits as *mut u32))
+}
+
+unsafe fn decode_art_screen_dib(idx: usize, w: i32, h: i32, background: u32, accent: u32) -> Option<isize> {
+    let si = load_stream_image(art_bytes(idx))?;
+    let (dib, bits) = draw_image_cover_dib(si.img, w, h)?;
+    let px = std::slice::from_raw_parts_mut(bits, (w * h) as usize);
+    art_recolor_pixels(px, background, accent);
+    Some(dib)
+}
+
+/// Full-screen bundled art background: composed once into the screen-sized `PATTERN_BG` DIB (same single-bitmap cache as
+/// `imageres.dll` backgrounds, no tiling, one atomic swap on success, fast-path BitBlt on every later paint).
+unsafe fn paint_art_background(dc: HDC, w: i32, h: i32, pattern: u16, idx: usize, background: u32, accent: u32, fallback_bg: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let dll_gen_now = DLL_GEN.get();
+    let e = PATTERN_BG.get();
+    if e.6 > 0 && (e.0, e.1, e.2, e.3, e.4, e.5) == (w, h, pattern as u32, background, accent, dll_gen_now) && blit_cached_pattern(dc, e, w, h) {
+        return;
+    }
+    let now = now_ms();
+    if now < PATTERN_BG_RETRY.get() {
+        if !blit_cached_pattern(dc, e, w, h) {
+            fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, background, 0);
+        }
+        return;
+    }
+    match decode_art_screen_dib(idx, w, h, background, accent) {
+        Some(dib) => {
+            let next = (w, h, pattern as u32, background, accent, DLL_GEN.get(), dib);
+            PATTERN_BG.set(next);
+            PATTERN_BG_RETRY.set(0);
+            if e.6 > 0 && e.6 != dib {
+                DeleteObject(e.6 as _);
+            }
+            if !blit_cached_pattern(dc, next, w, h) {
+                fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, fallback_bg, 0);
+            }
+        }
+        None => {
+            PATTERN_BG_RETRY.set(now.saturating_add(1000));
+            if !blit_cached_pattern(dc, e, w, h) {
+                fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, fallback_bg, 0);
+            }
+        }
+    }
+}
+
+/// Bundled art thumbnail: small recolored DIB cached per `(pattern, bg, accent, size)` (bounded 16 entries, all freed on
+/// Start close / color change), blitted 1:1 into `area`.
+unsafe fn paint_art_thumb(dc: HDC, area: RECT, pattern: u16, idx: usize, background: u32, accent: u32) {
+    let tw = area.right - area.left;
+    let th = area.bottom - area.top;
+    if tw <= 0 || th <= 0 {
+        return;
+    }
+    let key = (pattern as u32, background, accent);
+    let cached = ART_THUMBS.with(|c| c.borrow().iter().find(|e| (e.0, e.1, e.2, e.3, e.4) == (key.0, key.1, key.2, tw, th)).map(|e| e.5));
+    if let Some(dib) = cached {
+        let src = CreateCompatibleDC(dc);
+        if !src.is_null() {
+            let old = SelectObject(src, dib as _);
+            BitBlt(dc, area.left, area.top, tw, th, src, 0, 0, SRCCOPY);
+            SelectObject(src, old);
+            DeleteDC(src);
+        }
+        return;
+    }
+    if let Some(dib) = decode_art_screen_dib(idx, tw, th, background, accent) {
+        let evicted = ART_THUMBS.with(|c| {
+            let mut v = c.borrow_mut();
+            if v.len() >= 16 {
+                let e = v.remove(0);
+                if e.5 != 0 { DeleteObject(e.5 as _); }
+            }
+            v.push((key.0, key.1, key.2, tw, th, dib));
+        });
+        let _ = evicted;
+        paint_art_thumb(dc, area, pattern, idx, background, accent);
+    } else {
+        fill(dc, area, background, 0);
+    }
+}
+
+/// Custom user wallpaper (`pattern == 8`) full-screen: cover-fit, recolored to `(background, accent)`, cached in the same
+/// single-slot `PATTERN_BG` cache (key includes custom file path + metadata hash so picking a new file refreshes it).
+unsafe fn paint_custom_background(dc: HDC, w: i32, h: i32, background: u32, accent: u32, fallback_bg: u32) {
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let key_sig = custom_pattern_path().as_ref().map_or(0, |p| custom_key(p, background, accent));
+    let gen_slot = (key_sig & 0x7FFF_FFFF) as u32; // non-DLL gen so art paths never alias
+    let e = PATTERN_BG.get();
+    if e.6 > 0 && (e.0, e.1, e.2, e.3, e.4, e.5) == (w, h, 8, background, accent, gen_slot) && blit_cached_pattern(dc, e, w, h) {
+        return;
+    }
+    let Some(path) = custom_pattern_path() else {
+        fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, background, 0);
+        return;
+    };
+    let mut img: *mut GpImage = null_mut();
+    if GdipLoadImageFromFile(wide(&path.to_string_lossy()).as_ptr(), &mut img) != 0 || img.is_null() {
+        fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, background, 0);
+        return;
+    }
+    let guard = StreamImage { img, stream: null_mut() }; // Drop disposes `img` (stream null -> skipped)
+    match draw_image_cover_dib(guard.img, w, h) {
+        Some((dib, bits)) => {
+            art_recolor_pixels(std::slice::from_raw_parts_mut(bits, (w * h) as usize), background, accent);
+            let next = (w, h, 8, background, accent, gen_slot, dib);
+            PATTERN_BG.set(next);
+            if e.6 > 0 && e.6 != dib {
+                DeleteObject(e.6 as _);
+            }
+            if !blit_cached_pattern(dc, next, w, h) {
+                fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, fallback_bg, 0);
+            }
+        }
+        None => fill(dc, RECT { left: 0, top: 0, right: w, bottom: h }, background, 0),
+    }
+}
+
 unsafe fn paint_imported_background(dc: HDC, w: i32, h: i32, pattern: u16, preview: u16, background: u32, accent: u32, fallback_bg: u32) {
     let area = RECT { left: 0, top: 0, right: w, bottom: h };
     if preview == 20_001 || w <= 0 || h <= 0 {
@@ -1893,6 +2127,10 @@ unsafe fn paint_ornament(dc: HDC, area: RECT, pattern: u16, background: u32, acc
     }
     if pattern == 8 {
         paint_custom(dc, area, background, accent);
+        return;
+    }
+    if let Some(idx) = art_index(pattern) {
+        paint_art_thumb(dc, area, pattern, idx, background, accent);
         return;
     }
     if let Some(preview) = imported_id(pattern) {
@@ -2241,6 +2479,14 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
     if !p.desktop && !live_desktop {
         if let Some(preview) = imported_id(p.pattern) {
             paint_imported_background(dc, cx.w, cx.h, p.pattern, preview, p.background, p.accent, bgc);
+            return;
+        }
+        if let Some(idx) = art_index(p.pattern) {
+            paint_art_background(dc, cx.w, cx.h, p.pattern, idx, p.background, p.accent, bgc);
+            return;
+        }
+        if p.pattern == 8 {
+            paint_custom_background(dc, cx.w, cx.h, p.background, p.accent, bgc);
             return;
         }
     }
@@ -3293,6 +3539,11 @@ const PERSON_COLORS: [u32; 16] = [
 /// Personalize, where picking a swatch changes background + accent together). Built-in and Windows 8 styles keep the
 /// current background/accent so independent color choices stay independent for them.
 fn apply_style_defaults(mut next: i18n::style::Start81Personalization) -> i18n::style::Start81Personalization {
+    if let Some((bg, accent)) = art_default_colors(next.pattern) {
+        next.background = bg;
+        next.accent = accent;
+        return next;
+    }
     if let Some(preview) = imported_id(next.pattern).filter(|id| (20_000..=22_200).contains(id)) {
         if let Some((bg, accent)) = super::start81dll::default_colors(preview) {
             next.background = bg;
@@ -3335,6 +3586,7 @@ fn pattern_label(pattern: u16) -> String {
         14 => "Crosses",
         15 => "Petals",
         16 => "Blocks",
+        n if art_label(n).is_some() => return art_label(n).unwrap().to_string(),
         n if imported_id(n).is_some() => return if dll_pattern_available(n) { format!("Pattern {}", imported_id(n).unwrap()) } else { "Pattern".into() },
         _ => "Pattern",
     }.into()
@@ -3645,8 +3897,8 @@ unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT
         y += sc(56);
     }
     paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, t!("Основные", "General", ja: "基本", pt: "Geral", zh: "基本"), &[0, 8], p);
-    let defaults = (1..=7).chain(9..=16).collect::<Vec<u16>>();
-    paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, t!("Стили по умолчанию", "Default styles", ja: "既定のスタイル", pt: "Estilos padrão", zh: "默认样式"), &defaults, p);
+    // Old line-drawn default styles removed per user direction; our 8 bundled art styles are the preset styles now.
+    paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, t!("Арт-стили", "Art styles", ja: "アートスタイル", pt: "Estilos artísticos", zh: "艺术风格"), &ART_PATTERNS, p);
     let imported = dll_patterns();
     if !imported.is_empty() {
         paint_pattern_grid(dc, cx, f, hits, focus, content, inner, &mut y, &format!("{} ({})", t!("Из вашего DLL", "From your DLL", ja: "DLL から", pt: "Da sua DLL", zh: "来自您的 DLL"), imported.len()), &imported, p);
@@ -4566,6 +4818,7 @@ pub(super) unsafe fn act(n: u16) -> bool {
         _ => {}
     }
     false
+
 }
 
 #[cfg(test)]
@@ -5033,7 +5286,6 @@ mod tests {
 mod phase3_tests {
     use super::*;
     use std::ffi::c_void;
-    use std::sync::Once;
 
     fn in_bounds(inner: RECT, outer: RECT) -> bool {
         inner.left >= outer.left && inner.top >= outer.top && inner.right <= outer.right && inner.bottom <= outer.bottom
@@ -5275,7 +5527,7 @@ mod phase3_tests {
 
     #[test]
     fn win81_phase3_full_paint_offscreen_renders_and_hit_lists() {
-        static GP: Once = Once::new();
+        static GP: std::sync::Once = std::sync::Once::new();
         GP.call_once(|| unsafe {
             let mut gtok: usize = 0;
             let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
@@ -5512,6 +5764,139 @@ mod phase3_tests {
         let cy = (pt.top + pt.bottom) / 2;
         cx >= outer.left && cx < outer.right && cy >= outer.top && cy < outer.bottom
     }
+
+    #[test]
+    fn capture_start81_art_design_previews() {
+        let Some(dir) = std::env::var_os("WINRUST_K89C_SHOT_DIR").map(std::path::PathBuf::from) else { return };
+        std::fs::create_dir_all(&dir).ok();
+        static GP: std::sync::Once = std::sync::Once::new();
+        GP.call_once(|| unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, std::ptr::null_mut()), 0);
+        });
+        struct Guard {
+            person: i18n::style::Start81Personalization, scale: f32, see: Option<bool>,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                PERSON.set(self.person);
+                crate::SCALE.set(self.scale);
+                SEE_THROUGH.set(self.see);
+                EN_LABELS.set(false);
+                APPS_MODE.set(false);
+                CUSTOMIZE_MODE.set(false);
+                clear_resource_bitmaps();
+                LAY.take();
+                HOME.take();
+                scroll_to(0, 0);
+            }
+        }
+        unsafe {
+            let _g = Guard { person: PERSON.get(), scale: crate::SCALE.get(), see: SEE_THROUGH.get() };
+            crate::SCALE.set(1.5);
+            EN_LABELS.set(true);
+            SEE_THROUGH.set(Some(false)); // never capture server desktop
+            DESKTOP_MIGRATED.set(true);
+            clear_resource_bitmaps();
+
+            let (w, h) = (1920i32, 1080i32);
+            let mk_dib = || -> (isize, HDC, *mut c_void, *mut c_void) {
+                let mut bmi: BITMAPINFO = std::mem::zeroed();
+                bmi.bmiHeader = BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32,
+                    ..std::mem::zeroed()
+                };
+                let mut bits: *mut c_void = std::ptr::null_mut();
+                let dib = CreateDIBSection(std::ptr::null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+                assert!(!dib.is_null() && !bits.is_null());
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                let oldb = SelectObject(dc, dib as _);
+                (dib as isize, dc, bits, oldb)
+            };
+
+            // 06: Real full Start screen on the new DEFAULT (Violet Waves pattern 34_300 + violet bg/accent), tiles included.
+            let (dib0, dc0, bits0, old0) = mk_dib();
+            let base_fonts = [
+                make_solid_font(16), make_solid_font(16), make_solid_font(16), make_solid_font(16),
+                make_solid_font(16), make_solid_font(16), make_solid_font(16), make_solid_font(16),
+            ];
+            {
+                let f = Fonts::new(base_fonts[0], base_fonts[1], base_fonts[2], base_fonts[3], base_fonts[4], base_fonts[5], base_fonts[6], base_fonts[7]);
+                let exes = real_exes();
+                let mut apps: Vec<(String, Vec<u16>)> = Vec::new();
+                for (i, path) in exes.iter().take(20).enumerate() {
+                    let mut label = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| format!("App{i}"));
+                    if let Some(c) = label.get_mut(0..1) { c.make_ascii_uppercase(); }
+                    apps.push((label, wide(path)));
+                }
+                apps.sort_by(|a, b| a.0.cmp(&b.0));
+                let mut pinned = vec![DESKTOP_PIN_IDX];
+                for i in 0..12.min(apps.len()) { pinned.push(i); }
+                let data = Data { apps, pinned, used: vec![], results: vec![], added: vec![], recent: vec![], query: String::new(), serial: 9101 };
+                DESKTOP_BG.set(synthetic_wallpaper_bmp(960, 540));
+                let def = i18n::style::Start81Personalization::DEFAULT;
+                assert_eq!(def.pattern, 34_300);
+                PERSON.set(def);
+                clear_selection();
+                APPS_MODE.set(false);
+                CUSTOMIZE_MODE.set(false);
+                SEL_KEYS.with_borrow_mut(|k| k.clear());
+                SWITCH.set(None);
+                BUSY.set(false);
+                LAY.take();
+                HOME.take();
+                scroll_to(0, 0);
+                super::super::start::set_icon_budget_for_test(2000);
+                let cx_home = Ctx { w, h, view: View::Home, focus: usize::MAX, power: false, user: false, over: None, confirm: -1, note: String::new() };
+                paint(dc0, &cx_home, &data, &f);
+                GdiFlush();
+                save_bmp(&dir, "06-start81-default-violet-waves.bmp", w, h, bits0 as *const u32);
+            }
+            for hf in base_fonts { DeleteObject(hf as _); }
+            SelectObject(dc0, old0);
+            DeleteDC(dc0);
+            DeleteObject(dib0 as _);
+            DeleteObject(dib0 as _);
+
+            // 07: All 8 bundled art styles over a neutral backdrop at their curated default (bg, accent) + labels.
+            let (cw, ch) = (1800i32, 1360i32);
+            let mut bmi2: BITMAPINFO = std::mem::zeroed();
+            bmi2.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: cw, biHeight: -ch, biPlanes: 1, biBitCount: 32, biCompression: BI_RGB as u32, ..std::mem::zeroed() };
+            let mut bits2: *mut c_void = null_mut();
+            let dib2 = CreateDIBSection(null_mut(), &bmi2, DIB_RGB_COLORS, &mut bits2, null_mut(), 0);
+            let dc2 = CreateCompatibleDC(null_mut());
+            let old2 = SelectObject(dc2, dib2 as _);
+            fill(dc2, RECT { left: 0, top: 0, right: cw, bottom: ch }, 0x0014_1418, 0);
+            let label_f = make_solid_font(22);
+            for (i, &pat) in ART_PATTERNS.iter().enumerate() {
+                let col = (i % 2) as i32;
+                let row = (i / 2) as i32;
+                let x0 = 30 + col * 880;
+                let y0 = 30 + row * 330;
+                let (bg, acc) = art_default_colors(pat).unwrap();
+                // Render each style's cover-cropped recolored full-screen look (same code path as background()).
+                if let Some(dib_s) = decode_art_screen_dib(i, 860, 268, bg, acc) {
+                    let src = CreateCompatibleDC(dc2);
+                    SelectObject(src, dib_s as _);
+                    BitBlt(dc2, x0, y0, 860, 268, src, 0, 0, SRCCOPY);
+                    SelectObject(src, old2);
+                    DeleteDC(src);
+                    DeleteObject(dib_s as _);
+                }
+                SelectObject(dc2, label_f);
+                text(dc2, &format!("{}   bg {} / accent {}", pattern_label(pat), color_hex(bg), color_hex(acc)), RECT { left: x0 + 6, top: y0 + 272, right: x0 + 854, bottom: y0 + 320 }, WHITE, DT_LEFT | DT_END_ELLIPSIS);
+            }
+            DeleteObject(label_f as _);
+            GdiFlush();
+            save_bmp(&dir, "07-start81-eight-art-styles.bmp", cw, ch, bits2 as *const u32);
+            SelectObject(dc2, old2);
+            DeleteDC(dc2);
+            DeleteObject(dib2 as _);
+        }
+    }
 }
 
 
@@ -5599,4 +5984,73 @@ mod kit83_phase4_tests {
         assert_eq!(canonical_key_path(&apps, "shell:AppsFolder\\foo"), "shell:AppsFolder\\foo");
         assert!(wide_path_eq(wide("C:\\Tools\\MyApp.exe").as_slice(), wide("c:\\tools\\myapp.exe").as_slice()));
     }
+
+    #[test]
+    fn art_style_ids_labels_colors_and_recolor_are_pure_and_consistent() {
+        assert_eq!(ART_PATTERNS[0], winrust_common::style::Start81Personalization::ART_PATTERN_VIOLET_WAVES);
+        assert_eq!(winrust_common::style::Start81Personalization::DEFAULT.pattern, ART_PATTERNS[0]);
+        assert_eq!(winrust_common::style::Start81Personalization::MAX_PATTERN, 34_307);
+        for (i, &id) in ART_PATTERNS.iter().enumerate() {
+            assert_eq!(art_index(id), Some(i));
+            assert_eq!(imported_id(id), None, "art ID must not alias imported DLL IDs");
+            assert!(!art_label(id).unwrap().is_empty());
+            let (bg, acc) = art_default_colors(id).unwrap();
+            assert!(bg <= 0x00FF_FFFF && acc <= 0x00FF_FFFF);
+            assert_ne!(bg, acc, "style bg and accent differ");
+            let cmd = M_PATTERN + id;
+            assert!((cmd as u32) <= u16::MAX as u32);
+            assert!(!alphabet_heading_command(cmd));
+            let before = winrust_common::style::Start81Personalization::DEFAULT;
+            let chosen = apply_style_defaults(personalization_choice(before, cmd).unwrap());
+            assert_eq!((chosen.pattern, chosen.background, chosen.accent, chosen.desktop), (id, bg, acc, false));
+            // Background and accent remain independently changeable after picking a style.
+            let nb = personalization_choice(chosen, M_BACKGROUND + 2).unwrap();
+            assert_eq!((nb.background, nb.accent, nb.pattern), (PERSON_COLORS[2], acc, id));
+            let na = personalization_choice(nb, M_ACCENT + 9).unwrap();
+            assert_eq!((na.background, na.accent, na.pattern), (PERSON_COLORS[2], PERSON_COLORS[9], id));
+            let nd = personalization_choice(na, M_DESKTOP_BG).unwrap();
+            assert!(nd.desktop && nd.pattern == id, "desktop background toggle preserved");
+        }
+        assert_eq!(art_default_colors(ART_PATTERNS[0]), Some((winrust_common::style::Start81Personalization::DEFAULT_BG_VIOLET, winrust_common::style::Start81Personalization::DEFAULT_ACCENT_VIOLET)));
+        assert_eq!(art_default_colors(99), None);
+
+        // Pure recolor: source bg pixels become exact `background`, detail pixels become brighter accent shades.
+        let bg = 0x0063_162F;
+        let accent = 0x00B4_1746;
+        let mut px = vec![0xFF1A_0510u32; 2048];
+        for p in px.iter_mut().skip(1800) { *p = 0xFF60_80D0; } // 12% brighter purple detail (mode stays source bg)
+        art_recolor_pixels(&mut px, bg, accent);
+        let exp_bg_dib = colorref_to_dib_pixel(bg);
+        assert_eq!(px[0], exp_bg_dib, "dominant source bg maps exactly to chosen background");
+        let detail_r = (px[2000] >> 16) & 255;
+        let detail_b = px[2000] & 255;
+        let bg_r = (exp_bg_dib >> 16) & 255;
+        assert!(detail_b > bg_r && (px[2000] >> 24) == 255, "detail maps to accent family and stays opaque (r={detail_r} b={detail_b})");
+    }
+
+    #[test]
+    fn embedded_art_jpegs_decode_offscreen_via_memory_stream() {
+        static GP: std::sync::Once = std::sync::Once::new();
+        GP.call_once(|| unsafe {
+            let mut gtok: usize = 0;
+            let mut gin: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = std::mem::zeroed();
+            gin.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut gtok, &gin, std::ptr::null_mut()), 0);
+        });
+        unsafe {
+            for idx in 0..ART_JPEGS.len() {
+                let si = load_stream_image(art_bytes(idx)).expect("embedded JPEG loads from memory stream");
+                let (mut iw, mut ih) = (0u32, 0u32);
+                GdipGetImageWidth(si.img, &mut iw);
+                GdipGetImageHeight(si.img, &mut ih);
+                assert!(iw >= 1000 && ih >= 500, "art JPEG {idx} decoded dimensions {iw}x{ih}");
+                let (dib, bits) = draw_image_cover_dib(si.img, 240, 135).expect("cover DIB");
+                art_recolor_pixels(std::slice::from_raw_parts_mut(bits, 240 * 135), 0x0063_162F, 0x00B4_1746);
+                DeleteObject(dib as _);
+            }
+            assert!(load_stream_image(b"not an image at all....").is_none());
+        }
+    }
+
+
 }

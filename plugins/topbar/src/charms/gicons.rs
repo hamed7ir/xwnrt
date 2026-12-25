@@ -58,6 +58,14 @@ pub(crate) enum Kind {
     Power,
     Keyboard,
     Battery,
+    Bluetooth,
+    Airplane,
+    EnergySaver,
+    NightLight,
+    Hotspot,
+    Accessibility,
+    Project,
+    LiveCaptions,
 }
 
 /// Speaker cone points in 0..24 unit space.
@@ -193,6 +201,82 @@ pub(crate) unsafe fn draw(g: *mut GpGraphics, kind: Kind, r: RECT, color: u32, p
                     GdipFillRectangle(g, solid as *mut GpBrush, fx, fy, fill_w, fh);
                     GdipDeleteBrush(solid as *mut GpBrush);
                 }
+            }
+        }
+        Kind::Bluetooth => {
+            c.line(g, pen_thick, 12.0, 2.4, 12.0, 21.6);
+            c.line(g, pen, 12.0, 2.4, 17.4, 7.2);
+            c.line(g, pen, 17.4, 7.2, 6.6, 16.8);
+            c.line(g, pen, 12.0, 21.6, 17.4, 16.8);
+            c.line(g, pen, 17.4, 16.8, 6.6, 7.2);
+        }
+        Kind::Airplane => {
+            c.poly(g, &[
+                (12.0, 2.0), (14.0, 4.2), (14.0, 9.0), (21.8, 13.2), (21.8, 15.2),
+                (13.6, 13.2), (13.4, 18.4), (16.8, 20.2), (16.8, 21.4), (7.2, 21.4),
+                (7.2, 20.2), (10.6, 18.4), (10.4, 13.2), (2.2, 15.2), (2.2, 13.2),
+                (10.0, 9.0), (10.0, 4.2),
+            ], color, 255);
+        }
+        Kind::EnergySaver => {
+            c.poly(g, &[(13.8, 2.2), (5.8, 13.0), (10.8, 13.0), (9.8, 21.8), (18.2, 10.2), (13.0, 10.2)], color, 255);
+        }
+        Kind::NightLight => {
+            let cx = 10.6f32;
+            let cy = 12.0f32;
+            let r = 9.2f32;
+            let mut pts: Vec<(f32, f32)> = Vec::with_capacity(60);
+            for k in 0..=32u32 {
+                let deg = -53.4f32 - (253.2f32 * k as f32 / 32.0f32);
+                let a = deg.to_radians();
+                pts.push((cx + r * a.cos(), cy + r * a.sin()));
+            }
+            // Inner quadratic Bezier from lower tip back to upper tip (midpoint x = 11.0).
+            let p0 = pts[pts.len() - 1];
+            let p2 = pts[0];
+            let ctrl_x = 5.92f32;
+            for k in 1..24u32 {
+                let t = k as f32 / 24.0f32;
+                let mt = 1.0f32 - t;
+                let x = mt * mt * p0.0 + 2.0 * mt * t * ctrl_x + t * t * p2.0;
+                let y = mt * mt * p0.1 + 2.0 * mt * t * cy + t * t * p2.1;
+                pts.push((x, y));
+            }
+            c.poly(g, &pts, color, 255);
+        }
+        Kind::Hotspot => {
+            let (cx, cy) = (c.x(12.0), c.y(18.0));
+            for rad in [4.8f32, 8.4, 12.0] {
+                let rr = c.unit(rad);
+                GdipDrawArc(g, pen, cx - rr, cy - rr, 2.0 * rr, 2.0 * rr, -140.0, 100.0);
+            }
+            let mut dot = Vec::with_capacity(16);
+            for k in 0..16u32 {
+                let a = k as f32 * std::f32::consts::PI * 2.0 / 16.0;
+                dot.push((12.0 + 2.2 * a.cos(), 18.0 + 2.2 * a.sin()));
+            }
+            c.poly(g, &dot, color, 255);
+        }
+        Kind::Accessibility => {
+            let (hx, hy, hr) = (c.x(12.0), c.y(4.6), c.unit(2.4));
+            GdipDrawEllipse(g, pen, hx - hr, hy - hr, 2.0 * hr, 2.0 * hr);
+            c.line(g, pen_thick, 4.4, 9.0, 19.6, 9.0);
+            c.line(g, pen_thick, 12.0, 9.0, 12.0, 15.2);
+            c.line(g, pen_thick, 12.0, 15.2, 7.4, 21.0);
+            c.line(g, pen_thick, 12.0, 15.2, 16.6, 21.0);
+        }
+        Kind::Project => {
+            c.rect(g, pen, 2.2, 4.6, 12.0, 10.2);
+            c.line(g, pen, 8.2, 14.8, 8.2, 18.2);
+            c.line(g, pen, 5.2, 18.2, 11.2, 18.2);
+            c.line(g, pen_thick, 14.6, 10.0, 21.6, 10.0);
+            c.line(g, pen_thick, 18.4, 6.8, 21.6, 10.0);
+            c.line(g, pen_thick, 18.4, 13.2, 21.6, 10.0);
+        }
+        Kind::LiveCaptions => {
+            c.rect(g, pen, 2.4, 4.4, 19.2, 15.2);
+            for (u, v, wu) in [(5.2, 8.2, 6.4), (13.0, 8.2, 5.8), (5.2, 12.0, 3.2), (9.8, 12.0, 9.0)] {
+                c.poly(g, &[(u, v), (u + wu, v), (u + wu, v + 1.8), (u, v + 1.8)], color, 255);
             }
         }
     }
