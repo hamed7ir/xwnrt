@@ -1951,6 +1951,7 @@ pub(crate) unsafe fn restart_menu(x: i32) {
 
 /// "Close the bar" (#302): under rs-shell the bar came straight back, and without Explorer there was no taskbar to go back to.
 pub(crate) fn close_bar() {
+    life_log("close_bar() called (bar menu 'Close the bar')");
     thread::spawn(|| unsafe {
         use winrust_common::{launch, proc, settings};
         let with = |exe: &str, arg: &str| proc::pids(exe).into_iter().filter(|&p| proc::cmdline(p).is_some_and(|c| c.contains(arg))).collect::<Vec<_>>();
@@ -4532,7 +4533,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             winaccent::on_external_system_color_event();
             InvalidateRect(hwnd, null(), 0);
         }
+        WM_CLOSE => {
+            life_log("bar wndproc WM_CLOSE (external or posted) -> DestroyWindow");
+            DestroyWindow(hwnd);
+        }
+        WM_QUERYENDSESSION => {
+            life_log("bar wndproc WM_QUERYENDSESSION");
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_ENDSESSION => {
+            life_log(&format!("bar wndproc WM_ENDSESSION wp={wp}"));
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_SYSCOMMAND => {
+            if wp & 0xFFF0 == 0xF060 {
+                life_log("bar wndproc WM_SYSCOMMAND SC_CLOSE");
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
         WM_DESTROY => {
+            life_log("bar wndproc WM_DESTROY -> restore taskbar and PostQuitMessage");
             let mut ab: APPBARDATA = zeroed();
             ab.cbSize = size_of::<APPBARDATA>() as u32;
             ab.hWnd = hwnd;
@@ -4548,6 +4568,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+/// Lifecycle breadcrumb log so a clean bar exit on x64/server leaves the exact reason (which message / close path).
+pub(crate) fn life_log(msg: &str) {
+    use std::io::Write;
+    let dir = std::env::var_os("ProgramData").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\ProgramData")).join("WinRust");
+    let file = dir.join("topbar-life.log");
+    if std::fs::metadata(&file).map(|m| m.len() > 131_072).unwrap_or(false) { return; }
+    let _ = std::fs::create_dir_all(&dir);
+    let t = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&file) {
+        let _ = writeln!(f, "{} {}", t, msg);
+    }
 }
 
 fn main() {
@@ -4628,8 +4661,10 @@ fn main() {
         // Atomic single-instance guard (FindWindow alone raced when two launchers started us at once); the handle lives until exit.
         let m = windows_sys::Win32::System::Threading::CreateMutexW(null(), 0, wide("Local\\topbar-single").as_ptr());
         if m.is_null() || GetLastError() == ERROR_ALREADY_EXISTS || !FindWindowW(wide("topbar").as_ptr(), null()).is_null() {
+            life_log(&format!("exit early: another topbar instance already running (pid={})", std::process::id()));
             return; // already running
         }
+        life_log(&format!("GUI main start pid={} safe_server={}", std::process::id(), crate::quick::safe_server_mode()));
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         // Without explorer nobody hides minimized windows: they sit as small caption stubs at the bottom left of the screen.
         // ARW_HIDE moves them off screen (this session only: fWinIni 0 does not touch the saved setting).
@@ -4740,7 +4775,12 @@ fn main() {
             }
         });
         let mut m: MSG = zeroed();
-        while GetMessageW(&mut m, null_mut(), 0, 0) > 0 {
+        loop {
+            let r = GetMessageW(&mut m, null_mut(), 0, 0);
+            if r <= 0 {
+                life_log(&format!("main GetMessageW loop ended r={r} last_err={} msg={}", GetLastError(), m.message));
+                break;
+            }
             TranslateMessage(&m);
             DispatchMessageW(&m);
         }

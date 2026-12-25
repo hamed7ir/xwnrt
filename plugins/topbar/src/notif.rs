@@ -27,6 +27,7 @@ pub const ROWS: usize = 3;
 /// None: not read yet or Windows does not let us.
 pub static LIST: Mutex<Option<Vec<Note>>> = Mutex::new(None);
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static USING_DB: AtomicBool = AtomicBool::new(false);
 static NEXT_RETRY_MS: AtomicU64 = AtomicU64::new(0);
 
 const RETRY_COOLDOWN_MS: u64 = 20_000;
@@ -56,6 +57,11 @@ pub fn app_label(app: &str, aumid: &str) -> String {
     if !a.is_empty() { return a.to_string(); }
     let last = aumid.trim().rsplit(['\\', '/']).next().unwrap_or("").trim();
     let last = last.strip_suffix(".exe").or_else(|| last.strip_suffix(".EXE")).unwrap_or(last);
+    if let Some((pkg, _)) = last.split_once('!') {
+        let pkg = pkg.split('_').next().unwrap_or(pkg);
+        let short = pkg.rsplit('.').next().unwrap_or(pkg).trim();
+        if !short.is_empty() { return short.to_string(); }
+    }
     if !last.is_empty() { last.to_string() } else { "Windows".to_string() }
 }
 
@@ -149,18 +155,55 @@ fn ensure_consent(l: &UserNotificationListener) -> windows::core::Result<UserNot
     Ok(status)
 }
 
-fn read() -> windows::core::Result<Option<Vec<Note>>> {
-    let l = UserNotificationListener::Current()?;
-    let status = ensure_consent(&l)?;
+fn read_wrt() -> windows::core::Result<Option<Vec<Note>>> {
+    let l = match UserNotificationListener::Current() {
+        Ok(l) => l,
+        Err(e) => { log_line(&format!("winrt step Current failed: {e:?}")); return Err(e); }
+    };
+    let status = match ensure_consent(&l) {
+        Ok(s) => s,
+        Err(e) => { log_line(&format!("winrt step GetAccessStatus failed: {e:?}")); return Err(e); }
+    };
     if status != UserNotificationListenerAccessStatus::Allowed {
         log_line(&format!("status {status:?} still not Allowed"));
         return Ok(None);
     }
-    let all = l.GetNotificationsAsync(NotificationKinds::Toast)?.join()?;
+    let op = match l.GetNotificationsAsync(NotificationKinds::Toast) {
+        Ok(op) => op,
+        Err(e) => { log_line(&format!("winrt step GetNotificationsAsync call failed: {e:?}")); return Err(e); }
+    };
+    let all = match op.join() {
+        Ok(all) => all,
+        Err(e) => { log_line(&format!("winrt step GetNotificationsAsync join failed: {e:?}")); return Err(e); }
+    };
     let mut v: Vec<Note> = all.into_iter().filter_map(|n| note(&n).ok().flatten()).take(MAX_NOTES).collect();
     v.reverse(); // newest first
     log_line(&format!("read {} toast notifications", v.len()));
     Ok(Some(v))
+}
+
+/// WinRT listener first; on Win10 build 15035 unpackaged callers get E_INVALIDARG (0x80070057), so read a throwaway
+/// copy of Windows' notification database (`wpndatabase.db`) through the OS's built-in winsqlite3.dll as fallback.
+fn read() -> windows::core::Result<Option<Vec<Note>>> {
+    let wrt_err = if std::env::var_os("WINRUST_NOTIF_DB_ONLY").is_none() {
+        match read_wrt() {
+            Ok(Some(v)) => { USING_DB.store(false, Relaxed); return Ok(Some(v)); }
+            Ok(None) => { log_line("winrt listener not allowed; trying wpndatabase fallback"); None }
+            Err(e) => { log_line("winrt listener failed; trying wpndatabase fallback"); Some(e) }
+        }
+    } else {
+        None
+    };
+    match read_db() {
+        Ok(v) => {
+            USING_DB.store(true, Relaxed);
+            Ok(Some(v))
+        }
+        Err(de) => {
+            log_line(&format!("db fallback failed: {de}"));
+            if let Some(e) = wrt_err { Err(e) } else { Ok(None) }
+        }
+    }
 }
 
 fn note_failure(e: &windows::core::Error) {
@@ -208,6 +251,7 @@ fn run(f: Option<Box<dyn FnOnce(&UserNotificationListener) + Send>>, for_poll: b
 
 pub fn refresh() {
     NEXT_RETRY_MS.store(0, Relaxed);
+    *DB_SIG.lock().unwrap() = Default::default();
     run(None, false);
 }
 
@@ -250,11 +294,13 @@ pub fn dismiss(id: u32) {
     if let Some(v) = LIST.lock().unwrap().as_mut() {
         v.retain(|n| n.id != id); // the row goes at once; the read after corrects it
     }
+    mark_hidden(&[id]);
     run(Some(Box::new(move |l| _ = l.RemoveNotification(id))), false);
 }
 
 pub fn clear() {
     let ids: Vec<u32> = LIST.lock().unwrap().as_mut().map(|v| v.drain(..).map(|n| n.id).collect()).unwrap_or_default();
+    mark_hidden(&ids);
     run(Some(Box::new(move |l| {
         let _ = l.ClearNotifications();
         for id in ids {
@@ -270,19 +316,22 @@ pub fn probe_report(clean_probes: bool) -> Result<String, String> {
     let mut out = String::new();
     let v = read().map_err(|e| { let s = format!("{e:?}"); log_line(&format!("probe read error {s}")); s })?;
     let mut list = v.unwrap_or_default();
-    out.push_str(&format!("FIRST_READ count={} consent_status={:?}\n", list.len(), UserNotificationListener::Current().and_then(|l| l.GetAccessStatus()).ok()));
+    out.push_str(&format!("FIRST_READ source={} count={} consent_status={:?}\n", if USING_DB.load(Relaxed) { "wpndb" } else { "winrt" }, list.len(), UserNotificationListener::Current().and_then(|l| l.GetAccessStatus()).ok()));
     for n in list.iter().take(40) {
         out.push_str(&format!("  id={} app={} text={}\n", n.id, n.app, n.text));
     }
     if clean_probes {
-        let l = UserNotificationListener::Current().map_err(|e| format!("Current failed: {e:?}"))?;
+        let l = UserNotificationListener::Current().ok();
         let mut removed = 0usize;
+        let mut hide = Vec::new();
         for n in &list {
             if n.text.contains("WinRust probe") || n.text.contains("WinRust server probe") || n.app.contains("WinRust notification probe") {
-                let _ = l.RemoveNotification(n.id);
+                if let Some(l) = &l { let _ = l.RemoveNotification(n.id); }
+                hide.push(n.id);
                 removed += 1;
             }
         }
+        mark_hidden(&hide);
         std::thread::sleep(std::time::Duration::from_millis(300));
         let after = read().map_err(|e| format!("re-read after clean failed: {e:?}"))?.unwrap_or_default();
         let probes_left = after.iter().filter(|n| n.text.contains("WinRust probe") || n.text.contains("WinRust server probe")).count();
@@ -291,6 +340,304 @@ pub fn probe_report(clean_probes: bool) -> Result<String, String> {
     }
     *LIST.lock().unwrap() = Some(list);
     Ok(out)
+}
+
+
+type DbSig = ((u64, u64), (u64, u64));
+static DB_SIG: Mutex<DbSig> = Mutex::new(((0, 0), (0, 0)));
+
+fn db_sig(path: &std::path::Path) -> (u64, u64) {
+    std::fs::metadata(path)
+        .map(|m| {
+            let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
+            (m.len(), t)
+        })
+        .unwrap_or((0, 0))
+}
+
+fn hidden() -> &'static Mutex<Vec<u32>> {
+    static H: std::sync::OnceLock<Mutex<Vec<u32>>> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        let mut v: Vec<u32> = Vec::new();
+        if let Some(p) = hidden_path() {
+            if let Ok(s) = std::fs::read_to_string(p) {
+                for l in s.lines() {
+                    if let Ok(id) = l.trim().parse::<u32>() { v.push(id); }
+                }
+            }
+        }
+        v.dedup();
+        Mutex::new(v)
+    })
+}
+
+fn hidden_path() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").map(|d| std::path::PathBuf::from(d).join("WinRust").join("notif-dismissed.txt"))
+}
+
+/// Remembers ids dismissed in our pane so the DB fallback never re-shows them (we never write to Windows' own DB).
+fn mark_hidden(ids: &[u32]) {
+    if ids.is_empty() { return; }
+    let mut h = hidden().lock().unwrap();
+    for &id in ids {
+        if !h.contains(&id) { h.push(id); }
+    }
+    let hlen = h.len();
+    if hlen > 2000 { h.drain(0..hlen - 2000); }
+    if let Some(p) = hidden_path() {
+        if let Some(parent) = p.parent() { let _ = std::fs::create_dir_all(parent); }
+        let body = h.iter().map(|id| id.to_string()).collect::<Vec<_>>().join("\n");
+        let _ = std::fs::write(p, body);
+    }
+}
+
+/// Pure XML entity decoder for toast <text> content (named + decimal/hex numeric references).
+fn xml_unescape(s: &str) -> String {
+    if !s.contains('&') { return s.to_string(); }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(end) = after.find(';') {
+            if end <= 12 {
+                let ent = &after[..end];
+                let decoded = match ent {
+                    "amp" => Some('&'), "lt" => Some('<'), "gt" => Some('>'), "quot" => Some('"'), "apos" => Some('\''),
+                    _ => {
+                        if let Some(hex) = ent.strip_prefix("#x").or_else(|| ent.strip_prefix("#X")) {
+                            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+                        } else if let Some(dec) = ent.strip_prefix('#') {
+                            dec.parse::<u32>().ok().and_then(char::from_u32)
+                        } else { None }
+                    }
+                };
+                if let Some(c) = decoded {
+                    out.push(c);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Pure <text> extraction from one <binding> block's inner XML (handles attributes, self-closing and CDATA).
+fn texts_in_block(block: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while out.len() < 12 {
+        let Some(rel) = block[pos..].find("<text") else { break };
+        let start = pos + rel + 5;
+        let rest = &block[start..];
+        if !rest.starts_with('>') && !rest.starts_with(char::is_whitespace) && !rest.starts_with('/') {
+            pos = start;
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        if rest[..gt].trim_end().ends_with('/') {
+            pos = start + gt + 1;
+            continue;
+        }
+        let body_start = start + gt + 1;
+        let Some(end_rel) = block[body_start..].find("</text>") else { break };
+        let raw = block[body_start..body_start + end_rel].trim();
+        let raw = if let Some(inner) = raw.strip_prefix("<![CDATA[") {
+            inner.strip_suffix("]]>").unwrap_or(inner)
+        } else { raw };
+        out.push(xml_unescape(raw.trim()));
+        pos = body_start + end_rel + "</text>".len();
+    }
+    out
+}
+
+/// Pure toast text parts from toast payload XML: first <binding> with non-blank text wins (mirrors toast_parts).
+fn xml_toast_parts(xml: &str) -> Vec<String> {
+    let mut pos = 0usize;
+    while pos <= xml.len() {
+        let Some(rel) = xml[pos..].find("<binding") else { break };
+        let start = pos + rel + 8;
+        let rest = &xml[start..];
+        if !rest.starts_with('>') && !rest.starts_with(char::is_whitespace) && !rest.starts_with('/') {
+            pos = start;
+            continue;
+        }
+        let Some(gt) = rest.find('>') else { break };
+        if !rest[..gt].trim_end().ends_with('/') {
+            let body_start = start + gt + 1;
+            let Some(close_rel) = xml[body_start..].find("</binding>") else { break };
+            let end = body_start + close_rel;
+            let parts: Vec<String> = texts_in_block(&xml[body_start..end]).into_iter().filter(|p| !p.trim().is_empty()).collect();
+            if !parts.is_empty() { return parts; }
+            pos = end + "</binding>".len();
+        } else {
+            pos = start + gt + 1;
+        }
+    }
+    Vec::new()
+}
+
+fn payload_xml(bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() { return None; }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        return Some(String::from_utf16_lossy(&u));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let u: Vec<u16> = bytes[2..].chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+        return Some(String::from_utf16_lossy(&u));
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(s) => Some(s.trim_start_matches('\u{feff}').to_string()),
+        Err(_) => {
+            let u: Vec<u16> = bytes.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+            Some(String::from_utf16_lossy(&u))
+        }
+    }
+}
+
+struct SqlApi {
+    _lib: usize, // module handle intentionally kept loaded for the process lifetime
+    open_v2: unsafe extern "system" fn(*const i8, *mut *mut std::ffi::c_void, i32, *const i8) -> i32,
+    close: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    prepare_v2: unsafe extern "system" fn(*mut std::ffi::c_void, *const i8, i32, *mut *mut std::ffi::c_void, *mut *const i8) -> i32,
+    step: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    finalize: unsafe extern "system" fn(*mut std::ffi::c_void) -> i32,
+    col_int64: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i64,
+    col_blob: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> *const std::ffi::c_void,
+    col_bytes: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> i32,
+    col_text: unsafe extern "system" fn(*mut std::ffi::c_void, i32) -> *const u8,
+    errmsg: unsafe extern "system" fn(*mut std::ffi::c_void) -> *const i8,
+}
+
+fn sql_api() -> Option<&'static SqlApi> {
+    static API: std::sync::OnceLock<Option<SqlApi>> = std::sync::OnceLock::new();
+    API.get_or_init(|| unsafe {
+        use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+        let dll: Vec<u16> = "winsqlite3.dll".encode_utf16().chain([0]).collect();
+        let h = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if h.is_null() { return None; }
+        macro_rules! sym {
+            ($name:literal) => {{
+                match GetProcAddress(h, concat!($name, "\0").as_ptr() as *const u8) {
+                    Some(f) => std::mem::transmute(f),
+                    None => return None,
+                }
+            }};
+        }
+        Some(SqlApi {
+            _lib: h as usize,
+            open_v2: sym!("sqlite3_open_v2"),
+            close: sym!("sqlite3_close"),
+            prepare_v2: sym!("sqlite3_prepare_v2"),
+            step: sym!("sqlite3_step"),
+            finalize: sym!("sqlite3_finalize"),
+            col_int64: sym!("sqlite3_column_int64"),
+            col_blob: sym!("sqlite3_column_blob"),
+            col_bytes: sym!("sqlite3_column_bytes"),
+            col_text: sym!("sqlite3_column_text"),
+            errmsg: sym!("sqlite3_errmsg"),
+        })
+    }).as_ref()
+}
+
+/// Reads toasts from a temporary copy of wpndatabase.db (+ wal/shm) using OS winsqlite3.dll (dynamically loaded).
+fn read_db() -> Result<Vec<Note>, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return Err("no LOCALAPPDATA".into()) };
+    let src = std::path::PathBuf::from(local).join(r"Microsoft\Windows\Notifications\wpndatabase.db");
+    let with_suffix = |p: &std::path::Path, suf: &str| {
+        let mut s = p.as_os_str().to_os_string();
+        s.push(suf);
+        std::path::PathBuf::from(s)
+    };
+    let src_wal = with_suffix(&src, "-wal");
+    let src_shm = with_suffix(&src, "-shm");
+    let sig = (db_sig(&src), db_sig(&src_wal));
+    if sig.0.0 > 0 && *DB_SIG.lock().unwrap() == sig {
+        if let Some(cur) = LIST.lock().unwrap().as_ref().cloned() {
+            return Ok(cur); // files unchanged since our last good read; skip copying
+        }
+    }
+
+    let Some(api) = sql_api() else { return Err("winsqlite3.dll unavailable".into()) };
+    let dir = std::env::temp_dir().join(format!("winrust-wpndb-{}-{}", std::process::id(), now_tick()));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("temp dir: {e}"))?;
+    let dst = dir.join("wpndatabase.db");
+    let dst_wal = with_suffix(&dst, "-wal");
+    let dst_shm = with_suffix(&dst, "-shm");
+    let wide = |p: &std::path::Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
+    let copied = unsafe { windows_sys::Win32::Storage::FileSystem::CopyFileW(wide(&src).as_ptr(), wide(&dst).as_ptr(), 0) };
+    if copied == 0 {
+        let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("CopyFileW db failed err={err}"));
+    }
+    for (s, d) in [(&src_wal, &dst_wal), (&src_shm, &dst_shm)] {
+        if db_sig(s).0 > 0 {
+            unsafe { windows_sys::Win32::Storage::FileSystem::CopyFileW(wide(s).as_ptr(), wide(d).as_ptr(), 0); }
+        }
+    }
+
+    let mut db: *mut std::ffi::c_void = std::ptr::null_mut();
+    let dst_u8: Vec<u8> = dst.to_string_lossy().into_owned().into_bytes().into_iter().chain([0]).collect();
+    // Open our private temp copy read-write so SQLite can replay/recover WAL freely; real system DB is never opened.
+    let rc = unsafe { (api.open_v2)(dst_u8.as_ptr() as *const i8, &mut db, 2, std::ptr::null()) };
+    if rc != 0 || db.is_null() {
+        unsafe { if !db.is_null() { (api.close)(db); } }
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("sqlite open rc={rc}"));
+    }
+    let sql = b"SELECT n.Id, h.PrimaryId, n.Payload FROM Notification n LEFT JOIN NotificationHandler h ON h.RecordId = n.HandlerId WHERE (n.Type = 'toast' OR n.Type = 'toastCondensed') AND length(n.Payload) > 0 ORDER BY n.\"Order\" DESC LIMIT 200\0";
+    let mut st: *mut std::ffi::c_void = std::ptr::null_mut();
+    let prc = unsafe { (api.prepare_v2)(db, sql.as_ptr() as *const i8, -1, &mut st, std::ptr::null_mut()) };
+    if prc != 0 {
+        let msg = unsafe { std::ffi::CStr::from_ptr((api.errmsg)(db)) }.to_string_lossy().into_owned();
+        unsafe { (api.close)(db); }
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(format!("prepare rc={prc}: {msg}"));
+    }
+    let mut notes: Vec<Note> = Vec::new();
+    while unsafe { (api.step)(st) } == 100 {
+        let id64 = unsafe { (api.col_int64)(st, 0) };
+        let Ok(id) = u32::try_from(id64) else { continue };
+        let tp = unsafe { (api.col_text)(st, 1) };
+        let tlen = unsafe { (api.col_bytes)(st, 1) };
+        let aumid = if tp.is_null() || tlen <= 0 { String::new() } else { String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(tp, tlen as usize) }).into_owned() };
+        let bp = unsafe { (api.col_blob)(st, 2) };
+        let blen = unsafe { (api.col_bytes)(st, 2) };
+        if bp.is_null() || blen <= 0 { continue; }
+        let bytes = unsafe { std::slice::from_raw_parts(bp as *const u8, blen as usize) };
+        let Some(xml) = payload_xml(bytes) else { continue };
+        let parts = xml_toast_parts(&xml);
+        let text = clean_text(&parts);
+        if text.is_empty() { continue; }
+        let app = app_label("", &aumid);
+        notes.push(Note { id, app, aumid, text });
+    }
+    unsafe {
+        (api.finalize)(st);
+        (api.close)(db);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let live: std::collections::HashSet<u32> = notes.iter().map(|n| n.id).collect();
+    {
+        let mut h = hidden().lock().unwrap();
+        h.retain(|id| live.contains(id));
+    }
+    {
+        let h = hidden().lock().unwrap();
+        notes.retain(|n| !h.contains(&n.id));
+    }
+    notes.truncate(MAX_NOTES);
+    *DB_SIG.lock().unwrap() = sig;
+    log_line(&format!("db fallback read {} toast notifications", notes.len()));
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -324,5 +671,33 @@ mod tests {
         assert_eq!(app_label("Mail", "whatever"), "Mail");
         assert_eq!(app_label("  ", r"Microsoft.PowerShell\powershell.exe"), "powershell");
         assert_eq!(app_label("", ""), "Windows");
+        assert_eq!(app_label("", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"), "WindowsCalculator");
+    }
+
+    #[test]
+    fn xml_toast_parts_decodes_entities_attributes_and_cdata() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text>Hello &amp; hi</text><text id="2">&lt;B&gt;</text><text/><text>  </text></binding></visual></toast>"#;
+        assert_eq!(xml_toast_parts(xml), vec!["Hello & hi", "<B>"]);
+        let cd = r#"<toast><visual><binding template="ToastText02"><text placement="title"><![CDATA[A < B & C]]></text></binding></visual></toast>"#;
+        assert_eq!(clean_text(&xml_toast_parts(cd)), "A < B & C");
+        let num = r#"<binding><text>&#65;&#x42;&quot;C&quot;</text></binding>"#;
+        assert_eq!(xml_toast_parts(num), vec!["AB\"C\""]);
+    }
+
+    #[test]
+    fn xml_toast_parts_skips_blank_first_binding_and_malformed_never_hangs() {
+        let xml = r#"<toast><visual><binding template="ToastGeneric"><text> </text><text/></binding><binding template="ToastText02"><text>Fallback body</text></binding></visual></toast>"#;
+        assert_eq!(xml_toast_parts(xml), vec!["Fallback body"]);
+        assert!(xml_toast_parts("<binding><text>unclosed").is_empty());
+        assert!(xml_toast_parts("<toast><visual/>").is_empty());
+    }
+
+    #[test]
+    fn payload_xml_handles_utf8_and_utf16le_bom() {
+        let s = "<toast><binding><text>x</text></binding></toast>";
+        assert!(payload_xml(s.as_bytes()).unwrap().contains("<text>x</text>"));
+        let mut u = vec![0xFF, 0xFE];
+        for w in s.encode_utf16() { u.extend_from_slice(&w.to_le_bytes()); }
+        assert_eq!(payload_xml(&u).unwrap(), s);
     }
 }
