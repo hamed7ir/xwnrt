@@ -23,6 +23,15 @@ mod gicons;
 mod qcards;
 mod search;
 pub(crate) mod settings;
+
+/// Open visible charm pane windows (Settings, Search, Action) for `wheelrouter`.
+pub(crate) fn router_wnds() -> Vec<windows_sys::Win32::Foundation::HWND> {
+    [settings::router_wnd() as _, search::router_wnd() as _, action::router_wnd() as _]
+        .into_iter()
+        .filter(|w: &windows_sys::Win32::Foundation::HWND| !w.is_null())
+        .collect()
+}
+
 mod switcher;
 
 use std::{
@@ -304,9 +313,81 @@ unsafe fn act(g: edge::Gesture) {
     }
 }
 
+/// Shared outside-dismissal for mouse clicks (`WM_OUTSIDE_CLICK`) and touch tip-downs (`edge` raw input).
+/// Bits: Charms=1, Switcher=2, Search=4, Action=8, Settings(+qcards)=16. Also closes a visible Charm bar / clock card or
+/// SwitchList window even when its `open` flag got out of sync, so a stranded glass card can always be dismissed.
+pub(crate) unsafe fn dismiss_outside(target: HWND) {
+    let modal = settings::modal() || switcher::modal();
+    let mut open_mask = 0u32;
+    for (bit, open) in [
+        (1u32, bar::is_open() || bar::any_visible()),
+        (2, switcher::is_open() || switcher::any_visible()),
+        (4, search::is_open()),
+        (8, action::is_open()),
+        (16, settings::is_open() || qcards::is_open()),
+    ] {
+        if open {
+            open_mask |= bit;
+        }
+    }
+    if open_mask == 0 {
+        return;
+    }
+    let mut inside_mask = 0u32;
+    let mut w = target;
+    while !w.is_null() {
+        if bar::owns(w) {
+            inside_mask |= 1;
+        }
+        if switcher::owns(w) {
+            inside_mask |= 2;
+        }
+        if search::owns(w) {
+            inside_mask |= 4;
+        }
+        if action::owns(w) {
+            inside_mask |= 8;
+        }
+        if settings::owns(w) {
+            inside_mask |= 16;
+        }
+        w = GetWindow(GetAncestor(w, GA_ROOT), GW_OWNER);
+    }
+    let to_close = outside_close_mask(open_mask, inside_mask, modal);
+    winrust_common::trace::log("switcher", &format!("outside dismiss target=0x{:x} open=0x{:x} inside=0x{:x} modal={} close=0x{:x}", target as isize, open_mask, inside_mask, modal, to_close));
+    if to_close & 1 != 0 {
+        close(Pane::Charms);
+    }
+    if to_close & 2 != 0 {
+        close(Pane::Switcher);
+    }
+    if to_close & 4 != 0 {
+        close(Pane::Search);
+    }
+    if to_close & 8 != 0 {
+        close(Pane::Action);
+    }
+    if to_close & 16 != 0 {
+        close(Pane::Settings);
+        qcards::close();
+    }
+}
+
 unsafe extern "system" fn msg_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match m {
         WM_INPUT => {
+            // Fresh touch tip-downs outside open panes close them (raw input works even when touch->mouse promotion
+            // is suppressed by the window under the finger). Never dismiss from a tap on our own edge capture strips.
+            for (x, y) in edge::touch_tips_from_input(lp) {
+                let target = WindowFromPoint(windows_sys::Win32::Foundation::POINT { x, y });
+                if !target.is_null() {
+                    let mut cls = [0u16; 64];
+                    let n = GetClassNameW(target, cls.as_mut_ptr(), cls.len() as i32).max(0) as usize;
+                    if String::from_utf16_lossy(&cls[..n]) != "winrust_edge_touch" {
+                        dismiss_outside(target);
+                    }
+                }
+            }
             if let Some(g) = edge::on_input(lp) {
                 act(g);
             }
@@ -330,59 +411,7 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_OUTSIDE_CLICK => {
-            // Bits: Charms=1, Switcher=2, Search=4, Action=8, Settings(+qcards)=16. Close every open charm pane that this
-            // click did NOT land inside (or on a window owned by); previously Search/Action never closed here and a
-            // Settings outside-click left the charm bar open.
-            let modal = settings::modal() || switcher::modal();
-            let mut open_mask = 0u32;
-            for (bit, open) in [
-                (1u32, bar::is_open()),
-                (2, switcher::is_open()),
-                (4, search::is_open()),
-                (8, action::is_open()),
-                (16, settings::is_open() || qcards::is_open()),
-            ] {
-                if open {
-                    open_mask |= bit;
-                }
-            }
-            let mut inside_mask = 0u32;
-            let mut target = wp as HWND;
-            while !target.is_null() {
-                if bar::owns(target) {
-                    inside_mask |= 1;
-                }
-                if switcher::owns(target) {
-                    inside_mask |= 2;
-                }
-                if search::owns(target) {
-                    inside_mask |= 4;
-                }
-                if action::owns(target) {
-                    inside_mask |= 8;
-                }
-                if settings::owns(target) {
-                    inside_mask |= 16;
-                }
-                target = GetWindow(GetAncestor(target, GA_ROOT), GW_OWNER);
-            }
-            let to_close = outside_close_mask(open_mask, inside_mask, modal);
-            if to_close & 1 != 0 {
-                close(Pane::Charms);
-            }
-            if to_close & 2 != 0 {
-                close(Pane::Switcher);
-            }
-            if to_close & 4 != 0 {
-                close(Pane::Search);
-            }
-            if to_close & 8 != 0 {
-                close(Pane::Action);
-            }
-            if to_close & 16 != 0 {
-                close(Pane::Settings);
-                qcards::close(); // also close orphan qcards if Settings window was already closing
-            }
+            dismiss_outside(wp as HWND);
             0
         }
         _ => DefWindowProcW(h, m, wp, lp),

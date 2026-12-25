@@ -19,8 +19,10 @@ use windows_sys::Win32::{
     Graphics::{
         Gdi::*,
         GdiPlus::{
-            GdipCreateFromHDC, GdipCreatePen1, GdipDeleteGraphics, GdipDeletePen, GdipDrawEllipse, GdipDrawLine,
-            GdipDrawRectangleI, GdipSetSmoothingMode, GpGraphics, GpPen, SmoothingModeAntiAlias, UnitPixel,
+            FillModeAlternate, GdipAddPathArc, GdipClosePathFigure, GdipCreateFromHDC, GdipCreatePath,
+            GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePath, GdipDeletePen,
+            GdipDrawEllipse, GdipDrawLine, GdipDrawPath, GdipDrawRectangleI, GdipFillEllipse, GdipFillPath,
+            GdipSetSmoothingMode, GpBrush, GpGraphics, GpPath, GpPen, GpSolidFill, SmoothingModeAntiAlias, UnitPixel,
         },
     },
     UI::{
@@ -63,6 +65,9 @@ const HELP_TARGET: &str = r"C:\Windows\Help";
 const T_NOTE: usize = 3;
 const T_QUICK: usize = 4;
 const T_SCROLL: usize = 5;
+const T_WHEEL: usize = 6;
+const T_SWITCH: usize = 7;
+const T_WIFI_SETTLE: usize = 8;
 const SCROLL_DUR_MS: u32 = 170;
 
 /// Default style tab's built-in procedural pattern IDs (`0` = plain background, `1..=7` 8.1-inspired, `9..=16` 8-inspired;
@@ -589,13 +594,45 @@ pub(crate) fn tile_switch_rect(scale: f32, right: i32, row_top: i32, offset_y: i
     rc(right - l(52), row_top + l(offset_y), right - l(4), row_top + l(offset_y) + l(22))
 }
 
-/// Pure white-square-thumb switch geometry: thumb left when off, right when on, always inside the track.
-pub(crate) fn switch_thumb_rect(track: RECT, on: bool) -> RECT {
+/// Pure pill switch geometry at progress `t` (0 = off left, 1 = on right). Square box for the circular GDI+ thumb.
+pub(crate) fn switch_thumb_rect_t(track: RECT, t: f32) -> RECT {
     let h = (track.bottom - track.top).max(6);
+    let w = (track.right - track.left).max(6);
     let pad = (h / 11).max(1);
-    let side = (h - 2 * pad).max(4);
-    let left = if on { track.right - side - pad } else { track.left + pad };
+    let side = (h - 2 * pad).max(4).min(w);
+    let travel = (w - side - 2 * pad).max(0) as f32;
+    let left = track.left + pad + (travel * t.clamp(0.0, 1.0)).round() as i32;
     rc(left, track.top + pad, left + side, track.top + pad + side)
+}
+
+/// Pure switch thumb geometry at rest: thumb left when off, right when on, always inside the track.
+#[cfg(test)]
+pub(crate) fn switch_thumb_rect(track: RECT, on: bool) -> RECT {
+    switch_thumb_rect_t(track, if on { 1.0 } else { 0.0 })
+}
+
+thread_local! {
+    static SWITCH_ANIM: RefCell<std::collections::HashMap<u32, (f32, Instant)>> = RefCell::new(std::collections::HashMap::new());
+    static SWITCH_MOVING: Cell<bool> = const { Cell::new(false) };
+    static WHEEL_CHASE: RefCell<Option<(f32, f32, Instant)>> = const { RefCell::new(None) };
+    static WIFI_SETTLE_COUNT: Cell<u8> = const { Cell::new(0) };
+}
+
+/// Pure exponential thumb progress step (time constant 45 ms): returns `(next_t, still_moving)`.
+fn switch_progress_step(cur: f32, target: f32, dt_ms: f32) -> (f32, bool) {
+    let target = target.clamp(0.0, 1.0);
+    let next = winrust_common::scroll::chase_step(cur, target, dt_ms, 45.0).clamp(0.0, 1.0);
+    if (target - next).abs() < 0.01 { (target, false) } else { (next, true) }
+}
+
+/// Pure wheel chase target accumulation in px, clamped to [0, max_s].
+fn wheel_target_next(cur_target: f32, delta_px: f32, max_s: f32) -> f32 {
+    (cur_target + delta_px).clamp(0.0, max_s.max(0.0))
+}
+
+fn stop_wheel_chase(h: HWND) {
+    unsafe { KillTimer(h, T_WHEEL) };
+    WHEEL_CHASE.with_borrow_mut(|c| *c = None);
 }
 
 /// Pure layout: all item rects (`(rect, Hit)`) and viewport metrics in scaled pixels. Painter and hit testing both use
@@ -845,11 +882,75 @@ unsafe fn thumb_strip(dc: HDC, side: i32, pg: PatGeom, tiles: &[SlotTile], bg: u
     hbmp as isize
 }
 
-unsafe fn paint_switch(g: *mut GpGraphics, track: RECT, on: bool, accent: u32, scale: f32) {
-    gicons::fill_alpha(g, track, if on { accent } else { 0x0048_4848 }, if on { 235 } else { 150 });
-    gicons::stroke_alpha(g, track, WHITE, 150, scale.max(1.0));
-    let th = switch_thumb_rect(track, on);
-    gicons::fill_alpha(g, th, WHITE, 255);
+/// Seam-free rounded stadium path (one left cap arc + one right cap arc + closed top/bottom chords).
+unsafe fn capsule_path(r: RECT) -> *mut GpPath {
+    let mut path: *mut GpPath = null_mut();
+    if GdipCreatePath(FillModeAlternate, &mut path) != 0 || path.is_null() {
+        return null_mut();
+    }
+    let x = r.left as f32;
+    let y = r.top as f32;
+    let w = (r.right - r.left).max(1) as f32;
+    let h = (r.bottom - r.top).max(1) as f32;
+    let d = h.min(w);
+    GdipAddPathArc(path, x, y, d, d, 90.0, 180.0);
+    if w > d {
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 180.0);
+    }
+    GdipClosePathFigure(path);
+    path
+}
+
+/// Rounded pill switch with animated circular white thumb and colour/alpha crossfade (one fill + one stroke per layer,
+/// no seams and no per-frame GDI+ leaks). `key` identifies the switch so its animation persists across repaints.
+unsafe fn paint_switch_anim(g: *mut GpGraphics, key: u32, track: RECT, on: bool, accent: u32, scale: f32) {
+    if g.is_null() {
+        return;
+    }
+    let target = if on { 1.0f32 } else { 0.0f32 };
+    let now = Instant::now();
+    let (t_cur, moving) = SWITCH_ANIM.with_borrow_mut(|m| {
+        match m.get_mut(&key) {
+            None => {
+                // First sight (e.g. pane just opened): start at rest position, never animate from 0 on open.
+                m.insert(key, (target, now));
+                (target, false)
+            }
+            Some(e) => {
+                let dt = e.1.elapsed().as_secs_f32() * 1000.0;
+                let dt = dt.clamp(1.0, 64.0);
+                e.1 = now;
+                let (nt, mv) = switch_progress_step(e.0, target, dt);
+                e.0 = nt;
+                (nt, mv)
+            }
+        }
+    });
+    SWITCH_MOVING.set(SWITCH_MOVING.get() || moving);
+
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    let track_col = style::mix(0x0048_4848, accent, t_cur);
+    let track_alpha = (150.0 + 85.0 * t_cur).round() as u32;
+    let path = capsule_path(track);
+    if !path.is_null() {
+        let mut br: *mut GpSolidFill = null_mut();
+        if GdipCreateSolidFill(gicons::gpargb(track_col, track_alpha), &mut br) == 0 && !br.is_null() {
+            GdipFillPath(g, br as *mut GpBrush, path);
+            GdipDeleteBrush(br as *mut GpBrush);
+        }
+        let mut pen: *mut GpPen = null_mut();
+        if GdipCreatePen1(gicons::gpargb(WHITE, 150), scale.max(1.0), UnitPixel, &mut pen) == 0 && !pen.is_null() {
+            GdipDrawPath(g, pen, path);
+            GdipDeletePen(pen);
+        }
+        GdipDeletePath(path);
+    }
+    let th = switch_thumb_rect_t(track, t_cur);
+    let mut wb: *mut GpSolidFill = null_mut();
+    if GdipCreateSolidFill(gicons::gpargb(WHITE, 255), &mut wb) == 0 && !wb.is_null() {
+        GdipFillEllipse(g, wb as *mut GpBrush, th.left as f32, th.top as f32, (th.right - th.left) as f32, (th.bottom - th.top) as f32);
+        GdipDeleteBrush(wb as *mut GpBrush);
+    }
 }
 
 /// Paints the whole pane body (no background fills except control pills/swatches: the caller owns background + header
@@ -953,7 +1054,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     draw::text(dc, caps[i.min(2)], rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, right, r.top, 26);
-                    paint_switch(g, sr, on, p.accent, scale);
+                    paint_switch_anim(g, 10 + i as u32, sr, on, p.accent, scale);
                 }
                 Hit::ClearTiles => {
                     let a = if hot == hit { 95 } else { 52 };
@@ -997,7 +1098,8 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     draw::text(dc, cap, rc(r.left + l(2), r.top, r.right - l(62), r.top + l(34)), WHITE, fonts.mid, DT_LEFT);
                     draw::text(dc, on_off(on), rc(r.left + l(2), r.top + l(36), r.right - l(62), r.bottom - l(4)), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, r.right, r.top, 42);
-                    paint_switch(g, sr, on, p.accent, scale);
+                    let sw_key = if hit == Hit::AirToggle { 1u32 } else { 2u32 };
+                    paint_switch_anim(g, sw_key, sr, on, p.accent, scale);
                 }
                 Hit::NetRow(i) => {
                     if let Some(n) = nets.get(i) {
@@ -1072,7 +1174,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 }
                 Hit::GlobalAccent => {
                     let track = rc(right - l(44), r.top + l(5), right, r.top + l(27));
-                    paint_switch(g, track, m.global_accent, p.accent, scale);
+                    paint_switch_anim(g, 3u32, track, m.global_accent, p.accent, scale);
                     draw::text(dc, lbl("Global accent", t!("Глобальный акцент", "Global accent", ja: "グローバルアクセント", pt: "Acento global", zh: "全局强调色")), rc(r.left + l(2), r.top, track.left - l(8), r.bottom), WHITE, fonts.label, DT_LEFT | DT_END_ELLIPSIS);
                 }
                 Hit::BgCustom | Hit::AccCustom => {
@@ -1284,6 +1386,9 @@ fn touch_input() -> bool {
     unsafe { GetMessageExtraInfo() as u32 & 0xFFFF_FF00 == 0xFF51_5700 }
 }
 
+thread_local! {
+}
+
 fn now_scale() -> f32 {
     (draw::sc(100) as f32 / 100.0).max(1.0)
 }
@@ -1307,6 +1412,13 @@ pub unsafe fn register(hi: HINSTANCE) {
 pub fn is_open() -> bool {
     let (open, wnd) = with(|s| (s.open, s.wnd as HWND));
     open && !wnd.is_null() && unsafe { IsWindow(wnd) } != 0
+}
+
+/// Visible open pane window handle for `wheelrouter` (0 when closed/closing/destroyed).
+pub(crate) fn router_wnd() -> isize {
+    if !is_open() { return 0; }
+    let w = with(|s| s.wnd as HWND);
+    if !w.is_null() && unsafe { IsWindow(w) } != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(w) } != 0 { w as isize } else { 0 }
 }
 
 /// Re-asserts an already-open Settings pane above other topmost windows (e.g. when Start re-activates after a dialog)
@@ -1432,6 +1544,7 @@ unsafe fn open_impl(view: View, reset_scroll: bool) -> bool {
         SetWindowPos(existing.0, HWND_TOPMOST, rest.left, rest.top, w, h, SWP_NOACTIVATE);
         draw::keep_above_start(existing.0);
         InvalidateRect(existing.0, null(), 0);
+        crate::wheelrouter::refresh();
         return true;
     }
     let wnd = if existing.0.is_null() || unsafe { IsWindow(existing.0) } == 0 { draw::new_window(CLS, false) } else { existing.0 };
@@ -1469,6 +1582,7 @@ unsafe fn open_impl(view: View, reset_scroll: bool) -> bool {
         ShowWindow(wnd, SW_SHOWNOACTIVATE);
         SetTimer(wnd, T_ANIM, 15, None);
     }
+    crate::wheelrouter::refresh();
     true
 }
 
@@ -1496,6 +1610,9 @@ pub unsafe fn close() {
     KillTimer(wnd as HWND, T_NOTE);
     KillTimer(wnd as HWND, T_QUICK);
     KillTimer(wnd as HWND, T_SCROLL);
+    KillTimer(wnd as HWND, T_WHEEL);
+    KillTimer(wnd as HWND, T_WIFI_SETTLE);
+    WHEEL_CHASE.with_borrow_mut(|c| *c = None);
     if GetCapture() == wnd as HWND {
         ReleaseCapture();
     }
@@ -1510,6 +1627,7 @@ pub unsafe fn close() {
         s.scroll_t0 = None;
     });
     SetTimer(wnd as HWND, T_ANIM, 15, None);
+    crate::wheelrouter::refresh();
 }
 
 unsafe fn step() {
@@ -1584,7 +1702,13 @@ unsafe fn paint(h: HWND, wdc: HDC) {
     }
 
     let mut items = Vec::with_capacity(96);
+    SWITCH_MOVING.set(false);
     let meta = paint_content(dc, w, ht, scale, &m, hot, scroll, &mut items);
+    if SWITCH_MOVING.get() {
+        SetTimer(h, T_SWITCH, 16, None);
+    } else {
+        KillTimer(h, T_SWITCH);
+    }
     if meta.scroll != scroll {
         with(|s| {
             s.scroll = meta.scroll;
@@ -1691,6 +1815,7 @@ fn clamped_scroll_target(target_now: i32, delta: i32, max_s: i32) -> i32 {
 unsafe fn scroll_to_target(h: HWND, target: i32, animate: bool) {
     let max_s = with(|s| body_max_scroll(h, &s.model));
     let to = clamped_scroll_target(target, 0, max_s);
+    stop_wheel_chase(h);
     if !animate || style::reduce_motion() {
         with(|s| {
             s.scroll = to;
@@ -1730,6 +1855,7 @@ unsafe fn scroll_drag_by(h: HWND, delta: i32) {
     });
     let _ = next;
     KillTimer(h, T_SCROLL);
+    stop_wheel_chase(h);
     InvalidateRect(h, null(), 0);
 }
 
@@ -1830,6 +1956,7 @@ unsafe fn activate(h: HWND, hit: Hit) {
                 });
                 KillTimer(h, T_QUICK);
                 KillTimer(h, T_NOTE);
+                crate::quick::refresh(); // warm quick::wifi() radio cache in the background
                 set_net_rows(crate::fly::charm_nets_snapshot());
                 crate::fly::charm_nets_refresh(h);
                 InvalidateRect(h, null(), 0);
@@ -1842,15 +1969,8 @@ unsafe fn activate(h: HWND, hit: Hit) {
                 };
                 if let Some(sr) = item_screen_rect(h, Hit::Quick(q)) {
                     let accent = with(|s| s.model.p.accent);
-                    let mut ar = sr;
-                    if q == QuickItem::Power {
-                        // Float above the divider (in the clear band below Help) instead of covering row-1 labels.
-                        if let Some(vr) = item_screen_rect(h, Hit::Quick(QuickItem::Volume)) {
-                            let gap = draw::sc(36).max(12);
-                            ar.top = vr.top - gap;
-                        }
-                    }
-                    qcards::toggle_for(mode, ar, h, accent);
+                    // Card floats beside the pane next to the real button rect (never above/on top of its button).
+                    qcards::toggle_for(mode, sr, h, accent);
                 }
             }
             QuickActionKind::NotificationsPane => {
@@ -1896,6 +2016,9 @@ unsafe fn activate(h: HWND, hit: Hit) {
             crate::fly::charm_wifi_set_radio(next);
             with(|s| s.model.wifi_on = next);
             crate::fly::charm_nets_refresh(h);
+            // Radio driver transitions take a moment to settle: re-read real radio state at ~0.8s/1.6s/2.4s.
+            WIFI_SETTLE_COUNT.set(1);
+            SetTimer(h, T_WIFI_SETTLE, 800, None);
             InvalidateRect(h, null(), 0);
         }
         Hit::NetRow(i) => {
@@ -2043,6 +2166,49 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             InvalidateRect(h, null(), 0);
             0
         }
+        WM_TIMER if wp == T_WHEEL => {
+            let step_res = WHEEL_CHASE.with_borrow_mut(|c| {
+                let Some((pos, target, last)) = c.as_mut() else { return (0.0f32, true); };
+                let now = Instant::now();
+                let dt = now.saturating_duration_since(*last).as_secs_f32() * 1000.0;
+                *last = now;
+                let next = winrust_common::scroll::chase_step(*pos, *target, dt.clamp(1.0, 64.0), winrust_common::scroll::WHEEL_CHASE_TAU_MS);
+                let settled = (*target - next).abs() < 0.5;
+                *pos = if settled { *target } else { next };
+                (*pos, settled)
+            });
+            let (pos, done) = step_res;
+            with(|s| {
+                s.scroll = pos.round() as i32;
+                s.scroll_target = s.scroll;
+            });
+            if done {
+                stop_wheel_chase(h);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_TIMER if wp == T_SWITCH => {
+            if !SWITCH_MOVING.get() {
+                KillTimer(h, T_SWITCH);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_TIMER if wp == T_WIFI_SETTLE => {
+            let real = crate::fly::charm_wifi_on();
+            with(|s| s.model.wifi_on = real);
+            let n = WIFI_SETTLE_COUNT.get();
+            if n >= 3 {
+                KillTimer(h, T_WIFI_SETTLE);
+                WIFI_SETTLE_COUNT.set(0);
+                crate::quick::refresh();
+            } else {
+                WIFI_SETTLE_COUNT.set(n + 1);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
         WM_TIMER if wp == T_NOTE => {
             KillTimer(h, T_NOTE);
             with(|s| s.model.tiles_cleared = false);
@@ -2095,7 +2261,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let now = Instant::now();
                     let dt = now.saturating_duration_since(d.t_last).as_secs_f32() * 1000.0;
                     d.t_last = now;
-                    if (4.0..=80.0).contains(&dt) {
+                    if delta != 0 && (4.0..=80.0).contains(&dt) {
                         let inst = delta as f32 / dt;
                         d.vy = d.vy * 0.25 + inst * 0.75;
                     } else if dt > 80.0 {
@@ -2160,8 +2326,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = (wp >> 16) as u16 as i16 as i32;
-            scroll_by(h, -delta / 120 * draw::sc(110));
+            let delta = winrust_common::scroll::wheel_delta(wp);
+            if delta != 0 {
+                let step = -winrust_common::scroll::wheel_px(delta, draw::sc(144));
+                let max_s = with(|s| body_max_scroll(h, &s.model)) as f32;
+                let cur_scroll = with(|s| s.scroll) as f32;
+                WHEEL_CHASE.with_borrow_mut(|c| {
+                    let (pos, target) = match *c {
+                        Some((p, t, _)) => (p, t),
+                        None => (cur_scroll, cur_scroll),
+                    };
+                    *c = Some((pos, wheel_target_next(target, step, max_s), Instant::now()));
+                });
+                KillTimer(h, T_SCROLL); // wheel glide and old cubic tween never fight
+                with(|s| { s.scroll_t0 = None; });
+                SetTimer(h, T_WHEEL, 16, None);
+                InvalidateRect(h, null(), 0);
+            }
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -2182,6 +2363,9 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             KillTimer(h, T_NOTE);
             KillTimer(h, T_QUICK);
             KillTimer(h, T_SCROLL);
+            KillTimer(h, T_WHEEL);
+            KillTimer(h, T_WIFI_SETTLE);
+            WHEEL_CHASE.with_borrow_mut(|c| *c = None);
             let (strip, _, _) = THUMB_STRIP.replace((0, 0, 0));
             if strip != 0 {
                 DeleteObject(strip as _);
@@ -2769,6 +2953,37 @@ mod phase4_tests {
     }
 
     #[test]
+    fn rounded_switch_thumb_progress_and_wheel_target_are_monotonic_and_clamped() {
+        let tr = rc(100, 50, 148, 72);
+        let (a0, b0) = (switch_thumb_rect_t(tr, 0.0), switch_thumb_rect(tr, false));
+        assert!((a0.left, a0.top, a0.right, a0.bottom) == (b0.left, b0.top, b0.right, b0.bottom));
+        let (a1, b1) = (switch_thumb_rect_t(tr, 1.0), switch_thumb_rect(tr, true));
+        assert!((a1.left, a1.top, a1.right, a1.bottom) == (b1.left, b1.top, b1.right, b1.bottom));
+        let mut prev = switch_thumb_rect_t(tr, 0.0).left;
+        for k in 1..=20 {
+            let l = switch_thumb_rect_t(tr, k as f32 / 20.0).left;
+            assert!(l >= prev && l > switch_thumb_rect_t(tr, 0.0).left - 1);
+            assert!(switch_thumb_rect_t(tr, k as f32 / 20.0).right <= tr.right);
+            prev = l;
+        }
+        // Thumb progresses and settles in ~160ms at 16ms frames, and reverses without overshoot.
+        let mut t = 0.0f32;
+        let mut frames = 0;
+        loop {
+            let (nt, moving) = switch_progress_step(t, 1.0, 16.0);
+            t = nt;
+            frames += 1;
+            assert!(t <= 1.0 && t >= 0.0);
+            if !moving { break; }
+            assert!(frames < 120);
+        }
+        assert_eq!(t, 1.0);
+        assert_eq!(wheel_target_next(10.0, 50.0, 200.0), 60.0);
+        assert_eq!(wheel_target_next(10.0, -50.0, 200.0), 0.0);
+        assert_eq!(wheel_target_next(180.0, 50.0, 200.0), 200.0);
+    }
+
+    #[test]
     fn root_tiles_networks_geometries_nonoverlap_and_hit_where_painted() {
         for (scale, w, h) in [(1.0f32, 324i32, 720i32), (1.5f32, 486i32, 1080i32)] {
             for ctx in [Ctx::Start, Ctx::Desktop] {
@@ -3024,25 +3239,23 @@ mod phase4_tests {
             let mut geom_items = Vec::new();
             geometry(scale, pw, ph, View::Settings, Ctx::Start, 0, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut geom_items);
 
+            let to_screen = |r: RECT| rc(pane_screen.left + r.left, pane_screen.top + r.top, pane_screen.left + r.right, pane_screen.top + r.bottom);
             let vol_cell = find_item(&geom_items, Hit::Quick(QuickItem::Volume)).unwrap();
-            let vol_cx = pane_screen.left + (vol_cell.left + vol_cell.right) / 2;
-            let vol_top = (vol_cell.top as f32).round() as i32;
-            let vol_rect = super::qcards::card_window_rect(CardMode::Volume, scale, vol_cx, vol_top, pane_screen);
+            let vol_rect = super::qcards::card_window_rect(CardMode::Volume, scale, to_screen(vol_cell), pane_screen);
+            assert!(vol_rect.right <= pane_screen.left, "volume card drawn beside pane");
             let (vc_px, vc_w, vc_h) = render_card(CardMode::Volume, 78, 0);
-            compose_scene(&pane_root_start, Some((vc_px, vc_w, vc_h, vol_rect)), "scene_volume_card_above_icon");
+            compose_scene(&pane_root_start, Some((vc_px, vc_w, vc_h, vol_rect)), "scene_volume_card_beside_pane");
 
             let scr_cell = find_item(&geom_items, Hit::Quick(QuickItem::Screen)).unwrap();
-            let scr_cx = pane_screen.left + (scr_cell.left + scr_cell.right) / 2;
-            let scr_rect = super::qcards::card_window_rect(CardMode::Brightness, scale, scr_cx, scr_cell.top, pane_screen);
+            let scr_rect = super::qcards::card_window_rect(CardMode::Brightness, scale, to_screen(scr_cell), pane_screen);
             let (sc_px, sc_w, sc_h) = render_card(CardMode::Brightness, 62, 0);
-            compose_scene(&pane_root_start, Some((sc_px, sc_w, sc_h, scr_rect)), "scene_screen_card_above_icon");
+            compose_scene(&pane_root_start, Some((sc_px, sc_w, sc_h, scr_rect)), "scene_screen_card_beside_pane");
 
             let pwr_cell = find_item(&geom_items, Hit::Quick(QuickItem::Power)).unwrap();
-            let pwr_cx = pane_screen.left + (pwr_cell.left + pwr_cell.right) / 2;
-            let vol_cell = find_item(&geom_items, Hit::Quick(QuickItem::Volume)).unwrap();
-            let pwr_rect = super::qcards::card_window_rect(CardMode::Power, scale, pwr_cx, vol_cell.top - (36.0 * scale).round() as i32, pane_screen);
+            let pwr_rect = super::qcards::card_window_rect(CardMode::Power, scale, to_screen(pwr_cell), pane_screen);
+            assert!(pwr_rect.right <= pane_screen.left, "power card drawn beside pane, not above its button");
             let (pc_px, pc_w, pc_h) = render_card(CardMode::Power, 0, 1);
-            compose_scene(&pane_root_start, Some((pc_px, pc_w, pc_h, pwr_rect)), "scene_power_card_above_icon");
+            compose_scene(&pane_root_start, Some((pc_px, pc_w, pc_h, pwr_rect)), "scene_power_card_beside_pane");
 
             compose_scene(&pane_root_start, None, "scene_settings_root_start_glass");
             compose_scene(&pane_root_desktop, None, "scene_settings_root_desktop_glass");

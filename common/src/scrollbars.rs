@@ -516,6 +516,20 @@ unsafe fn scroll_to(h: HWND, axis: Axis, target: i32) {
     }
 }
 
+/// Lends `WS_VSCROLL` to a window for the duration of `f` without `scrollbars`'s after-message `strip` taking it off
+/// between row commands. Keeps `HOLD` elevated so style changes in the batch do not re-trigger strip churn. Restores the
+/// un-lent state afterwards so our custom-drawn bars stay responsible for painting the scrollbar.
+pub unsafe fn with_vscroll_lent<R>(h: HWND, f: impl FnOnce() -> R) -> R {
+    let prev_hold = HOLD.get();
+    HOLD.set(prev_hold + 1);
+    set_bits(h, WS_VSCROLL, true);
+    let r = f();
+    HOLD.set(prev_hold + 1);
+    set_bits(h, WS_VSCROLL, false);
+    HOLD.set(prev_hold);
+    r
+}
+
 unsafe extern "system" fn proc_(h: HWND, m: u32, w: WPARAM, l: LPARAM, _id: usize, _data: usize) -> LRESULT {
     // our own taking off and lending of the bits: an edit or a tree keeps a copy of its style from these and would stop
     // keeping its scroll ranges (the server test: a multiline edit had none left); a list goes on as before
@@ -686,8 +700,24 @@ unsafe fn handle(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
             WINS.with_borrow_mut(|map| map.remove(&(h as isize)));
             DefSubclassProc(h, m, w, l)
         }
-        // anything that can move the content or change its size: follow it
-        WM_PAINT | WM_VSCROLL | WM_HSCROLL | WM_KEYDOWN | WM_CHAR | WM_SIZE | WM_NOTIFY | WM_SETTEXT | LVM_SCROLL | LVM_ENSUREVISIBLE | LVM_SETITEMCOUNT | LVM_SETCOLUMNWIDTH => {
+        // WM_VSCROLL / WM_HSCROLL also lend the style bits so programmatic smooth scrollers (touch pan/fling or animated
+        // wheel) can drive a list that was created without WS_VSCROLL; comctl32 ignores WM_VSCROLL without the style bit.
+        WM_VSCROLL | WM_HSCROLL => {
+            let mut lend = 0;
+            if m == WM_VSCROLL {
+                if info(h, Axis::V).is_some() { lend |= WS_VSCROLL; }
+            } else if info(h, Axis::H).is_some() { lend |= WS_HSCROLL; }
+            HOLD.set(HOLD.get() + 1);
+            if lend != 0 {
+                set_bits(h, lend, true);
+            }
+            let r = DefSubclassProc(h, m, w, l);
+            HOLD.set(HOLD.get() - 1);
+            check_h(h);
+            paint(h);
+            r
+        }
+        WM_PAINT | WM_KEYDOWN | WM_CHAR | WM_SIZE | WM_NOTIFY | WM_SETTEXT | LVM_SCROLL | LVM_ENSUREVISIBLE | LVM_SETITEMCOUNT | LVM_SETCOLUMNWIDTH => {
             let r = DefSubclassProc(h, m, w, l);
             check_h(h);
             paint(h);

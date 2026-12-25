@@ -403,6 +403,12 @@ pub(crate) fn start_hwnd() -> HWND {
     if FLY.get() == Some(Kind::Start) && !h.is_null() && unsafe { IsWindow(h) } != 0 { h } else { null_mut() }
 }
 
+/// The open Menu flyout window handle (for `wheelrouter`), NULL when Menu is not the open flyout.
+pub(crate) fn menu_hwnd() -> HWND {
+    let h = FH.get();
+    if FLY.get() == Some(Kind::Menu) && !h.is_null() && unsafe { IsWindow(h) } != 0 { h } else { null_mut() }
+}
+
 pub fn is_open(k: Kind) -> bool {
     FLY.get() == Some(k)
 }
@@ -550,7 +556,6 @@ fn on_ac() -> bool {
 /// ioctl without the panel changing, so a route only counts once the panel's own level (WMI CurrentBrightness) moved;
 /// where that level cannot be read, the first route that reports success is used.
 static BRIGHT_ROUTE: AtomicI32 = AtomicI32::new(0);
-static BRIGHT_PROBE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn panel_level() -> Option<i32> {
     crate::wmi::int(r"root\WMI", "SELECT CurrentBrightness FROM WmiMonitorBrightness", "CurrentBrightness")
@@ -609,57 +614,108 @@ fn read_brightness() {
     });
 }
 
+/// Pure latest-value-wins mailbox update (unit-tested without touching hardware).
+fn mbox_put(slot: &mut Option<i32>, v: i32) {
+    *slot = Some(v.clamp(0, 100));
+}
+
+static BRIGHT_MBOX: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Option<i32>>, std::sync::Condvar)>> = std::sync::OnceLock::new();
+
+/// Enqueues brightness `v` on ONE persistent background worker (no per-frame thread spawn, no concurrent writes finishing
+/// out of order, no values dropped during first-run route probing). Only the latest pending value is applied next.
 fn set_brightness(v: i32) {
-    std::thread::spawn(move || {
-        let b = v.clamp(0, 100) as u8;
-        let apply = |r: i32| match r {
-            1 => lcd_io(0x23_049C, Some([3, b, b])).is_some(),
-            2 => crate::wmi::set_brightness(b),
-            3 => plan_brightness(Some(b)).is_some(),
-            _ => false,
-        };
-        let known = BRIGHT_ROUTE.load(Relaxed);
-        if known != 0 {
-            apply(known);
+    let cell = BRIGHT_MBOX.get_or_init(|| {
+        let pair = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let wp = std::sync::Arc::clone(&pair);
+        std::thread::spawn(move || {
+            let (lock, cv) = &*wp;
+            loop {
+                let mut guard = lock.lock().unwrap();
+                while guard.is_none() {
+                    guard = cv.wait(guard).unwrap();
+                }
+                let v = guard.take().unwrap_or(50);
+                drop(guard);
+                brightness_write_once(v);
+            }
+        });
+        pair
+    });
+    let (lock, cv) = &**cell;
+    if let Ok(mut g) = lock.lock() {
+        mbox_put(&mut g, v);
+        cv.notify_one();
+    }
+}
+
+/// Applies one brightness value synchronously on the single brightness worker thread (never call from UI / tests).
+fn brightness_write_once(v: i32) {
+    let b = v.clamp(0, 100) as u8;
+    let apply = |r: i32, level: u8| match r {
+        1 => lcd_io(0x23_049C, Some([3, level, level])).is_some(),
+        2 => crate::wmi::set_brightness(level),
+        3 => plan_brightness(Some(level)).is_some(),
+        _ => false,
+    };
+    let known = BRIGHT_ROUTE.load(Relaxed);
+    if known != 0 {
+        if apply(known, b) {
             return;
         }
-        if BRIGHT_PROBE.swap(true, Relaxed) {
-            return; // another slider move is finding the route right now
+        BRIGHT_ROUTE.store(0, Relaxed); // route stopped answering: probe again below
+    }
+    let before = panel_level();
+    let mut first_ok = 0;
+    let mut found = 0;
+    for r in 1..=3 {
+        if !apply(r, b) {
+            continue;
         }
-        let before = panel_level();
-        let mut first_ok = 0;
-        let mut found = 0;
-        for r in 1..=3 {
-            if !apply(r) {
-                continue;
+        if first_ok == 0 {
+            first_ok = r;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        match (before, panel_level()) {
+            (Some(x), Some(y)) if y == x && x != b as i32 => continue, // reported success, the panel did not move
+            (Some(_), Some(_)) => {
+                found = r;
+                note_route(r, "the panel level moved");
+                break;
             }
-            if first_ok == 0 {
-                first_ok = r;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(150));
-            match (before, panel_level()) {
-                (Some(x), Some(y)) if y == x && x != b as i32 => continue, // reported success, the panel did not move
-                (Some(_), Some(_)) => {
-                    found = r;
-                    note_route(r, "the panel level moved");
-                    break;
-                }
-                _ => {
-                    found = r;
-                    note_route(r, "no panel level to check, first route that answered");
-                    break;
-                }
+            _ => {
+                found = r;
+                note_route(r, "no panel level to check, first route that answered");
+                break;
             }
         }
-        if found == 0 && first_ok != 0 {
-            found = first_ok;
-            note_route(first_ok, "routes answered but the panel level never moved");
-        } else if found == 0 {
-            note_route(0, "no route answered");
-        }
-        BRIGHT_ROUTE.store(found, Relaxed);
-        BRIGHT_PROBE.store(false, Relaxed);
-    });
+    }
+    if found == 0 && first_ok != 0 {
+        found = first_ok;
+        note_route(first_ok, "routes answered but the panel level never moved");
+    } else if found == 0 {
+        note_route(0, "no route answered");
+    }
+    BRIGHT_ROUTE.store(found, Relaxed);
+    // Re-apply with this value; the worker loop immediately picks up any newer value queued during probing.
+    apply(found, b);
+}
+
+#[cfg(test)]
+mod brightness_mbox_tests {
+    use super::mbox_put;
+
+    #[test]
+    fn mailbox_keeps_only_latest_value_and_clamps() {
+        let mut slot = None;
+        mbox_put(&mut slot, 10);
+        mbox_put(&mut slot, 75);
+        mbox_put(&mut slot, 220);
+        assert_eq!(slot, Some(100), "intermediate values coalesced to latest, clamped to 100");
+        assert_eq!(slot.take(), Some(100));
+        assert_eq!(slot, None);
+        mbox_put(&mut slot, -5);
+        assert_eq!(slot, Some(0));
+    }
 }
 
 /// Runs `f` for every Wi-Fi adapter with one open WLAN handle.
@@ -1210,6 +1266,7 @@ thread_local! {
     static MPICK: RefCell<Option<Pick>> = const { RefCell::new(None) };
     static MKEYS: RefCell<(String, &'static [&'static str])> = const { RefCell::new((String::new(), &[])) };
     static MSCROLL: Cell<i32> = const { Cell::new(0) }; // logical px scrolled below the fixed menu header
+    static MREM: Cell<f32> = const { Cell::new(0.0) }; // fractional px remainder so touchpad micro-deltas accumulate
     static MPAN: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) }; // start y, starting scroll, became a drag
 }
 const MW: i32 = 272; // menu width
@@ -1227,6 +1284,7 @@ pub fn menu(cx: i32, head: Option<(HICON, &'static str, String, String)>, items:
     MPICK.set(Some(Box::new(pick)));
     MKEYS.set((String::new(), &[]));
     MSCROLL.set(0);
+    MREM.set(0.0);
     MPAN.set(None);
     MENU_X.set(if vert() { cx } else { cx - sc(MW) / 2 }); // along a side bar it holds the anchor y
     toggle(Kind::Menu);
@@ -1313,6 +1371,7 @@ pub fn close() {
     if was == Some(Kind::Start) {
         unsafe { crate::charms::close_with_start(); } // panes opened over Start close with it (never stranded on the desktop)
     }
+    crate::wheelrouter::refresh();
     if h.is_null() {
         return;
     }
@@ -1575,6 +1634,7 @@ pub fn toggle(k: Kind) {
         if k == Kind::Start {
             crate::charms::lift_open_panes_above_start();
         }
+        crate::wheelrouter::refresh();
     }
 }
 
@@ -1583,7 +1643,7 @@ pub fn toggle(k: Kind) {
 unsafe fn slide(a: Act, x: i32, rect: RECT) {
     let f = ((x - rect.left - sc(8)) as f32 / (rect.right - rect.left - sc(16)) as f32).clamp(0.0, 1.0);
     if a == Act::VolSlide {
-        set_volume((f * 100.0).round() as i32);
+        crate::status::set_volume_live((f * 100.0).round() as i32);
     } else {
         BRIGHT.store(((f * 100.0) as i32).max(1), Relaxed);
     }
@@ -1613,9 +1673,9 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             slide(a, x, rect);
         }
         Act::WifiMore => toggle(Kind::Wifi),
-        Act::WifiSwitch => wifi_radio(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty())),
+        Act::WifiSwitch => wifi_radio(!charm_wifi_on()),
         Act::Tile(i) => match i {
-            0 => wifi_radio(WIFI.get() < 0),
+            0 => wifi_radio(!charm_wifi_on()),
             5 => {
                 close();
                 keys(&[VK_LWIN, VK_CONTROL, b'L' as u16]); // live captions
@@ -1837,8 +1897,44 @@ pub(crate) fn charm_nets_snapshot() -> Vec<CharmNet> {
     NETS.with_borrow(|n| n.iter().map(|x| (x.ssid.clone(), x.q, x.connected, x.secure)).collect())
 }
 
-/// Wi-Fi radio on state using the same predicate as the Quick tile's Wi-Fi switch.
+/// Reads the adapter's real software radio switch via WLAN API (runtime only; cached for 1s by `charm_wifi_on`).
+fn wlan_software_radio_on() -> Option<bool> {
+    let mut found: Option<bool> = None;
+    unsafe {
+        for_each_wlan(|h, g| {
+            if found.is_some() { return; }
+            let (mut size, mut data) = (0u32, null_mut());
+            if WlanQueryInterface(h, g, wlan_intf_opcode_radio_state, null(), &mut size, &mut data, null_mut()) == 0 && !data.is_null() {
+                if (size as usize) >= size_of::<WLAN_PHY_RADIO_STATE>() {
+                    let r = &*(data as *const WLAN_PHY_RADIO_STATE);
+                    found = Some(r.dot11SoftwareRadioState == dot11_radio_state_on);
+                }
+                WlanFreeMemory(data);
+            }
+        });
+    }
+    found
+}
+
+thread_local! {
+    static WLAN_RADIO_CACHE: std::cell::Cell<(u64, i8)> = const { std::cell::Cell::new((0, -2)) };
+}
+
+/// Real Wi-Fi radio on/off state: Windows radio manager state (`quick::wifi`, kept optimistic during toggles) first,
+/// else the adapter's WLAN software radio state (1s cache), and only as a last resort the old network-presence heuristic.
 pub(crate) fn charm_wifi_on() -> bool {
+    if let Some(on) = crate::quick::wifi() {
+        return on;
+    }
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let cached = WLAN_RADIO_CACHE.with(|c| c.get());
+    if cached.0 != 0 && now.saturating_sub(cached.0) < 1000 && cached.1 >= 0 {
+        return cached.1 == 1;
+    }
+    if let Some(on) = wlan_software_radio_on() {
+        WLAN_RADIO_CACHE.with(|c| c.set((now, on as i8)));
+        return on;
+    }
     !(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty()))
 }
 
@@ -3158,6 +3254,8 @@ unsafe fn raw_start_input(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM, x: i32, y:
         WM_RBUTTONUP => "right-up",
         WM_CONTEXTMENU => "context-menu",
         WM_MOUSEMOVE if pressing => "mouse-move",
+        WM_MOUSEWHEEL => "mouse-wheel",
+        WM_MOUSEHWHEEL => "mouse-hwheel",
         WM_TIMER if wp == 7 => "timer-7",
         WM_GESTURE | WM_GESTURENOTIFY => "gesture",
         0x0240 => "touch",
@@ -3581,8 +3679,16 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             match k {
                 Kind::Quick => add_volume(if up { 2 } else { -2 }),
                 Kind::Menu => {
-                    MSCROLL.set(MSCROLL.get() + if up { -2 * MROW } else { 2 * MROW });
-                    menu_rows(); // clamp
+                    // Proportional to delta: touchpads emit tiny deltas, and a bool up/down made every micro-tick jump 76 px.
+                    let delta = (wp >> 16) as i16 as i32;
+                    let mut mrem = MREM.get() - (delta as f32 / 120.0) * (2 * MROW) as f32;
+                    let whole = mrem.trunc() as i32;
+                    mrem -= whole as f32;
+                    MREM.set(mrem);
+                    if whole != 0 {
+                        MSCROLL.set(MSCROLL.get() + whole);
+                        menu_rows(); // clamp
+                    }
                 }
                 Kind::Start => {
                     // Some touchpad drivers do not fill wheel coordinates reliably; the pointer's screen position is enough.

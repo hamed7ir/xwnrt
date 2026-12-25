@@ -22,11 +22,14 @@ pub(crate) unsafe fn read_volume() {
     VOL.set(v.unwrap_or((-1, false)));
 }
 
-pub(crate) unsafe fn set_volume(v: i32) {
+/// Fast live-slider volume write: sets scalar + unmute and updates cached `VOL` in place without a synchronous COM
+/// read-back round-trip on every pointer-move frame. Never called from unit tests.
+pub(crate) unsafe fn set_volume_live(v: i32) {
+    let v = v.clamp(0, 100);
     if let Some(e) = endpoint() {
-        let _ = e.SetMasterVolumeLevelScalar(v.clamp(0, 100) as f32 / 100.0, null());
+        let _ = e.SetMasterVolumeLevelScalar(v as f32 / 100.0, null());
         let _ = e.SetMute(false, null());
-        read_volume();
+        VOL.set((v, false));
     }
 }
 

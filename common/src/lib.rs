@@ -31,6 +31,7 @@ pub mod power;
 pub mod pgo;
 pub mod proc;
 pub mod reg;
+pub mod scroll;
 pub mod scrollbars;
 pub mod search;
 pub mod settings;

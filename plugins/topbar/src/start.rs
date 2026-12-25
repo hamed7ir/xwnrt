@@ -60,6 +60,13 @@ thread_local! {
     static POWER: Cell<bool> = const { Cell::new(false) }; // the power choices are open
     static SCROLLS: Cell<[i32; AREAS_MAX as usize]> = const { Cell::new([0; AREAS_MAX as usize]) }; // px per scrolling area
     static PANS: Cell<[Option<Pan>; AREAS_MAX as usize]> = const { Cell::new([None; AREAS_MAX as usize]) };
+    static WHEEL_REM: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // fractional px per area
+    static WHEEL_TO: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // wheel glide target px
+    static WHEEL_CUR: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // unrounded glide position px
+    static WHEEL_ACTIVE: Cell<[bool; AREAS_MAX as usize]> = const { Cell::new([false; AREAS_MAX as usize]) };
+    static WHEEL_T: Cell<u64> = const { Cell::new(0) }; // last wheel-glide advance timestamp (ms)
+    static WHEEL_VIEW_ACC: Cell<(i32, u64)> = const { Cell::new((0, 0)) }; // 8.1 vertical wheel view-switch accumulator
+    static WHEEL_VIEW_LOCK: Cell<u64> = const { Cell::new(0) }; // post-switch lockout against touchpad inertia bounce
     static AREAS: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the last paint's scrolling areas
     static AREAS_NOW: RefCell<Vec<Area>> = const { RefCell::new(Vec::new()) }; // the ones this paint declares
     static FOCUS: Cell<usize> = const { Cell::new(0) }; // index into the model's focus list (arrow keys, Enter)
@@ -149,12 +156,23 @@ pub(super) fn set_view(v: View) {
     VIEW_AT.set(unsafe { now_ms() });
     SCROLLS.set([0; AREAS_MAX as usize]);
     PANS.set([None; AREAS_MAX as usize]);
+    WHEEL_REM.set([0.0; AREAS_MAX as usize]);
+    WHEEL_TO.set([0.0; AREAS_MAX as usize]);
+    WHEEL_CUR.set([0.0; AREAS_MAX as usize]);
+    WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+    WHEEL_VIEW_ACC.set((0, 0));
     FOCUS.set(0);
 }
 
 /// The bottom arrow can produce a second click while the new page is arriving. Ignore that bounce and record real transitions.
 pub(super) fn switch_view(v: View) {
     if unsafe { now_ms() }.saturating_sub(VIEW_AT.get()) < 250 { return; }
+    change_view(v);
+}
+
+/// Immediate view switch for explicit command actions (app bar pin feedback / gesture commit), bypassing the footer arrow's
+/// accidental double-tap guard so a deliberate switch right after another is never dropped.
+pub(super) fn switch_view_now(v: View) {
     change_view(v);
 }
 
@@ -234,6 +252,12 @@ pub(super) fn begin() {
     groups_load();
     positions_load();
     SCROLLS.set([0; AREAS_MAX as usize]);
+    PANS.set([None; AREAS_MAX as usize]);
+    WHEEL_REM.set([0.0; AREAS_MAX as usize]);
+    WHEEL_TO.set([0.0; AREAS_MAX as usize]);
+    WHEEL_CUR.set([0.0; AREAS_MAX as usize]);
+    WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+    WHEEL_VIEW_ACC.set((0, 0));
     AREAS.with_borrow_mut(|a| a.clear());
     FOCUS.set(0);
     SHOWN.set(false);
@@ -439,7 +463,7 @@ impl Data {
         let pin_w: Vec<Vec<u16>> = pins.iter().map(|p| wide(p)).collect();
         let desktop_w = wide(DESKTOP_PIN_PATH);
         for (p, w) in pins.iter().zip(&pin_w) {
-            if w != &desktop_w && !apps.iter().any(|a| &a.1 == w) {
+            if w != &desktop_w && !apps.iter().any(|a| wide_path_eq(&a.1, w)) {
                 // pinned but not a Start menu shortcut: joins the A-Z list in its place
                 let stem = std::path::Path::new(p).file_stem().unwrap_or_default().to_string_lossy().to_string();
                 let name: String = stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect();
@@ -449,7 +473,7 @@ impl Data {
             }
         }
         let all = apps.len();
-        let pinned: Vec<usize> = pin_w.iter().filter_map(|w| if w == &desktop_w { Some(DESKTOP_PIN_IDX) } else { apps.iter().position(|a| &a.1 == w) }).collect();
+        let pinned: Vec<usize> = pin_w.iter().filter_map(|w| if w == &desktop_w { Some(DESKTOP_PIN_IDX) } else { apps.iter().position(|a| wide_path_eq(&a.1, w)) }).collect();
         for f in found {
             if !apps.iter().any(|a| a.1 == f.1) {
                 apps.push(f); // a rust-search find for the query: after Z
@@ -459,7 +483,7 @@ impl Data {
         used.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
         let used = used.into_iter().take(12).map(|x| x.1).collect();
         let results = if query.is_empty() { Vec::new() } else { rank(&apps, &query) };
-        let added = ADDED.lock().map(|a| a.iter().filter_map(|w| apps[..all].iter().position(|x| &x.1 == w)).take(3).collect()).unwrap_or_default();
+        let added = ADDED.lock().map(|a| a.iter().filter_map(|w| apps[..all].iter().position(|x| wide_path_eq(&x.1, w))).take(3).collect()).unwrap_or_default();
         let recent = RECENT.lock().map(|r| r.clone()).unwrap_or_default();
         let d = Rc::new(Data { apps, pinned, used, results, added, recent, query, serial });
         DATA.set(Some(d.clone()));
@@ -1331,6 +1355,22 @@ struct Area {
     horizontal: bool,
 }
 
+/// Case-insensitive UTF-16 path equality (pin paths saved from older builds / app bar keys are lowercased, while
+/// Start-menu enumeration keeps the real on-disk casing; exact `==` failed to match and duplicated tiles).
+pub(super) fn wide_path_eq(a: &[u16], b: &[u16]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(&x, &y)| {
+        x == y || (x < 128 && y < 128 && (x as u8).eq_ignore_ascii_case(&(y as u8))) || {
+            match (char::from_u32(x as u32), char::from_u32(y as u32)) {
+                (Some(cx), Some(cy)) => cx.to_lowercase().eq(cy.to_lowercase()),
+                _ => false,
+            }
+        }
+    })
+}
+
 fn inside(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
@@ -1375,7 +1415,23 @@ mod pan_tests {
     }
 }
 
+/// Smooth exponential chase toward an accumulating wheel target (time constant ~58 ms). Unlike restarting a cubic
+/// ease-out tween on every touchpad micro-delta, adding target px never resets position origin or slope, so velocity
+/// stays continuous and position never jumps backwards. Never overshoots; snaps within 0.5 px.
+fn wheel_glide_step(cur: f32, target: f32, dt_ms: f32, tau_ms: f32) -> f32 {
+    winrust_common::scroll::chase_step(cur, target, dt_ms, tau_ms)
+}
+
+/// Pure quiet-window rule for the 8.1 vertical wheel view-switch lock: returns the new lock end timestamp while wheel
+/// events are still arriving, or `None` when the wheel has been quiet long enough to accept another view switch.
+fn wheel_view_still_locked(lock_until: u64, now: u64, quiet_ms: u64) -> Option<u64> {
+    if now < lock_until { Some(now.saturating_add(quiet_ms)) } else { None }
+}
+
 fn advance_pans(now: u64) {
+    let prev_t = WHEEL_T.get();
+    let dt_ms = if prev_t == 0 { 16.0 } else { now.saturating_sub(prev_t).min(64) as f32 };
+    WHEEL_T.set(now);
     let mut pans = PANS.get();
     let mut offsets = SCROLLS.get();
     for (id, pending) in pans.iter_mut().enumerate() {
@@ -1387,7 +1443,28 @@ fn advance_pans(now: u64) {
             BUSY.set(true);
         }
     }
+    let mut w_active = WHEEL_ACTIVE.get();
+    let mut w_cur = WHEEL_CUR.get();
+    let w_to = WHEEL_TO.get();
+    for id in 0..w_active.len() {
+        if !w_active[id] {
+            w_cur[id] = offsets[id] as f32;
+            continue;
+        }
+        let nc = wheel_glide_step(w_cur[id], w_to[id], dt_ms, 58.0);
+        w_cur[id] = nc;
+        offsets[id] = nc.round() as i32;
+        if (w_to[id] - nc).abs() < 0.75 && offsets[id] == w_to[id].round() as i32 {
+            w_active[id] = false;
+            w_cur[id] = w_to[id];
+            offsets[id] = w_to[id].round() as i32;
+        } else {
+            BUSY.set(true);
+        }
+    }
     SCROLLS.set(offsets);
+    WHEEL_CUR.set(w_cur);
+    WHEEL_ACTIVE.set(w_active);
     PANS.set(pans);
 }
 
@@ -1424,6 +1501,9 @@ pub(super) fn scroll_content(id: u8, len: i32) {
                 pans[id as usize] = (pan.from <= a.max).then_some(*pan);
                 PANS.set(pans);
             }
+            let mut wto = WHEEL_TO.get();
+            wto[id as usize] = wto[id as usize].min(a.max.max(0) as f32);
+            WHEEL_TO.set(wto);
         }
     });
 }
@@ -1465,8 +1545,38 @@ pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
         }
         return;
     }
-    // A mouse wheel always scrolls the content under the pointer (Start's tile groups and Apps list scroll sideways on
-    // a vertical notch, just like Windows 8.1) — it never flips Home/Apps underneath the user.
+    // Windows 8.1 gesture (pre-Kit-82 behaviour, lost in Kit 82): a vertical wheel notch / touchpad swipe DOWN on Home
+    // opens All Apps, and swipe UP in All Apps returns Home. Touchpad micro-deltas accumulate to a 110-unit threshold
+    // and a 420 ms lockout after switching stops one flick's inertia tail from flipping straight back. Horizontal
+    // wheel (`WM_MOUSEHWHEEL`) still glides the columns smoothly; other Start models glide their area below.
+    if MODEL.get() == StartMenu::Win81 && !horizontal {
+        if !POWER.get() && !USERM.get() && !pressing() && !super::start81::appbar_open() && QUERY.with_borrow(|q| q.is_empty()) {
+            let now = unsafe { now_ms() };
+            if let Some(next_lock) = wheel_view_still_locked(WHEEL_VIEW_LOCK.get(), now, 200) {
+                // Touchpad inertia tail still arriving: keep extending the quiet window instead of letting it flip the
+                // view back (the Home <-> AllApps ping-pong seen in start81.log).
+                WHEEL_VIEW_LOCK.set(next_lock);
+                WHEEL_VIEW_ACC.set((0, now));
+                return;
+            }
+            let (mut acc, last_t) = WHEEL_VIEW_ACC.get();
+            if now.saturating_sub(last_t) > 240 || (acc != 0 && acc.signum() != delta.signum()) {
+                acc = 0;
+            }
+            acc = (acc + delta).clamp(-4096, 4096);
+            if let Some(next) = wheel_view_target(VIEW.get(), acc, 110) {
+                WHEEL_VIEW_ACC.set((0, now));
+                let before = VIEW.get();
+                switch_view(next);
+                if VIEW.get() != before {
+                    WHEEL_VIEW_LOCK.set(now + 450);
+                }
+            } else {
+                WHEEL_VIEW_ACC.set((acc, now));
+            }
+        }
+        return;
+    }
     let a = AREAS.with_borrow(|v| {
         v.iter().rev().find(|a| inside(a.rc, x, y)).or_else(|| {
             // Pointer above the area (header / caption row) on the 8.1 screen: scroll the screen's own sideways area 0.
@@ -1479,31 +1589,230 @@ pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
 }
 
 /// Pure wheel step distance in px for one `delta` unit (`WHEEL_DELTA` = 120 = ~1 column/3 rows glide per notch).
+#[cfg(test)]
 fn wheel_step_px(delta: i32) -> i32 {
     delta * sc(144) / 120
 }
 
 /// Pure wheel target accumulation from an in-progress pan's destination or the current offset.
+#[cfg(test)]
 fn wheel_target(cur: i32, pan_to: Option<i32>, delta: i32, hwheel: bool, max: i32) -> i32 {
     let step = if hwheel { delta } else { -delta };
     (pan_to.unwrap_or(cur) + wheel_step_px(step)).clamp(0, max.max(0))
 }
 
-/// One wheel notch in area `a` (a 170 ms cubic ease-out glide, unless motion is reduced). Never switches view.
-fn wheel_area(a: &Area, delta: i32, horizontal: bool) {
-    let id = a.id as usize;
-    let mut pans = PANS.get();
-    let from = SCROLLS.get()[id];
-    let to = wheel_target(from, pans[id].map(|pan| pan.to), delta, horizontal, a.max);
-    if to == pans[id].map_or(from, |pan| pan.to) { return; }
-    if i18n::style::reduce_motion() {
-        PANS.set([None; AREAS_MAX as usize]);
-        set_scroll(a.id, to);
-    } else {
-        pans[id] = Some(Pan { from, to, began: unsafe { now_ms() }, dur: 170.0 });
-        PANS.set(pans);
+/// Pure fractional wheel accumulation: converts `delta` into px steps (3 rows/column per 120 notch) without losing the
+/// sub-pixel remainder between touchpad events. Positive return = further along the scroll direction (down/right).
+fn wheel_frac_delta(rem: &mut f32, delta: i32, hwheel: bool, step_per_notch: f32) -> i32 {
+    let signed = if hwheel { delta } else { -delta };
+    *rem += signed as f32 * (step_per_notch / 120.0);
+    let whole = rem.trunc() as i32;
+    *rem -= whole as f32;
+    whole
+}
+
+/// Pure 8.1 wheel view-switch target from accumulated signed delta (`acc` threshold in delta units, 110 ~ one notch).
+fn wheel_view_target(view: View, acc: i32, threshold: i32) -> Option<View> {
+    if acc == 0 || acc.abs() < threshold {
+        return None;
     }
+    let next = if acc < 0 { View::AllApps } else { View::Home };
+    (next != view).then_some(next)
+}
+
+/// One wheel step in area `a`: accumulates onto the glide's target (or current visual offset when idle) and chases it
+/// with `advance_pans`' smooth exponential integration. Never switches view; reduced motion steps directly.
+fn wheel_area(a: &Area, delta: i32, hwheel: bool) {
+    let id = a.id as usize;
+    let step_px = sc(144) as f32;
+    let mut rem = WHEEL_REM.get();
+    let whole = wheel_frac_delta(&mut rem[id], delta, hwheel, step_px);
+    WHEEL_REM.set(rem);
+    if whole == 0 { return; }
+    if i18n::style::reduce_motion() {
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        let mut pans = PANS.get();
+        pans[id] = None;
+        PANS.set(pans);
+        set_scroll(a.id, (SCROLLS.get()[id] + whole).clamp(0, a.max.max(0)));
+        BUSY.set(true);
+        return;
+    }
+    let mut active = WHEEL_ACTIVE.get();
+    let mut to = WHEEL_TO.get();
+    let base = if active[id] { to[id] } else { SCROLLS.get()[id] as f32 };
+    to[id] = (base + whole as f32).clamp(0.0, a.max.max(0) as f32);
+    active[id] = true;
+    WHEEL_TO.set(to);
+    WHEEL_ACTIVE.set(active);
+    let mut pans = PANS.get();
+    pans[id] = None; // wheel glide owns this area now (a touch fling pan on it is superseded)
+    PANS.set(pans);
     BUSY.set(true);
+}
+
+#[cfg(test)]
+mod wheel_frac_tests {
+    use super::{wheel_frac_delta, wheel_view_still_locked};
+
+    #[test]
+    fn win81_view_lock_extends_on_inertia_and_releases_after_quiet() {
+        let mut lock = 1000 + 450;
+        let mut now = 1000;
+        for _ in 0..40 {
+            now += 30; // inertia arriving every 30 ms for 1.2 s
+            let Some(next) = wheel_view_still_locked(lock, now, 200) else { panic!("lock must hold during continuous inertia at {now}"); };
+            lock = next;
+        }
+        assert_eq!(wheel_view_still_locked(lock, lock, 200), None, "quiet gap releases lock at expiry");
+    }
+
+    #[test]
+    fn wide_path_eq_matches_case_insensitively() {
+        let a: Vec<u16> = "C:\\ProgramData\\Start Menu\\App.lnk".encode_utf16().collect();
+        let b: Vec<u16> = "c:\\programdata\\start menu\\app.LNK".encode_utf16().collect();
+        assert!(super::wide_path_eq(&a, &b));
+        assert!(super::wide_path_eq("Документы".encode_utf16().collect::<Vec<_>>().as_slice(), "документы".encode_utf16().collect::<Vec<_>>().as_slice()));
+        let c: Vec<u16> = "C:\\Other\\App.lnk".encode_utf16().collect();
+        assert!(!super::wide_path_eq(&a, &c));
+    }
+
+    #[test]
+    fn tiny_touchpad_wheel_deltas_accumulate_instead_of_vanishing() {
+        let mut rem = 0.0f32;
+        let mut sum = 0;
+        // 16 tiny deltas of -15 (16 * -15 = -240 delta = 2 notches): vertical scroll moves content DOWN (+px offset) -> negative signed
+        for _ in 0..16 {
+            sum += wheel_frac_delta(&mut rem, -15, false, 144.0);
+        }
+        assert_eq!(sum, 288, "2 notches down = +288 px scroll offset");
+        assert!(rem.abs() < 1e-4);
+        // Wheel up (+delta, hwheel=false) moves offset negative; hwheel=true moves offset positive.
+        assert_eq!(wheel_frac_delta(&mut 0.0, 120, true, 144.0), 144);
+        assert!(wheel_frac_delta(&mut 0.0, 120, false, 144.0) < 0);
+    }
+
+    #[test]
+    fn wheel_glide_is_monotonic_smooth_and_never_overshoots() {
+        use super::wheel_glide_step;
+        // Single target converges monotonically without overshoot.
+        let mut cur = 0.0f32;
+        let mut steps = Vec::new();
+        for _ in 0..120 {
+            let next = wheel_glide_step(cur, 400.0, 16.0, 58.0);
+            assert!(next >= cur && next <= 400.0, "monotonic and bounded: cur={cur} next={next}");
+            steps.push(next - cur);
+            cur = next;
+        }
+        assert!((cur - 400.0).abs() < 0.001, "converges to target: {cur}");
+        // Adding target mid-flight keeps moving in the same direction (no restart sawtooth / backward jump).
+        let mut c2 = 0.0f32;
+        let mut min_step = f32::MAX;
+        for frame in 0..60 {
+            let target = if frame < 15 { 180.0 } else { 420.0 }; // touchpad keeps adding deltas mid-glide
+            let next = wheel_glide_step(c2, target, 12.0, 58.0);
+            let delta = next - c2;
+            assert!(delta >= -1e-4, "never steps backwards on new target: {delta}");
+            min_step = min_step.min(delta);
+            c2 = next;
+        }
+        assert!(c2 > 400.0, "reaches near extended target: {c2}");
+        assert_eq!(wheel_glide_step(123.0, 500.0, 0.0, 58.0), 123.0, "zero dt holds position");
+        assert_eq!(wheel_glide_step(200.0, 200.2, 16.0, 58.0), 200.2, "subpixel remainder snaps cleanly");
+    }
+
+    #[test]
+    fn wheel_view_target_restores_8_1_swipe_and_ignores_same_view() {
+        use super::{wheel_view_target, View};
+        assert_eq!(wheel_view_target(View::Home, -110, 110), Some(View::AllApps));
+        assert_eq!(wheel_view_target(View::Home, -60, 110), None, "touchpad micro-delta alone below threshold");
+        assert_eq!(wheel_view_target(View::AllApps, 120, 110), Some(View::Home));
+        assert_eq!(wheel_view_target(View::AllApps, -120, 110), None, "down wheel in Apps stays in Apps");
+        assert_eq!(wheel_view_target(View::Home, 120, 110), None, "up wheel on Home stays on Home");
+        assert_eq!(wheel_view_target(View::Home, 0, 110), None);
+    }
+
+    #[test]
+    fn view_swipe_pure_rules_separate_vertical_switch_from_horizontal_pan() {
+        use super::{view_swipe_commit, view_swipe_dir, View};
+        assert!(view_swipe_dir(View::Home, 120, 20, 27));
+        assert!(!view_swipe_dir(View::Home, -120, 20, 27), "up swipe on Home is not Apps switch");
+        assert!(!view_swipe_dir(View::Home, 40, 180, 27), "horizontal scroll gesture must not lock view swipe");
+        assert!(view_swipe_dir(View::AllApps, -140, -15, 27));
+        assert!(!view_swipe_dir(View::AllApps, 140, 15, 27), "down swipe in Apps is not Home switch");
+
+        assert_eq!(view_swipe_commit(View::Home, 300, 25, 72), Some(View::AllApps));
+        assert_eq!(view_swipe_commit(View::AllApps, -350, -30, 72), Some(View::Home));
+        assert_eq!(view_swipe_commit(View::Home, 50, 10, 72), None, "short slip never flips view");
+        assert_eq!(view_swipe_commit(View::Home, 300, 400, 72), None, "horizontal-dominant drag never flips view");
+        assert_eq!(view_swipe_commit(View::AllApps, -350, 200, 72), Some(View::Home));
+    }
+
+    #[test]
+    fn stateful_81_swipe_switches_views_for_touch_and_mouse_and_keeps_horizontal_pan() {
+        use super::*;
+        MODEL.set(StartMenu::Win81);
+        QUERY.with_borrow_mut(|q| q.clear());
+        LIFT.set(None);
+        PRESS.set(None);
+        PANS.set([None; AREAS_MAX as usize]);
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        POWER.set(false);
+        USERM.set(false);
+        ALPHABET.set(None);
+        CLIENT.set((1920, 1080));
+        AREAS.set(vec![Area { id: 0, rc: RECT { left: 0, top: 150, right: 1920, bottom: 960 }, max: 3000, horizontal: true }]);
+        RECTS.set(vec![(RECT { left: 300, top: 400, right: 480, bottom: 580 }, Act::Nop)]);
+
+        // Touch swipe DOWN on Home -> AllApps (never lifts tile, never clicks).
+        set_view(View::Home);
+        press(390, 470, true);
+        assert!(!drag(380, 540)); // enters vertical swipe lock past stray
+        assert!(!drag(375, 700));
+        assert_eq!(LIFT.get().map(|l| l.k), None, "vertical swipe must never lift a tile");
+        assert!(release(375, 700).is_none());
+        assert_eq!(VIEW.get(), View::AllApps);
+
+        // Touch swipe UP in Apps -> Home.
+        set_view(View::AllApps);
+        press(900, 780, true);
+        drag(890, 700);
+        drag(885, 520);
+        assert!(release(885, 520).is_none());
+        assert_eq!(VIEW.get(), View::Home);
+
+        // Mouse drag DOWN on Home -> AllApps (also never lifts tile).
+        press(390, 470, false);
+        drag(392, 545);
+        drag(395, 700);
+        assert!(LIFT.get().is_none(), "mouse vertical swipe must not lift tile");
+        assert!(release(395, 700).is_none());
+        assert_eq!(VIEW.get(), View::AllApps);
+
+        // Horizontal drag on Home scrolls area 0 and does NOT change view.
+        set_view(View::Home);
+        press(390, 470, true);
+        drag(180, 478); // dx = -210 -> offset = s0 - d = 210
+        let end = release(180, 478);
+        assert_eq!(VIEW.get(), View::Home, "horizontal tile pan never flips view");
+        assert!(end.is_none());
+        assert!(SCROLLS.get()[0] > 100, "horizontal pan scrolled area 0: {}", SCROLLS.get()[0]);
+
+        // Short vertical slip on Home cancels without switching or clicking.
+        press(390, 470, true);
+        drag(390, 505); // dy = 35: below commit threshold sc(48)
+        assert!(release(390, 505).is_none());
+        assert_eq!(VIEW.get(), View::Home);
+
+        // Restore clean thread-local state for any later test sharing this worker thread.
+        PRESS.set(None);
+        PANS.set([None; AREAS_MAX as usize]);
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        AREAS.set(Vec::new());
+        RECTS.set(Vec::new());
+        SCROLLS.set([0; AREAS_MAX as usize]);
+        MODEL.set(StartMenu::Win11);
+    }
 }
 
 /// How far area `id` is scrolled now (px).
@@ -1630,6 +1939,7 @@ struct Press {
     strayed: bool,  // it left the place it went down at
     held: bool,     // a finger held still: the release opens the entry's menu (a right click)
     held_bar: bool, // Win81 hold already selected into the bottom app bar: release must keep it open, never toggle/clear it
+    vswipe: bool,   // locked vertical view-switch swipe (8.1: Home down -> Apps, Apps up -> Home); never clicks or scrolls
     edge: u8,       // the Windows 10 panel's edge it resizes: 0 none, 1 its height, 2 its width
     size0: (i32, i32), // the panel's size at the press, logical px
     scr: (i32, i32),   // the pointer on the screen at the press (a resize moves the window under it)
@@ -1643,6 +1953,28 @@ pub(super) const HOLD_MS: u64 = 450;
 /// How far a press may drift before it is a drag and no longer a hold: a finger rests less precisely than a mouse.
 fn stray_px(touch: bool) -> i32 {
     if touch { sc(18) } else { sc(10) }
+}
+
+/// Pure 8.1 vertical view-swipe direction lock: only dominant vertical motion in the view's transition direction starts
+/// a view swipe (Home: downward -> AllApps; AllApps: upward -> Home). Sideways tile/Apps column pans never qualify.
+fn view_swipe_dir(view: View, dy: i32, dx: i32, stray: i32) -> bool {
+    dy.abs() >= stray && dy.abs() * 2 >= dx.abs() * 3 && match view {
+        View::Home => dy > 0,
+        View::AllApps => dy < 0,
+    }
+}
+
+/// Pure 8.1 vertical swipe completion on release: returns the target view when the swipe travelled at least `min_px`
+/// and stayed vertically dominant.
+fn view_swipe_commit(view: View, dy: i32, dx: i32, min_px: i32) -> Option<View> {
+    if dy.abs() < min_px || dy.abs() * 2 < dx.abs() * 3 {
+        return None;
+    }
+    match view {
+        View::Home if dy > 0 => Some(View::AllApps),
+        View::AllApps if dy < 0 => Some(View::Home),
+        _ => None,
+    }
 }
 
 /// A lifted tile (Windows 10 and 8.1 models): pinned app `k` follows the pointer, the others make room.
@@ -1805,13 +2137,14 @@ pub(super) fn lift_scroll(id: u8) {
 /// 10 panel's free edges) a resize.
 pub(super) fn press(x: i32, y: i32, touch: bool) {
     PANS.set([None; AREAS_MAX as usize]);
+    WHEEL_ACTIVE.set([false; AREAS_MAX as usize]); // pointer drag takes over cleanly from the current visual scroll
     // The topmost area wins: the 8.1 pane's own vertical area lies over the Start screen's sideways one.
     let a = AREAS.with_borrow(|v| v.iter().rev().find(|a| inside(a.rc, x, y)).map(|a| a.id));
     let id = a.unwrap_or(u8::MAX);
     let s0 = a.map_or(0, |id| SCROLLS.get()[id as usize]);
     let edge = edge_at(x, y);
     let now = unsafe { now_ms() };
-    PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, held_bar: false, edge, size0: size(),
+    PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, held_bar: false, vswipe: false, edge, size0: size(),
         scr: cursor(), sample: (now, s0, 0.0), t0: now }));
     if MODEL.get() == StartMenu::Win81 {
         super::start81::color_press(x, y);
@@ -1959,6 +2292,22 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     if p.held {
         return false; // a held entry is a menu press: it neither scrolls nor stops being a hold
     }
+    if p.vswipe {
+        return false; // locked vertical view swipe: never scroll tiles or lift a tile along the way
+    }
+    if MODEL.get() == StartMenu::Win81 && !personalizing() && !alphabet_open() && LIFT.get().is_none() && !p.held_bar
+        && matches!(VIEW.get(), View::Home | View::AllApps) && QUERY.with_borrow(|q| q.is_empty())
+        && !(super::start81::appbar_open() && y > CLIENT.get().1 - sc(170))
+        && view_swipe_dir(VIEW.get(), y - p.y, x - p.x, stray)
+    {
+        p.vswipe = true;
+        p.strayed = true; // suppress the hold timer and any click on release
+        PRESS.set(Some(p));
+        PANS.set([None; AREAS_MAX as usize]);
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        input_trace("view-swipe begin (vertical)");
+        return false;
+    }
     if !p.strayed && ((x - p.x).abs() >= stray || (y - p.y).abs() >= stray) {
         p.strayed = true;
         PRESS.set(Some(p));
@@ -2005,6 +2354,15 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
     }
     if p.edge != 0 {
         super::start10::resize_end();
+        return None;
+    }
+    if p.vswipe {
+        if let Some(next) = view_swipe_commit(VIEW.get(), y - p.y, x - p.x, sc(48)) {
+            input_trace(&format!("view-swipe commit -> {next:?}"));
+            change_view(next);
+        } else {
+            input_trace("view-swipe too short or no longer vertical: cancelled");
+        }
         return None;
     }
     // A long paint starves the hold timer: the button-up is handled first and used to kill it. A press that stayed put

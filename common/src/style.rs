@@ -188,6 +188,9 @@ pub enum StartMenu {
 }
 
 pub const START_MENUS: [StartMenu; 4] = [StartMenu::Win11, StartMenu::Win10, StartMenu::Win81, StartMenu::Win7];
+/// Default Start model for now: Windows 8.1 (index 2 in `START_MENUS`).
+pub const DEFAULT_START_MENU: StartMenu = StartMenu::Win81;
+pub const DEFAULT_START_MENU_IDX: u8 = 2;
 
 impl StartMenu {
     pub fn name(self) -> &'static str {
@@ -198,9 +201,9 @@ impl StartMenu {
             StartMenu::Win7 => "win7",
         }
     }
-    /// Unknown or empty text: Windows 11 (the default).
+    /// Unknown or empty text: the default Start model (currently Windows 8.1).
     pub fn parse(s: &str) -> StartMenu {
-        START_MENUS.into_iter().find(|m| m.name() == s.trim()).unwrap_or(StartMenu::Win11)
+        START_MENUS.into_iter().find(|m| m.name() == s.trim()).unwrap_or(DEFAULT_START_MENU)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -216,14 +219,14 @@ fn start_menu_file() -> Option<PathBuf> {
     std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("start-menu.txt"))
 }
 
-static START_MENU: AtomicU8 = AtomicU8::new(0);
+static START_MENU: AtomicU8 = AtomicU8::new(DEFAULT_START_MENU_IDX);
 static START_MENU_AT: AtomicU64 = AtomicU64::new(0);
 
 /// The Start menu model; re-read at most once a second (the topbar reads it each time Start opens).
 pub fn start_menu() -> StartMenu {
     if now_ms().saturating_sub(START_MENU_AT.load(Relaxed)) > 1000 {
-        let m = start_menu_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(StartMenu::Win11, |s| StartMenu::parse(&s));
-        START_MENU.store(START_MENUS.iter().position(|&x| x == m).unwrap_or(0) as u8, Relaxed);
+        let m = start_menu_file().and_then(|f| std::fs::read_to_string(f).ok()).map_or(DEFAULT_START_MENU, |s| StartMenu::parse(&s));
+        START_MENU.store(START_MENUS.iter().position(|&x| x == m).unwrap_or(DEFAULT_START_MENU_IDX as usize) as u8, Relaxed);
         START_MENU_AT.store(now_ms(), Relaxed);
     }
     START_MENUS[START_MENU.load(Relaxed) as usize % START_MENUS.len()]
@@ -915,6 +918,23 @@ pub fn icon_face() -> &'static str {
 }
 
 #[cfg(test)]
+mod default_start_tests {
+    use super::*;
+
+    #[test]
+    fn default_start_model_is_win81_and_explicit_choices_still_parse() {
+        assert_eq!(DEFAULT_START_MENU, StartMenu::Win81);
+        assert_eq!(START_MENUS[DEFAULT_START_MENU_IDX as usize], StartMenu::Win81);
+        assert_eq!(StartMenu::parse(""), StartMenu::Win81);
+        assert_eq!(StartMenu::parse("unknown-model"), StartMenu::Win81);
+        assert_eq!(StartMenu::parse("win11"), StartMenu::Win11);
+        assert_eq!(StartMenu::parse("win10"), StartMenu::Win10);
+        assert_eq!(StartMenu::parse("win7"), StartMenu::Win7);
+        assert_eq!(StartMenu::parse(" win81 "), StartMenu::Win81);
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1250,7 +1270,7 @@ pub fn set_start_as_desktop(on: bool) {
     let key = r"HKCU\Software\rs-shell";
     if on {
         if crate::reg::get_dword(key, "StartAsDesktop") != Some(1) {
-            let prev = START_MENUS.iter().position(|&x| x == start_menu()).unwrap_or(0) as u32;
+            let prev = START_MENUS.iter().position(|&x| x == start_menu()).unwrap_or(DEFAULT_START_MENU_IDX as usize) as u32;
             let _ = crate::reg::set_dword(key, "StartDeskPrevMenu", prev);
         }
         let _ = crate::reg::set_dword(key, "StartAsDesktop", 1);
@@ -1261,8 +1281,8 @@ pub fn set_start_as_desktop(on: bool) {
         let was = crate::reg::get_dword(key, "StartAsDesktop") == Some(1);
         let _ = crate::reg::set_dword(key, "StartAsDesktop", 0);
         if was && start_menu() == StartMenu::Win81 {
-            let prev = crate::reg::get_dword(key, "StartDeskPrevMenu").unwrap_or(0) as usize;
-            let m = START_MENUS.get(prev).copied().unwrap_or(StartMenu::Win11);
+            let prev = crate::reg::get_dword(key, "StartDeskPrevMenu").unwrap_or(DEFAULT_START_MENU_IDX as u32) as usize;
+            let m = START_MENUS.get(prev).copied().unwrap_or(DEFAULT_START_MENU);
             set_start_menu(m);
         }
     }

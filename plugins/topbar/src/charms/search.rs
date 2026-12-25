@@ -28,6 +28,7 @@ const T_QUERY: usize = 2;
 const T_REFOCUS: usize = 3;
 const T_HOLD: usize = 4;
 const T_SCROLL: usize = 5;
+const T_WHEEL: usize = 6;
 const SCROLL_DUR_MS: u32 = 170;
 const HOLD_MS: u32 = 450;
 const WM_RESULTS: u32 = WM_APP + 1; // wp = query number, lp = Box<Vec<String>>
@@ -123,6 +124,13 @@ pub unsafe fn register(hi: HINSTANCE) {
 pub fn is_open() -> bool {
     let (o, w) = with(|s| (s.open, s.wnd as HWND));
     o && !w.is_null() && unsafe { IsWindow(w) } != 0
+}
+
+/// Visible open pane window handle for `wheelrouter` (NULL when closed/closing/destroyed).
+pub(crate) fn router_wnd() -> isize {
+    if !is_open() { return 0; }
+    let w = with(|s| s.wnd as HWND);
+    if !w.is_null() && unsafe { IsWindow(w) } != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(w) } != 0 { w as isize } else { 0 }
 }
 
 /// Re-asserts an already-open Search pane above topmost Start without activation or focus change.
@@ -226,6 +234,7 @@ fn reset_scroll_now(h: HWND, value: i32) {
         std::mem::replace(&mut s.scroll, value) != value
     });
     unsafe { KillTimer(h, T_SCROLL) };
+    stop_wheel_chase(h);
     if changed {
         invalidate(h);
     }
@@ -235,6 +244,7 @@ fn scroll_to(h: HWND, value: i32) {
     let mut cr: RECT = unsafe { std::mem::zeroed() };
     unsafe { GetClientRect(h, &mut cr) };
     let value = value.clamp(0, max_scroll(cr.bottom));
+    stop_wheel_chase(h);
     let animate = !style::reduce_motion() && with(|s| s.open);
     if !animate {
         reset_scroll_now(h, value);
@@ -279,6 +289,50 @@ fn ensure_visible(h: HWND, i: i32) {
     if delta != 0 {
         scroll_by(h, delta);
     }
+}
+
+thread_local! {
+    static WHEEL_FRAC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static WHEEL_ANIM: std::cell::RefCell<Option<(f32, Instant)>> = const { std::cell::RefCell::new(None) };
+}
+
+fn wheel_px(h: HWND, delta: i32) {
+    let mut frac = WHEEL_FRAC.get();
+    let whole = winrust_common::scroll::wheel_scroll_px(&mut frac, delta, (2 * sc(ROW_H)) as f32);
+    WHEEL_FRAC.set(frac);
+    if whole != 0 {
+        wheel_chase_by(h, whole);
+    }
+}
+
+fn stop_wheel_chase(h: HWND) {
+    WHEEL_ANIM.with(|w| *w.borrow_mut() = None);
+    unsafe { KillTimer(h, T_WHEEL); }
+}
+
+/// Exponential chase (`tau = 58ms`) toward a running target: matches the 8.1 app-list glide.
+fn wheel_chase_by(h: HWND, delta: i32) {
+    let mut cr: RECT = unsafe { std::mem::zeroed() };
+    unsafe { GetClientRect(h, &mut cr) };
+    let mx = max_scroll(cr.bottom);
+    let base = with(|s| s.scroll_target);
+    let to = base.saturating_add(delta).clamp(0, mx);
+    if style::reduce_motion() {
+        scroll_to(h, to);
+        return;
+    }
+    let cur = with(|s| s.scroll) as f32;
+    WHEEL_ANIM.with(|w| {
+        let mut b = w.borrow_mut();
+        let pos = match *b { Some((pos, _)) => pos, None => cur };
+        *b = Some((pos, Instant::now()));
+    });
+    with(|s| {
+        s.scroll_target = to;
+        s.scroll_t0 = None;
+    });
+    unsafe { SetTimer(h, T_WHEEL, 16, None) };
+    invalidate(h);
 }
 
 fn touch_input() -> bool {
@@ -363,6 +417,7 @@ pub unsafe fn open() {
     SetWindowPos(wnd, HWND_TOPMOST, rest.left + w, rest.top, w, h, SWP_NOACTIVATE);
     draw::keep_above_start(wnd);
     KillTimer(wnd, T_SCROLL);
+    stop_wheel_chase(wnd);
     let accent = start81::person_snapshot().accent;
     let own = draw::glass_on_tinted(wnd, rest, pane_tint_for(accent));
     let old = with(|s| {
@@ -384,6 +439,7 @@ pub unsafe fn open() {
         SetFocus(edit);
     }
     SetTimer(wnd, T_ANIM, 15, None);
+    crate::wheelrouter::refresh();
 }
 
 pub unsafe fn close() {
@@ -399,8 +455,10 @@ pub unsafe fn close() {
     with(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
     KillTimer(wnd as HWND, T_REFOCUS);
     KillTimer(wnd as HWND, T_SCROLL);
+    stop_wheel_chase(wnd as HWND);
     with(|s| { s.scroll_t0 = None; s.scroll_target = s.scroll; });
     SetTimer(wnd as HWND, T_ANIM, 15, None);
+    crate::wheelrouter::refresh();
 }
 
 unsafe fn step() {
@@ -712,8 +770,7 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
         winrust_common::touch::field_focus();
     }
     if m == WM_MOUSEWHEEL {
-        let delta = (wp >> 16) as u16 as i16 as i32;
-        scroll_by(GetParent(h), -delta / 120 * 2 * sc(ROW_H));
+        wheel_px(GetParent(h), winrust_common::scroll::wheel_delta(wp));
         return 0;
     }
     if m == WM_KEYDOWN {
@@ -752,6 +809,43 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     match m {
+        WM_TIMER if wp == T_WHEEL => {
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let mx = max_scroll(cr.bottom);
+            let target = with(|s| s.scroll_target.clamp(0, mx)) as f32;
+            let mut finished = false;
+            let next = WHEEL_ANIM.with(|w| {
+                let mut b = w.borrow_mut();
+                match *b {
+                    Some((pos, last)) => {
+                        let dt = (last.elapsed().as_secs_f32() * 1000.0).clamp(1.0, 64.0);
+                        let n = winrust_common::scroll::chase_step(pos, target, dt, winrust_common::scroll::WHEEL_CHASE_TAU_MS);
+                        if (n - target).abs() < 0.01 {
+                            finished = true;
+                            *b = None;
+                            target
+                        } else {
+                            *b = Some((n, Instant::now()));
+                            n
+                        }
+                    }
+                    None => {
+                        finished = true;
+                        target
+                    }
+                }
+            });
+            with(|s| {
+                s.scroll = (next.round() as i32).clamp(0, mx);
+                s.scroll_from = s.scroll;
+            });
+            if finished {
+                KillTimer(h, T_WHEEL);
+            }
+            invalidate(h);
+            0
+        }
         WM_TIMER if wp == T_SCROLL => {
             let mut cr: RECT = std::mem::zeroed();
             GetClientRect(h, &mut cr);
@@ -879,6 +973,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             KillTimer(h, T_REFOCUS);
             KillTimer(h, T_HOLD);
             KillTimer(h, T_SCROLL);
+            stop_wheel_chase(h);
             if with(|s| s.wnd as HWND) == h {
                 with(|s| { s.open = false; s.wnd = 0; s.edit = 0; s.t0 = None; s.opening = false; s.down = None; s.scroll_t0 = None; });
             }
@@ -911,7 +1006,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     let now = Instant::now();
                     let dt = now.saturating_duration_since(d.t_last).as_secs_f32() * 1000.0;
                     d.t_last = now;
-                    if (4.0..=80.0).contains(&dt) {
+                    if delta != 0 && (4.0..=80.0).contains(&dt) {
                         let inst = delta as f32 / dt;
                         d.vy = d.vy * 0.25 + inst * 0.75;
                     } else if dt > 80.0 {
@@ -1023,8 +1118,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = (wp >> 16) as u16 as i16 as i32;
-            scroll_by(h, -delta / 120 * 2 * sc(ROW_H));
+            wheel_px(h, winrust_common::scroll::wheel_delta(wp));
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -1348,8 +1442,11 @@ mod tests {
             assert!(max_scroll(sc(720)) > 4 * sc(ROW_H), "the test pane does not overflow");
             SendMessageW(wnd, WM_MOUSEWHEEL, (-120i32 as u16 as usize) << 16, 0);
             assert_eq!(with(|s| s.scroll_target), 2 * sc(ROW_H), "the wheel targeted two smooth-scrolled rows");
-            with(|s| s.scroll_t0 = s.scroll_t0.map(|t| t - Duration::from_millis(400)));
-            SendMessageW(wnd, WM_TIMER, T_SCROLL as usize, 0);
+            for _ in 0..150 {
+                SendMessageW(wnd, WM_TIMER, T_WHEEL as usize, 0);
+                if with(|s| s.scroll) == 2 * sc(ROW_H) { break; }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             assert_eq!(with(|s| s.scroll), 2 * sc(ROW_H), "the smooth wheel glide settled on two rows");
             let r = row(6);
             assert_eq!(at_scrolled((r.left + r.right) / 2, (r.top + r.bottom) / 2, MAX_ROWS, with(|s| s.scroll)), 6);

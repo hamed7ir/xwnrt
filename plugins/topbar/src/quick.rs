@@ -14,10 +14,12 @@ use windows_sys::{
 // -1: no such radio, 0 off, 1 on, -2 not read yet
 static BT: AtomicI8 = AtomicI8::new(-2);
 static AIR: AtomicI8 = AtomicI8::new(-2);
+static WIFI_RADIO: AtomicI8 = AtomicI8::new(-2);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static ACC: AtomicI8 = AtomicI8::new(-2);
 static ECO: AtomicI8 = AtomicI8::new(-2);
 static NIGHT: AtomicI8 = AtomicI8::new(-2);
+static WIFI_TOGGLE_BUSY: AtomicBool = AtomicBool::new(false);
 
 fn radios() -> Vec<Radio> {
     // the worker threads run WinRT calls: without COM on the thread they fail at once and no radio is ever found
@@ -37,6 +39,10 @@ pub fn refresh() {
         let bt: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::Bluetooth)).collect();
         BT.store(if bt.is_empty() { -1 } else { bt.iter().any(|r| on(r)) as i8 }, Relaxed);
         AIR.store(if rs.is_empty() { -1 } else { rs.iter().all(|r| !on(r)) as i8 }, Relaxed);
+        let wf: Vec<_> = rs.iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)).collect();
+        if !WIFI_TOGGLE_BUSY.load(Relaxed) {
+            WIFI_RADIO.store(if wf.is_empty() { -1 } else { wf.iter().any(|r| on(r)) as i8 }, Relaxed);
+        }
         read_hotspot();
         read_media();
         ACC.store(accessibility_state() as i8, Relaxed);
@@ -48,6 +54,14 @@ pub fn refresh() {
 
 pub fn bluetooth() -> Option<bool> {
     match BT.load(Relaxed) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+pub fn wifi() -> Option<bool> {
+    match WIFI_RADIO.load(Relaxed) {
         0 => Some(false),
         1 => Some(true),
         _ => None,
@@ -85,6 +99,8 @@ pub fn set(air: bool, on: bool) {
 /// Switches Wi-Fi through Windows' radio manager, like Settings does: the WLAN API alone cannot turn on a radio that airplane
 /// mode or Settings switched off ("Wi-Fi is locked"). `fallback` runs when there is no Wi-Fi radio to ask or it refuses.
 pub fn set_wifi(on: bool, fallback: impl FnOnce() + Send + 'static) {
+    WIFI_RADIO.store(on as i8, Relaxed); // optimistic: switch thumb follows the click at once
+    WIFI_TOGGLE_BUSY.store(true, Relaxed);
     std::thread::spawn(move || {
         let state = if on { RadioState::On } else { RadioState::Off };
         let done = radios().iter().filter(|r| r.Kind().is_ok_and(|k| k == RadioKind::WiFi)).fold(None, |acc: Option<bool>, r| {
@@ -94,6 +110,7 @@ pub fn set_wifi(on: bool, fallback: impl FnOnce() + Send + 'static) {
         if done != Some(true) {
             fallback();
         }
+        WIFI_TOGGLE_BUSY.store(false, Relaxed);
         refresh();
     });
 }

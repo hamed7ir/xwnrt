@@ -17,6 +17,14 @@ const PANE_W: i32 = draw::PANE_W;
 const CLS: &str = "winrust_charms_action";
 const T_ANIM: usize = 1;
 const T_TICK: usize = 2;
+const T_SCROLL: usize = 3;
+const T_WHEEL: usize = 4;
+const SCROLL_DUR_MS: u32 = 170;
+
+thread_local! {
+    static WHEEL_FRAC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static WHEEL_ANIM: std::cell::RefCell<Option<(f32, Instant)>> = const { std::cell::RefCell::new(None) };
+}
 
 /// What can be clicked.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -48,6 +56,9 @@ struct State {
     hot: Hit,
     hits: Vec<(RECT, Hit)>,
     scroll: i32,
+    scroll_target: i32,
+    scroll_from: i32,
+    scroll_t0: Option<Instant>,
     content_h: i32,
     down: Option<Down>,
 }
@@ -56,7 +67,7 @@ thread_local! {
     static S: RefCell<State> = RefCell::new(State {
         wnd: 0, open: false, t0: None, opening: false, own: false,
         rest: RECT { left: 0, top: 0, right: 0, bottom: 0 }, fade: 0, hot: Hit::None,
-        hits: Vec::new(), scroll: 0, content_h: 0, down: None,
+        hits: Vec::new(), scroll: 0, scroll_target: 0, scroll_from: 0, scroll_t0: None, content_h: 0, down: None,
     });
 }
 
@@ -75,6 +86,13 @@ pub(super) unsafe fn owns(target: HWND) -> bool {
 
 pub fn is_open() -> bool {
     with(|s| s.open)
+}
+
+/// Visible open pane window handle for `wheelrouter` (0 when closed/closing/destroyed).
+pub(crate) fn router_wnd() -> isize {
+    if !is_open() { return 0; }
+    let w = with(|s| s.wnd as HWND);
+    if !w.is_null() && unsafe { IsWindow(w) } != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsWindowVisible(w) } != 0 { w as isize } else { 0 }
 }
 
 /// The notifications by app: (app, its notes), apps in the order of their newest note.
@@ -114,13 +132,51 @@ fn scroll_to(h: HWND, value: i32) {
     let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     unsafe { GetClientRect(h, &mut client) };
     let value = with(|s| bounded_scroll(value, s.content_h, client.bottom));
-    if with(|s| std::mem::replace(&mut s.scroll, value)) != value {
+    let changed = with(|s| {
+        s.scroll_target = value;
+        s.scroll_from = value;
+        s.scroll_t0 = None;
+        std::mem::replace(&mut s.scroll, value) != value
+    });
+    unsafe { KillTimer(h, T_SCROLL) };
+    stop_wheel_chase(h);
+    if changed {
         unsafe { InvalidateRect(h, null(), 0) };
     }
 }
 
-fn scroll_by(h: HWND, delta: i32) {
+fn scroll_drag_by(h: HWND, delta: i32) {
     scroll_to(h, with(|s| s.scroll).saturating_add(delta));
+}
+
+fn scroll_by(h: HWND, delta: i32) {
+    let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    unsafe { GetClientRect(h, &mut client) };
+    let base = with(|s| s.scroll_target);
+    let to = with(|s| bounded_scroll(base.saturating_add(delta), s.content_h, client.bottom));
+    if style::reduce_motion() {
+        scroll_to(h, to);
+        return;
+    }
+    let cur = with(|s| s.scroll) as f32;
+    WHEEL_ANIM.with(|w| {
+        let mut b = w.borrow_mut();
+        let pos = match *b { Some((pos, _)) => pos, None => cur };
+        *b = Some((pos, Instant::now()));
+    });
+    with(|s| {
+        s.scroll_target = to;
+        s.scroll_t0 = None;
+    });
+    unsafe {
+        SetTimer(h, T_WHEEL, 16, None);
+        InvalidateRect(h, null(), 0);
+    }
+}
+
+fn stop_wheel_chase(h: HWND) {
+    WHEEL_ANIM.with(|w| *w.borrow_mut() = None);
+    unsafe { KillTimer(h, T_WHEEL); }
 }
 
 fn touch_input() -> bool {
@@ -154,6 +210,7 @@ pub unsafe fn open() {
     draw::focus(wnd);
     SetTimer(wnd, T_ANIM, 15, None);
     SetTimer(wnd, T_TICK, 1000, None);
+    crate::wheelrouter::refresh();
 }
 
 pub unsafe fn close() {
@@ -164,7 +221,10 @@ pub unsafe fn close() {
     with(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
     cancel_down(wnd as HWND);
     KillTimer(wnd as HWND, T_TICK);
+    KillTimer(wnd as HWND, T_SCROLL);
+    stop_wheel_chase(wnd as HWND);
     SetTimer(wnd as HWND, T_ANIM, 15, None);
+    crate::wheelrouter::refresh();
 }
 
 unsafe fn step() {
@@ -203,6 +263,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
         with(|s| {
             s.content_h = content_h;
             s.scroll = bounded_scroll(s.scroll, content_h, ht);
+            s.scroll_target = bounded_scroll(s.scroll_target, content_h, ht);
         });
         let scroll = with(|s| s.scroll);
         let max = max_scroll(content_h, ht);
@@ -288,6 +349,59 @@ unsafe fn click(h: HWND, hit: Hit) {
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     match m {
+        WM_TIMER if wp == T_WHEEL => {
+            let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            GetClientRect(h, &mut client);
+            let target = with(|s| bounded_scroll(s.scroll_target, s.content_h, client.bottom));
+            let mut finished = false;
+            let next = WHEEL_ANIM.with(|w| {
+                let mut b = w.borrow_mut();
+                match *b {
+                    Some((pos, last)) => {
+                        let dt = (last.elapsed().as_secs_f32() * 1000.0).clamp(1.0, 64.0);
+                        let n = winrust_common::scroll::chase_step(pos, target as f32, dt, winrust_common::scroll::WHEEL_CHASE_TAU_MS);
+                        if (n - target as f32).abs() < 0.01 {
+                            finished = true;
+                            *b = None;
+                            target as f32
+                        } else {
+                            *b = Some((n, Instant::now()));
+                            n
+                        }
+                    }
+                    None => {
+                        finished = true;
+                        target as f32
+                    }
+                }
+            });
+            with(|s| {
+                s.scroll = next.round() as i32;
+                s.scroll_from = s.scroll;
+            });
+            if finished {
+                KillTimer(h, T_WHEEL);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_TIMER if wp == T_SCROLL => {
+            let done = with(|s| {
+                let Some(t0) = s.scroll_t0 else {
+                    s.scroll_target = s.scroll;
+                    return true;
+                };
+                let (v, moving) = draw::smooth_scroll_value(s.scroll_from, s.scroll_target, t0.elapsed().as_millis() as u32, SCROLL_DUR_MS);
+                s.scroll = v;
+                !moving
+            });
+            if done {
+                KillTimer(h, T_SCROLL);
+                with(|s| s.scroll_t0 = None);
+            }
+            InvalidateRect(h, null(), 0);
+            0
+        }
         WM_TIMER if wp == T_ANIM => {
             step();
             0
@@ -322,7 +436,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 Some((d.dragging, delta))
             });
             if let Some((true, delta)) = drag {
-                scroll_by(h, delta);
+                scroll_drag_by(h, delta);
                 return 0;
             }
             let hit = hit_at(x, y);
@@ -359,8 +473,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_MOUSEWHEEL => {
-            let delta = (wp >> 16) as u16 as i16 as i32;
-            scroll_by(h, -delta / 120 * 3 * sc(52));
+            let delta = winrust_common::scroll::wheel_delta(wp);
+            let mut frac = WHEEL_FRAC.get();
+            let whole = winrust_common::scroll::wheel_scroll_px(&mut frac, delta, (3 * sc(52)) as f32);
+            WHEEL_FRAC.set(frac);
+            if whole != 0 {
+                scroll_by(h, whole);
+            }
             0
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
@@ -461,6 +580,9 @@ mod tests {
             with(|s| {
                 (s.wnd, s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.hot) = (wnd as isize, true, None, false, false, rest, 255, Hit::None);
                 (s.scroll, s.content_h, s.down) = (0, 0, None);
+                s.scroll_target = 0;
+                s.scroll_from = 0;
+                s.scroll_t0 = None;
                 s.hits.clear();
             });
             let mut actual = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -478,6 +600,11 @@ mod tests {
 
             // Mouse wheel: actual WM_MOUSEWHEEL scrolls three rows and changes both paint and hit testing.
             SendMessageW(wnd, WM_MOUSEWHEEL, ((120i32 * -1) as u16 as usize) << 16, 0);
+            for _ in 0..150 {
+                SendMessageW(wnd, WM_TIMER, T_WHEEL, 0);
+                if with(|s| (s.scroll as f32 - (3 * sc(52)).min(max) as f32).abs() < 0.5) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
             let wheel_scroll = with(|s| s.scroll);
             assert_eq!(wheel_scroll, (3 * sc(52)).min(max), "wheel did not scroll three rows");
             let (scrolled, _, _) = render(wnd);
@@ -563,5 +690,33 @@ mod tests {
         assert_eq!(released_hit(down(true), Hit::Open(7)), Hit::None);
         assert_eq!(released_hit(down(false), Hit::Dismiss(7)), Hit::None, "a changed row is not a click");
         assert_eq!(released_hit(down(false), Hit::None), Hit::None);
+    }
+
+    #[test]
+    fn tiny_touchpad_wheel_ticks_accumulate_into_real_scroll_target() {
+        unsafe {
+            let wnd = draw::new_window(CLS, false);
+            assert!(!wnd.is_null());
+            with(|s| {
+                s.wnd = wnd as isize;
+                s.open = true;
+                s.content_h = 5000;
+                s.scroll = 0;
+                s.scroll_target = 0;
+            });
+            // 8 tiny deltas of -15 (sum = -120 = 1 notch): previously -15/120 = 0 -> 0 px per tick!
+            for _ in 0..8 {
+                SendMessageW(wnd, WM_MOUSEWHEEL, ((-15i32) as u16 as usize) << 16, 0);
+            }
+            let target = with(|s| s.scroll_target);
+            assert_eq!(target, (3 * sc(52)).min(bounded_scroll(5000, with(|s| s.content_h), {
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(wnd, &mut r);
+                r.bottom
+            })), "tiny touchpad wheel ticks accumulate to one full notch instead of truncating to zero");
+            close();
+            DestroyWindow(wnd);
+            with(|s| { s.wnd = 0; s.open = false; s.scroll = 0; s.scroll_target = 0; });
+        }
     }
 }

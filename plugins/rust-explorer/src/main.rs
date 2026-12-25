@@ -21,7 +21,7 @@
 #![windows_subsystem = "windows"]
 use std::{cell::RefCell, env, fs, os::windows::fs::MetadataExt, path::{Path, PathBuf}, ptr, sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 use winrust_common::{t, tf};
-use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
+use windows_sys::Win32::{Foundation::*, Graphics::Gdi::{ClientToScreen, GetStockObject, InvalidateRect, ScreenToClient}, System::LibraryLoader::GetModuleHandleW, UI::{Controls::*, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::{GetCapture, GetKeyState, IsWindowEnabled, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT}, Shell::*, WindowsAndMessaging::*}};
 
 mod zipx; // our own ZIP engine (deflate, inflate, container)
 mod jobs; // our own copier, ZIP packer, ZIP/7z unpacker (background, progress in the status line)
@@ -33,6 +33,7 @@ mod native_menu; // winrust-rt: those menus on Explorer's native desktop too
 mod newmenu; // winrust-rt: the "New" submenu: the file types registered with ShellNew
 mod preview; // the picture next to the pointer over pictures and videos
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
+mod touchpan; // touch pan, fling, tap and long-press for the file list and left nav
 mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
 
@@ -230,6 +231,7 @@ static SORT_ASC: AtomicBool = AtomicBool::new(true);
 static SHOW_HIDDEN: AtomicBool = AtomicBool::new(false); // Ctrl+H
 static NAV: AtomicBool = AtomicBool::new(false); // loading from the back / forward trail: do not record it again
 const WM_NAV: u32 = WM_APP + 3; // wp: 1 back, 2 forward, 3 properties, 4 up (sent from the message loop for Alt+key)
+const WM_TOUCH_MENU: u32 = crate::touchpan::WM_TOUCH_MENU; // touch-and-hold on a list: wp = list HWND, lp = screen pt
 const WM_DESKCHANGED: u32 = WM_APP + 9; // something appeared or vanished on the desktop (or, winrust-rt, in a window's folder)
 thread_local! { static CHANGE_SINCE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; } // when the first not yet shown change came
 /// The desktop follows its folders without F5 (#286).
@@ -937,10 +939,17 @@ fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
 
 fn put(h: HWND, msg: u32, wp: usize, lp: isize) -> isize { unsafe { SendMessageW(h, msg, wp, lp) } }
 
+thread_local! {
+    static TOUCH_MENU_PT: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+}
+
 /// Where a menu opens: at the pointer, or under the focused row when the keyboard asked for it (the menu key, Shift+F10;
-/// the menu then lights its first row and underlines the access keys).
+/// the menu then lights its first row and underlines the access keys). A touch-hold override places it at the finger.
 pub(crate) fn menu_at() -> winrust_common::menu::At {
     use winrust_common::menu::{self as wm, At};
+    if let Some((x, y)) = TOUCH_MENU_PT.take() {
+        return At::Point(x, y);
+    }
     if !wm::from_keyboard() { return At::Cursor; }
     unsafe {
         let list = ST.with_borrow(|st| st.list);
@@ -2548,12 +2557,86 @@ unsafe fn delete_word(h: HWND) {
     }
 }
 
+const EM_CANPASTE_LOCAL: u32 = 0x044D; // EM_CANPASTE (not exported by windows-sys 0.61)
+
+/// Pure enablement flags for WinRust's edit context menu: [Undo, Cut, Copy, Paste, Delete, Select all].
+fn edit_menu_enabled(can_undo: bool, can_paste: bool, sel_chars: usize, text_len: i32) -> [bool; 6] {
+    [can_undo, sel_chars > 0, sel_chars > 0, can_paste, sel_chars > 0, text_len > 0]
+}
+
+/// WinRust's own context menu for the rename edit box and address bar (Windows' default edit menu bypassed).
+unsafe fn show_edit_menu(edit: HWND, at: winrust_common::menu::At) {
+    unsafe {
+        let (mut s0, mut s1) = (0u32, 0u32);
+        SendMessageW(edit, EM_GETSEL, &mut s0 as *mut u32 as usize, &mut s1 as *mut u32 as isize);
+        let sel_chars = (s1 as i64 - s0 as i64).unsigned_abs() as usize;
+        let text_len = SendMessageW(edit, WM_GETTEXTLENGTH, 0, 0) as i32;
+        let can_undo = SendMessageW(edit, EM_CANUNDO, 0, 0) != 0;
+        let can_paste = SendMessageW(edit, EM_CANPASTE_LOCAL, 0, 0) != 0;
+        let en = edit_menu_enabled(can_undo, can_paste, sel_chars, text_len);
+        let mut m = winrust_common::menu::Menu::new();
+        m.item(1, "\u{E7A7}", t!("Отменить", "Undo")).disabled(!en[0]);
+        m.sep();
+        m.item(2, "\u{E8C6}", t!("Вырезать", "Cut")).disabled(!en[1]);
+        m.item(3, "\u{E8C8}", t!("Копировать", "Copy")).disabled(!en[2]);
+        m.item(4, "\u{E77F}", t!("Вставить", "Paste")).disabled(!en[3]);
+        m.item(5, "\u{E74D}", t!("Удалить", "Delete")).disabled(!en[4]);
+        m.sep();
+        m.item(6, "", t!("Выделить всё", "Select all")).disabled(!en[5]);
+        match winrust_common::menu::popup(edit, m, at) {
+            winrust_common::menu::Pick::Item(1) => { SendMessageW(edit, WM_UNDO, 0, 0); }
+            winrust_common::menu::Pick::Item(2) => { SendMessageW(edit, WM_CUT, 0, 0); }
+            winrust_common::menu::Pick::Item(3) => { SendMessageW(edit, WM_COPY, 0, 0); }
+            winrust_common::menu::Pick::Item(4) => { SendMessageW(edit, WM_PASTE, 0, 0); }
+            winrust_common::menu::Pick::Item(5) => { SendMessageW(edit, WM_CLEAR, 0, 0); }
+            winrust_common::menu::Pick::Item(6) => { SendMessageW(edit, EM_SETSEL, 0, -1); }
+            _ => {}
+        }
+    }
+}
+
+/// Shared right-click / Menu key hook for edit controls; returns Some(0) when handled.
+unsafe fn edit_menu_message(h: HWND, m: u32, lp: LPARAM) -> Option<LRESULT> {
+    unsafe {
+        match m {
+            WM_RBUTTONDOWN => Some(0),
+            WM_RBUTTONUP => {
+                let mut pt = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+                ClientToScreen(h, &mut pt);
+                show_edit_menu(h, winrust_common::menu::At::Point(pt.x, pt.y));
+                Some(0)
+            }
+            WM_CONTEXTMENU => {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32);
+                let at = if lp as isize == -1 || (x == -1 && y == -1) { winrust_common::menu::At::Cursor } else { winrust_common::menu::At::Point(x, y) };
+                show_edit_menu(h, at);
+                Some(0)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod edit_menu_tests {
+    use super::edit_menu_enabled;
+
+    #[test]
+    fn edit_menu_enablement_tracks_undo_paste_selection_and_length() {
+        assert_eq!(edit_menu_enabled(false, false, 0, 0), [false, false, false, false, false, false]);
+        assert_eq!(edit_menu_enabled(true, true, 3, 10), [true, true, true, true, true, true]);
+        assert_eq!(edit_menu_enabled(true, true, 0, 10), [true, false, false, true, false, true]);
+        assert_eq!(edit_menu_enabled(false, false, 0, 10), [false, false, false, false, false, true]);
+    }
+}
+
 /// Rename box subclass: editing keys stay in the box; only Ctrl+Backspace is otherwise ours.
 unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if m == WM_SETFOCUS { winrust_common::touch::field_focus(); }
         if m == WM_GETDLGCODE { return (DLGC_WANTALLKEYS | DLGC_WANTARROWS | DLGC_WANTCHARS) as isize; }
         if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
+        if let Some(r) = edit_menu_message(h, m, lp) { return r; }
         CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(LABEL_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp)
     }
 }
@@ -2567,7 +2650,19 @@ unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
             return 0; // WM_CHAR swallowed so there is no beep
         }
         if m == WM_CHAR && wp == 0x7F { delete_word(h); return 0; }
+        if let Some(r) = edit_menu_message(h, m, lp) { return r; }
         CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_OLD.load(std::sync::atomic::Ordering::Relaxed)), h, m, wp, lp)
+    }
+}
+
+/// Shared right-click / touch-hold menu body for the file list and the desktop icon list (`NM_RCLICK` and `WM_TOUCH_MENU`).
+fn list_rclick_menu(h: HWND) {
+    let (_, dir, paths) = selected();
+    // winrust-rt: the Recycle Bin icon (no file: `selected` leaves it out) has its own small menu
+    let on_bin = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN) });
+    let on_pc = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == PC_ROW) });
+    unsafe {
+        if on_bin { ctx::bin_menu(h); } else if on_pc { ctx::pc_menu(h); } else if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
     }
 }
 
@@ -2601,6 +2696,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let il = SHGetFileInfoW(w("C:\\").as_ptr(), 0, &mut fi, size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_SMALLICON);
                 put(list, LVM_SETIMAGELIST, LVSIL_SMALL as usize, il as isize);
                 if desk() {
+                    ui::attach_desk_touch(list); // desktop LVS_ICON list has no list_sub: give it touch pan / tap / hold without changing its theme
                     apply_icon_size(list);
                     // transparent background (the desktop paints it) and shadowed labels, readable on light wallpapers too
                     let ex = LVS_EX_TRANSPARENTBKGND | 0x0080_0000; // LVS_EX_TRANSPARENTSHADOWTEXT
@@ -2877,11 +2973,7 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         PostMessageW(h, WM_NAV, 4, 0);
                     }
                     NM_RCLICK if nm.hwndFrom == list => {
-                        let (_, dir, paths) = selected();
-                        // winrust-rt: the Recycle Bin icon (no file: `selected` leaves it out) has its own small menu
-                        let on_bin = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == BIN) });
-                        let on_pc = paths.is_empty() && desk() && ST.with_borrow(|st| { let i = put(st.list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize); usize::try_from(i).ok().and_then(|i| st.rows.get(i)).is_some_and(|r| r.name == PC_ROW) });
-                        if on_bin { ctx::bin_menu(h); } else if on_pc { ctx::pc_menu(h); } else if !paths.is_empty() { ctx::item_menu(h, &dir, &paths); } else { ctx::bg_menu(h); }
+                        list_rclick_menu(h);
                         return 1; // else WM_CONTEXTMENU opens a second menu (#262)
                     }
                     LVN_COLUMNCLICK => {
@@ -3009,6 +3101,23 @@ unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             }
             WM_SETFOCUS => { SetFocus(ST.with_borrow(|st| st.list)); 0 }
             WM_APP => { reload(h); 0 }
+            WM_TOUCH_MENU => {
+                // touchpan already hit-tested and selected (or, for empty space, deselected) under the finger and the
+                // finger has lifted with capture released; open the item / desktop / folder menu at the screen point.
+                let sx = (lp & 0xffff) as i16 as i32;
+                let sy = ((lp >> 16) & 0xffff) as i16 as i32;
+                if h.is_null() || IsWindow(h) == 0 {
+                    touchpan::trace_line("WM_TOUCH_MENU ignored: owner window gone");
+                    return 0;
+                }
+                touchpan::trace_line(&format!("WM_TOUCH_MENU received on {:?} wp_list={:?} at ({},{}) desk={}", h, wp as HWND, sx, sy, desk()));
+                winrust_common::menu::note_touch_open();
+                TOUCH_MENU_PT.set(Some((sx, sy)));
+                list_rclick_menu(h);
+                TOUCH_MENU_PT.set(None);
+                touchpan::trace_line("WM_TOUCH_MENU menu closed");
+                0
+            }
             WM_RENAME => { rename_row(h, wp, &Box::from_raw(lp as *mut String)); reload(h); 0 }
             WM_SELECT => { select_row(&Box::from_raw(wp as *mut String)); 0 }
             shellwin::WM_SHELL_SELECT => { shell_select(h as isize, *Box::from_raw(lp as *mut PathBuf)); 0 }

@@ -35,6 +35,7 @@ const CLS: &str = "winrust_charms_bar";
 const CARD_CLS: &str = "winrust_charms_clock";
 const T_ANIM: usize = 1;
 const T_CLOCK: usize = 2;
+const T_CARD_CLOSE: usize = 3;
 const WHITE: u32 = 0x00FF_FFFF;
 
 #[derive(Clone, Copy)]
@@ -184,7 +185,26 @@ pub unsafe fn register(hi: HINSTANCE) {
 }
 
 pub fn is_open() -> bool {
-    st().open
+    let s = st();
+    s.open && s.bar != 0 && unsafe { IsWindow(s.bar as HWND) } != 0
+}
+
+/// True when either the bar or the clock card window is still visible on screen (e.g. a stranded card after a half-close).
+pub(super) fn any_visible() -> bool {
+    let s = st();
+    unsafe {
+        [s.bar, s.card].into_iter().any(|w| w != 0 && IsWindow(w as HWND) != 0 && IsWindowVisible(w as HWND) != 0)
+    }
+}
+
+/// Pure rule for reusing an existing window handle: only a non-zero, currently live HWND may be reused.
+fn slot_reusable(slot: isize, alive: bool) -> bool {
+    slot != 0 && alive
+}
+
+/// Pure rule for whether `close()` should slide on the bar timer or hide both windows right now.
+fn close_slide_plan(open: bool, bar_alive: bool, reduce: bool) -> bool {
+    open && bar_alive && !reduce
 }
 
 pub(crate) fn ms_to_next_minute() -> u32 {
@@ -202,8 +222,14 @@ pub unsafe fn open() {
     let rest = rc(mon.right - w, mon.top, mon.right, mon.bottom);
     let card_rest = rc(mon.left + sc(48), mon.bottom - sc(52) - sc(CARD_H), mon.left + sc(48) + sc(CARD_W), mon.bottom - sc(52));
     let mut s = st();
-    if s.bar == 0 {
+    // Validate bar and card handles independently: reusing a dead non-zero `s.bar` skipped creation and `SetTimer` on it
+    // failed, leaving the bar off-screen forever while the still-live clock card was shown alone.
+    let bar_ok = s.bar != 0 && IsWindow(s.bar as HWND) != 0;
+    if !slot_reusable(s.bar, bar_ok) {
         s.bar = draw::new_window(CLS, true) as isize;
+    }
+    let card_ok = s.card != 0 && IsWindow(s.card as HWND) != 0;
+    if !slot_reusable(s.card, card_ok) {
         s.card = draw::new_window(CARD_CLS, false) as isize;
     }
     let (bar, card) = (s.bar as HWND, s.card as HWND);
@@ -221,39 +247,65 @@ pub unsafe fn open() {
     ShowWindow(card, SW_SHOWNOACTIVATE);
     ShowWindow(bar, SW_SHOWNOACTIVATE);
     draw::focus(bar);
+    KillTimer(card, T_CARD_CLOSE);
     if !reduce {
-        SetTimer(bar, T_ANIM, 15, None);
+        if SetTimer(bar, T_ANIM, 15, None) == 0 {
+            // No animation timer: snap the bar to its resting position so it never stays off the right edge.
+            set(|st| { st.t0 = None; st.opening = false; st.fade = 255; });
+            draw::set_fade(bar, 255);
+            draw::set_fade(card, 255);
+            SetWindowPos(bar, std::ptr::null_mut(), rest.left, rest.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     // Minute update timer runs ONLY while the clock card is visible.
     SetTimer(card, T_CLOCK, ms_to_next_minute(), None);
+    winrust_common::trace::log("switcher", &format!("charms bar open bar=0x{:x} card=0x{:x} t0_set={}", bar as isize, card as isize, st().t0.is_some()));
 }
 
 pub unsafe fn close() {
     let s = st();
-    if !s.open {
-        return;
+    let bar = s.bar as HWND;
+    let card = s.card as HWND;
+    let bar_alive = s.bar != 0 && IsWindow(bar) != 0;
+    let card_alive = s.card != 0 && IsWindow(card) != 0;
+    let card_visible = card_alive && IsWindowVisible(card) != 0;
+    let bar_visible = bar_alive && IsWindowVisible(bar) != 0;
+    if !s.open && !card_visible && !bar_visible {
+        return; // already closed and nothing left on screen
     }
-    KillTimer(s.card as HWND, T_CLOCK);
-    let reduce = style::reduce_motion();
+    if card_alive { KillTimer(card, T_CLOCK); }
+    let slide = close_slide_plan(s.open, bar_alive, style::reduce_motion());
     set(|s| {
         s.open = false;
-        s.t0 = if reduce { None } else { Some(Instant::now()) };
+        s.t0 = if slide { Some(Instant::now()) } else { None };
         s.opening = false;
+        s.hot = -1;
     });
-    if reduce {
-        ShowWindow(s.bar as HWND, SW_HIDE);
-        ShowWindow(s.card as HWND, SW_HIDE);
-    } else {
-        SetTimer(s.bar as HWND, T_ANIM, 15, None);
+    if slide {
+        // Failsafe timer directly on the card: even if the bar's timer stops, the clock card still hides after the slide.
+        if card_alive { SetTimer(card, T_CARD_CLOSE, draw::SLIDE_MS as u32 + 250, None); }
+        if SetTimer(bar, T_ANIM, 15, None) != 0 {
+            winrust_common::trace::log("switcher", "charms bar close: slide started");
+            return;
+        }
     }
+    // Immediate hide: reduce motion, dead bar, failed SetTimer, or cleaning up a stranded card from an earlier close.
+    if bar_alive { KillTimer(bar, T_ANIM); ShowWindow(bar, SW_HIDE); }
+    if card_alive { KillTimer(card, T_CARD_CLOSE); ShowWindow(card, SW_HIDE); }
+    winrust_common::trace::log("switcher", "charms bar close: immediate hide");
 }
 
 /// One frame of the slide (and the card's fade).
 unsafe fn step() {
     let s = st();
     let (bar, card) = (s.bar as HWND, s.card as HWND);
+    if bar.is_null() || IsWindow(bar) == 0 {
+        if !card.is_null() && IsWindow(card) != 0 { ShowWindow(card, SW_HIDE); KillTimer(card, T_CARD_CLOSE); }
+        set(|st| { st.open = false; st.t0 = None; st.opening = false; st.bar = 0; });
+        return;
+    }
     let w = s.rest.right - s.rest.left;
-    let Some(t0) = s.t0 else { return };
+    let Some(t0) = s.t0 else { KillTimer(bar, T_ANIM); return };
     let (from, to) = if s.opening { (w, 0) } else { (0, w) };
     let (off, fade, moving) = draw::slide(t0, from, to, s.opening);
     SetWindowPos(bar, std::ptr::null_mut(), s.rest.left + off, s.rest.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
@@ -401,6 +453,24 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             step();
             0
         }
+        WM_CLOSE => {
+            // Never let DefWindowProc destroy the bar window silently: close() also takes the clock card down.
+            close();
+            0
+        }
+        WM_NCDESTROY => {
+            if h as isize == st().bar {
+                let card = st().card as HWND;
+                set(|s| { s.bar = 0; s.open = false; s.t0 = None; s.opening = false; s.hot = -1; });
+                if card as isize != 0 && IsWindow(card) != 0 {
+                    KillTimer(card, T_CLOCK);
+                    KillTimer(card, T_CARD_CLOSE);
+                    ShowWindow(card, SW_HIDE);
+                }
+                winrust_common::trace::log("switcher", "charms bar window destroyed: state reset, clock card hidden");
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
@@ -429,7 +499,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             0
         }
         WM_LBUTTONUP => {
-            act(item_at(x, y, height()));
+            if st().open { act(item_at(x, y, height())); } // ignore clicks on a bar that is already closing
             0
         }
         WM_KEYDOWN => {
@@ -442,7 +512,7 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
                 set(|s| s.hot = n);
                 InvalidateRect(h, null(), 0);
             } else if k == VK_RETURN && hot >= 0 {
-                act(hot);
+                if st().open { act(hot); }
             }
             0
         }
@@ -457,6 +527,21 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
         return 0;
     }
     match m {
+        WM_TIMER if wp == T_CARD_CLOSE => {
+            KillTimer(h, T_CARD_CLOSE);
+            if !st().open {
+                ShowWindow(h, SW_HIDE);
+            }
+            0
+        }
+        WM_CLOSE => {
+            close();
+            0
+        }
+        WM_NCDESTROY => {
+            if h as isize == st().card { set(|s| s.card = 0); }
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_TIMER if wp == T_CLOCK => {
             if !st().clock_aligned {
                 KillTimer(h, T_CLOCK);
@@ -487,6 +572,17 @@ unsafe extern "system" fn card_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> 
 mod tests {
     use super::*;
     use std::{ffi::c_void, path::PathBuf};
+
+    #[test]
+    fn dead_bar_handles_are_never_reused_and_never_strand_the_clock_card() {
+        assert!(slot_reusable(0x1234, true));
+        assert!(!slot_reusable(0x1234, false), "non-zero but dead HWND must be recreated");
+        assert!(!slot_reusable(0, true));
+        assert!(close_slide_plan(true, true, false), "live open bar animates closed");
+        assert!(!close_slide_plan(true, false, false), "dead bar never relies on its timer to hide the card");
+        assert!(!close_slide_plan(false, true, false), "already-closed bar never restarts a slide");
+        assert!(!close_slide_plan(true, true, true), "reduce motion hides immediately");
+    }
 
     #[test]
     fn the_five_charms_stack_in_the_middle() {

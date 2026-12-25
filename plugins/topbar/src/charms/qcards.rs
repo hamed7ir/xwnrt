@@ -1,4 +1,4 @@
-//! Small floating Windows 8.1 glass cards anchored above the Settings quick-grid icons:
+//! Small floating Windows 8.1 glass cards positioned beside (left of) the Settings pane, level with their button:
 //! - Volume and Screen (brightness): a compact vertical slider card with glyph on top, thin light divider, translucent
 //!   light track, accent lower fill and a white square thumb (mouse + touch drag with pointer capture, live value label).
 //! - Power: a compact glass list with `Sleep`, `Shut down`, `Restart` reusing the shell's existing power code at runtime.
@@ -72,19 +72,20 @@ pub(crate) fn card_logical_size(mode: CardMode) -> (i32, i32) {
     }
 }
 
-/// Pure screen-coordinate window rect for the card: horizontally centered on the icon (clamped inside the pane), bottom
-/// sitting just above the icon cell so the card floats directly above it. Pure math, no Win32.
-pub(crate) fn card_window_rect(mode: CardMode, scale: f32, icon_center_x: i32, icon_top_y: i32, pane: RECT) -> RECT {
+/// Pure screen-coordinate window rect for the card: floats to the LEFT of the Settings pane (classic 8.1 flyout position,
+/// so it never draws above/on top of its own button or covers pane rows), vertically centred near `anchor` (the button's
+/// screen rect). If there is no room to the left of the pane it falls back to the right side. Pure math, no Win32.
+pub(crate) fn card_window_rect(mode: CardMode, scale: f32, anchor: RECT, pane: RECT) -> RECT {
     let l = |v: i32| (v as f32 * scale).round() as i32;
     let (wl, hl) = card_logical_size(mode);
     let (w, h) = (l(wl), l(hl));
-    let min_l = pane.left + l(6);
-    let max_l = (pane.right - w - l(6)).max(min_l);
-    let left = (icon_center_x - w / 2).clamp(min_l, max_l);
+    let gap = l(12);
+    let left_left = pane.left - w - gap;
+    let left = if left_left >= 0 { left_left } else { pane.right + gap };
+    let acy = (anchor.top + anchor.bottom) / 2;
     let min_top = pane.top + l(8);
-    let ideal_top = icon_top_y - h - l(10);
     let max_top = (pane.bottom - h - l(8)).max(min_top);
-    let top = ideal_top.min(max_top).max(min_top);
+    let top = (acy - h / 2).clamp(min_top, max_top);
     rc(left, top, left + w, top + h)
 }
 
@@ -299,28 +300,24 @@ unsafe fn paint_window(h: HWND, wdc: HDC) {
 }
 
 /// Runtime-only live volume/brightness endpoint write from a real pointer drag. Never called from tests.
-unsafe fn apply_live_drag(pct: i32, force: bool) {
+unsafe fn apply_live_drag(h: HWND, pct: i32) {
     let mode = with(|q| q.mode);
     match mode {
         CardMode::Volume => {
             with(|q| q.pct = pct);
-            crate::status::set_volume(pct);
+            crate::status::set_volume_live(pct); // no synchronous COM read-back per mouse move
         }
         CardMode::Brightness => {
             with(|q| q.pct = pct);
-            let send = force || with(|q| q.last_bright.map_or(true, |(_, t)| t.elapsed().as_millis() >= 90));
-            if send {
-                with(|q| {
-                    q.last_bright = Some((pct, Instant::now()));
-                    q.bright_dirty = None;
-                });
-                crate::fly::charm_brightness_set(pct);
-            } else {
-                with(|q| q.bright_dirty = Some(pct));
-            }
+            with(|q| {
+                q.last_bright = Some((pct, Instant::now()));
+                q.bright_dirty = None; // fly's single-worker mailbox coalesces to the latest value without dropping it
+            });
+            crate::fly::charm_brightness_set(pct);
         }
         CardMode::Power => {}
     }
+    InvalidateRect(h, null(), 0); // knob and % label repaint immediately on every pointer move
 }
 
 unsafe fn flush_bright_dirty() {
@@ -349,8 +346,7 @@ pub(crate) unsafe fn toggle_for(mode: CardMode, anchor_cell_screen: RECT, owner:
     let mut pr = rc(0, 0, 0, 0);
     GetWindowRect(owner, &mut pr);
     let scale = scale_now();
-    let icx = (anchor_cell_screen.left + anchor_cell_screen.right) / 2;
-    let target = card_window_rect(mode, scale, icx, anchor_cell_screen.top, pr);
+    let target = card_window_rect(mode, scale, anchor_cell_screen, pr);
     let (wnd_old, body_tint) = with(|q| (q.wnd as HWND, body_tint_for(accent)));
     let wnd = if wnd_old.is_null() {
         let w = draw::new_window(CLS, false);
@@ -467,7 +463,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if with(|q| q.dragging) && mode != CardMode::Power {
                 let track = slider_track_rect(scale, w, ht);
                 let pct = frac_to_pct(vslider_frac(track, y));
-                apply_live_drag(pct, false);
+                apply_live_drag(h, pct);
             } else if mode == CardMode::Power {
                 let hot = hit_power_row(scale, w, ht, x, y);
                 if with(|q| q.hot) != hot {
@@ -493,7 +489,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                         with(|q| q.dragging = true);
                         SetCapture(h);
                         let pct = frac_to_pct(vslider_frac(track, y));
-                        apply_live_drag(pct, false);
+                        apply_live_drag(h, pct);
                     }
                 }
                 CardMode::Power => {
@@ -511,7 +507,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if mode != CardMode::Power && with(|q| q.dragging) {
                 let track = slider_track_rect(scale, w, ht);
                 let pct = frac_to_pct(vslider_frac(track, y));
-                apply_live_drag(pct, true);
+                apply_live_drag(h, pct);
                 flush_bright_dirty();
                 if GetCapture() == h {
                     ReleaseCapture();
@@ -561,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn card_geometry_positions_directly_above_icons_inside_pane_and_sliders_are_exact() {
+    fn card_geometry_positions_beside_pane_near_anchor_and_sliders_are_exact() {
         for scale in [1.0f32, 1.5f32] {
             let l = |v: i32| (v as f32 * scale).round() as i32;
             let pane = rc(1000, 20, 1000 + l(324), 20 + l(720));
@@ -569,14 +565,18 @@ mod tests {
             for (mode, cell_i) in [(CardMode::Volume, 1), (CardMode::Brightness, 2), (CardMode::Power, 4)] {
                 let cx = pane.left + l(18) + (cell_i % 3) * col_w + col_w / 2;
                 let icon_top = pane.top + l(484);
-                let r = card_window_rect(mode, scale, cx, icon_top, pane);
-                assert!(r.left >= pane.left && r.right <= pane.right, "{mode:?} card outside pane width: {}..{} vs {}..{}", r.left, r.right, pane.left, pane.right);
-                assert!(r.bottom <= icon_top, "{mode:?} card bottom {} should be above icon top {icon_top}", r.bottom);
-                assert!(r.top >= pane.top, "{mode:?} card top above pane top");
+                let cell = rc(cx - col_w / 2, icon_top, cx + col_w / 2, icon_top + l(90));
+                let r = card_window_rect(mode, scale, cell, pane);
+                assert!(r.right <= pane.left - l(11), "{mode:?} card floats left of pane, never over its button: right={} pane.left={}", r.right, pane.left);
+                assert!(r.top >= pane.top + l(8), "{mode:?} card top clamped inside pane vertical span");
+                assert!(r.bottom <= pane.bottom, "{mode:?} card bottom within pane");
+                let acy = (cell.top + cell.bottom) / 2;
+                assert!(((r.top + r.bottom) / 2 - acy).abs() <= l(2), "{mode:?} card centred on anchor row: card_cy={} anchor_cy={}", (r.top + r.bottom) / 2, acy);
             }
-            // Clamping at extreme screen edges keeps card inside.
-            let r_left = card_window_rect(CardMode::Power, scale, pane.left - 50, pane.top + l(300), pane);
-            assert_eq!(r_left.left, pane.left + l(6));
+            // Fallback when there is no room to the left of the pane: card goes to the right of the pane.
+            let pane_left_edge = rc(10, 20, 10 + l(324), 20 + l(720));
+            let r_right = card_window_rect(CardMode::Power, scale, rc(20, 100, 40, 140), pane_left_edge);
+            assert_eq!(r_right.left, pane_left_edge.right + l(12));
 
             let track = slider_track_rect(scale, l(68), l(236));
             assert_eq!(vslider_frac(track, track.top), 1.0);

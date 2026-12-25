@@ -13,7 +13,10 @@ use windows_sys::Win32::Graphics::Dwm::{DWMWA_NCRENDERING_POLICY, DWMNCRP_DISABL
 
 const ID: usize = 0x4352464d;
 type Frames = HashMap<isize, (i32, Cell<Option<Button>>, Cell<Option<Button>>)>;
-thread_local! { static FRAMES: RefCell<Frames> = RefCell::new(HashMap::new()); }
+thread_local! {
+    static FRAMES: RefCell<Frames> = RefCell::new(HashMap::new());
+    static TOUCH_BTN: Cell<Option<Button>> = const { Cell::new(None) };
+}
 
 fn state<T>(hwnd: HWND, f: impl FnOnce(&Cell<Option<Button>>, &Cell<Option<Button>>) -> T) -> T {
     FRAMES.with_borrow(|frames| {
@@ -59,6 +62,15 @@ fn place(bounds: RECT, area: RECT, width: i32, height: i32) -> RECT {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win10_close_hot_colors_and_glyph_kind_indices_are_stable() {
+        assert_eq!(close_fill(false), 0x0023_11E8, "Win10 close hover #E81123");
+        assert_eq!(close_fill(true), 0x001B_12B1, "Win10 close pressed darker");
+        assert_eq!(kind_index(Button::Minimize), 0);
+        assert_eq!(kind_index(Button::Maximize), 1);
+        assert_eq!(kind_index(Button::Close), 2);
+    }
 
     #[test]
     fn popup_stays_inside_a_negative_origin_work_area() {
@@ -124,6 +136,71 @@ fn resize_at(point: POINT, width: i32, window_height: i32, edge_x: i32, edge_y: 
         (_, _, true, _) => Some(HTTOP),
         (.., true) => Some(HTBOTTOM),
         _ => None,
+    }
+}
+
+fn kind_index(b: Button) -> u8 {
+    match b { Button::Minimize => 0, Button::Maximize => 1, Button::Close => 2 }
+}
+
+fn close_fill(pressed: bool) -> u32 {
+    if pressed { 0x001B_12B1 } else { 0x0023_11E8 }
+}
+
+/// Shared Windows 10 style caption button painter (WinRust Settings, Task Manager and Explorer chrome all draw the same
+/// buttons): rectangular hot fill (`#E81123` close, white glyph; subtle mix for min/max), crisp symmetric GDI glyphs.
+/// `kind`: 0 = Minimize, 1 = Maximize/Restore, 2 = Close. Never touches thread-local FRAMES state.
+pub unsafe fn paint_caption_button(dc: HDC, kind: u8, r: RECT, hot: bool, pressed: bool, zoomed: bool, dpi: i32, face: u32, ink: u32) {
+    let sc = |v: i32| (v * dpi.max(1) + 48) / 96;
+    let danger = kind == 2 && hot;
+    let bg = if hot || pressed {
+        let c = if kind == 2 { close_fill(pressed) } else { mix(face, ink, if pressed { 0.22 } else { 0.12 }) };
+        fill(dc, r, c);
+        c
+    } else {
+        face
+    };
+    let x = (r.left + r.right) / 2;
+    let y = (r.top + r.bottom) / 2;
+    let radius = sc(5).max(4);
+    let pen = CreatePen(PS_SOLID, sc(1).max(1), if danger { 0x00FF_FFFF } else { ink });
+    let previous = SelectObject(dc, pen);
+    let line = |x0: i32, y0: i32, x1: i32, y1: i32| {
+        MoveToEx(dc, x0, y0, null_mut());
+        LineTo(dc, x1, y1);
+    };
+    let square = |l: i32, t: i32, rt: i32, b: i32| {
+        line(l, t, rt, t);
+        line(rt, t, rt, b);
+        line(rt, b, l, b);
+        line(l, b, l, t);
+    };
+    match kind {
+        0 => line(x - radius, y, x + radius + 1, y),
+        1 if zoomed => {
+            // Restore icon: back window top-left, front window bottom-right with face-filled interior masking overlap
+            let off = sc(3).max(2);
+            let (bl, bt, br, bb) = (x - radius, y - radius, x + radius - off, y + radius - off);
+            square(bl, bt, br, bb);
+            let (fl, ft, fr, fb) = (x - radius + off, y - radius + off, x + radius, y + radius);
+            fill(dc, RECT { left: fl, top: ft, right: fr, bottom: fb }, bg);
+            square(fl, ft, fr, fb);
+        }
+        1 => square(x - radius, y - radius, x + radius, y + radius),
+        _ => {
+            line(x - radius, y - radius, x + radius + 1, y + radius + 1);
+            line(x + radius, y - radius, x - radius - 1, y + radius + 1);
+        }
+    }
+    SelectObject(dc, previous);
+    DeleteObject(pen);
+}
+
+unsafe fn invoke_button(hwnd: HWND, b: Button) {
+    match b {
+        Button::Minimize => { ShowWindow(hwnd, SW_MINIMIZE); }
+        Button::Maximize => { ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE }); }
+        Button::Close => { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
     }
 }
 
@@ -200,22 +277,53 @@ unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESUL
                     let down = state(hwnd, |_, down| down.take());
                     ReleaseCapture();
                     invalidate_caption(hwnd);
-                    if down == button {
-                        // act on the button directly: a posted WM_SYSCOMMAND depends on the
-                        // window proc forwarding it (nwg does not), which left the buttons dead
-                        match down.unwrap() {
-                            Button::Minimize => {
-                                ShowWindow(hwnd, SW_MINIMIZE);
-                            }
-                            Button::Maximize => {
-                                ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { SW_RESTORE } else { SW_MAXIMIZE });
-                            }
-                            Button::Close => {
-                                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-                            }
-                        }
+                    if let Some(d) = down.filter(|d| Some(*d) == button) {
+                        // act on the button directly: a posted WM_SYSCOMMAND depends on the window proc forwarding it
+                        invoke_button(hwnd, d);
                     }
                     Some(0)
+                }
+                _ => None,
+            }
+        }
+        0x0245 | 0x0246 | 0x0247 | 0x0248 => {
+            // WM_POINTERDOWN / UPDATE / UP / CANCEL on caption buttons for touch: consume so Windows does not also send
+            // a promoted WM_LBUTTONDOWN/UP (double activation).
+            use windows_sys::Win32::UI::Input::Pointer::{GetPointerInfo, POINTER_INFO};
+            let id = (wp & 0xffff) as u32;
+            let mut pi = POINTER_INFO::default();
+            if GetPointerInfo(id, &mut pi) == 0 || pi.pointerType != PT_TOUCH {
+                return None;
+            }
+            let mut pt = POINT { x: pi.ptPixelLocation.x, y: pi.ptPixelLocation.y };
+            ScreenToClient(hwnd, &mut pt);
+            let mut cr = RECT::default();
+            GetClientRect(hwnd, &mut cr);
+            let button = button_at(hwnd, cr.right, pt.x, pt.y);
+            match msg {
+                0x0245 if button.is_some() => {
+                    TOUCH_BTN.with(|c| c.set(button));
+                    state(hwnd, |hover, down| { hover.set(button); down.set(button); });
+                    SetCapture(hwnd);
+                    invalidate_caption(hwnd);
+                    Some(0)
+                }
+                0x0245 | 0x0246 => Some(0),
+                0x0247 if TOUCH_BTN.with(|c| c.get()).is_some() => {
+                    let down = TOUCH_BTN.with(|c| c.take());
+                    state(hwnd, |hover, dn| { hover.set(button); dn.set(None); });
+                    if GetCapture() == hwnd { ReleaseCapture(); }
+                    invalidate_caption(hwnd);
+                    if let Some(d) = down.filter(|d| Some(*d) == button) { invoke_button(hwnd, d); }
+                    Some(0)
+                }
+                0x0247 | 0x0248 => {
+                    if TOUCH_BTN.with(|c| c.take()).is_some() {
+                        state(hwnd, |hover, dn| { hover.set(None); dn.set(None); });
+                        if GetCapture() == hwnd { ReleaseCapture(); }
+                        invalidate_caption(hwnd);
+                    }
+                    None
                 }
                 _ => None,
             }
@@ -290,39 +398,6 @@ pub unsafe fn paint(hwnd: HWND, dc: HDC, width: i32, window_height: i32, font: i
     for (button, rect) in buttons(hwnd, width) {
         let hot = state(hwnd, |hover, _| hover.get()) == Some(button);
         let pressed = state(hwnd, |_, down| down.get()) == Some(button);
-        let danger = hot && button == Button::Close;
-        if hot {
-            fill(dc, rect, if danger { 0x001c2bc4 } else { mix(face, ink, if pressed { 0.22 } else { 0.12 }) });
-        }
-        let x = (rect.left + rect.right) / 2;
-        let y = (rect.top + rect.bottom) / 2;
-        let radius = scale(hwnd, 5).max(3);
-        let pen = CreatePen(PS_SOLID, scale(hwnd, 1).max(1), if danger { 0x00ffffff } else { ink });
-        let previous = SelectObject(dc, pen);
-        let line = |x0, y0, x1, y1| {
-            MoveToEx(dc, x0, y0, null_mut());
-            LineTo(dc, x1, y1);
-        };
-        let square = |left, top, right, bottom| {
-            line(left, top, right, top);
-            line(right, top, right, bottom);
-            line(right, bottom, left, bottom);
-            line(left, bottom, left, top);
-        };
-        match button {
-            Button::Minimize => line(x - radius, y, x + radius + 1, y),
-            Button::Maximize if IsZoomed(hwnd) != 0 => {
-                square(x - radius, y - radius + 2, x + radius - 2, y + radius);
-                line(x - radius + 2, y - radius, x + radius, y - radius);
-                line(x + radius, y - radius, x + radius, y + radius - 2);
-            }
-            Button::Maximize => square(x - radius, y - radius, x + radius, y + radius),
-            Button::Close => {
-                line(x - radius, y - radius, x + radius + 1, y + radius + 1);
-                line(x + radius, y - radius, x - radius - 1, y + radius + 1);
-            }
-        }
-        SelectObject(dc, previous);
-        DeleteObject(pen);
+        paint_caption_button(dc, kind_index(button), rect, hot, pressed, IsZoomed(hwnd) != 0, scale(hwnd, 96), face, ink);
     }
 }

@@ -2296,7 +2296,8 @@ pub unsafe fn show(hwnd: HWND, mut req: Req, proxy: HWND) {
     let y = (center.y - wh / 2).clamp(work.top, (work.bottom - wh).max(work.top));
     let title = with(|a| title_text(a)).unwrap_or_default();
     SetWindowTextW(hwnd, w(&title).as_ptr());
-    SetWindowPos(hwnd, null_mut(), if offscreen() { -20000 } else { x }, y, ww, wh, SWP_NOZORDER | SWP_FRAMECHANGED | if offscreen() { SWP_NOACTIVATE } else { 0 });
+    // Topmost so the picker never lands below a topmost 8.1 Start (also when the owner is gone or non-topmost).
+    SetWindowPos(hwnd, if offscreen() { null_mut() } else { HWND_TOPMOST }, if offscreen() { -20000 } else { x }, y, ww, wh, (if offscreen() { SWP_NOZORDER } else { 0 }) | SWP_FRAMECHANGED | if offscreen() { SWP_NOACTIVATE } else { 0 });
     winrust_common::frame::set(hwnd);
     navigate(start, false);
     with(|a| {
@@ -2331,6 +2332,7 @@ pub unsafe fn show(hwnd: HWND, mut req: Req, proxy: HWND) {
         return;
     }
     ShowWindow(hwnd, SW_SHOW);
+    SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SetForegroundWindow(hwnd);
     // focus: the name box in Save mode (the name is selected for typing over), the list otherwise
     let kind = with(|a| a.req.kind).unwrap_or(Kind::Open);

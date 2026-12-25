@@ -22,6 +22,12 @@ const FOS_FILEMUSTEXIST: u32 = 0x1000;
 const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
 const ERROR_CANCELLED_HR: HRESULT = 0x8007_04C7u32 as i32;
 
+/// Picks the HWND that should own the file picker: the open pane window when one is showing (so the dialog sits in the
+/// pane's topmost band above Start), else the caller's fallback window (e.g. Start's own window handle). Pure.
+pub fn choose_owner(pane: isize, fallback: isize) -> isize {
+    if pane != 0 { pane } else { fallback }
+}
+
 /// What came back.
 pub enum Picked {
     File(PathBuf),
@@ -48,6 +54,17 @@ unsafe fn release(obj: Raw) {
 
 fn w(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::choose_owner;
+
+    #[test]
+    fn pane_owner_wins_when_open_else_fallback() {
+        assert_eq!(choose_owner(0x1111, 0x2222), 0x1111);
+        assert_eq!(choose_owner(0, 0x2222), 0x2222);
+    }
 }
 
 /// One existing file: `types` are (name, "*.jpg;*.png") pairs, `title` the window's title ("" = the dialog's own).

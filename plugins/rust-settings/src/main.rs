@@ -1925,6 +1925,28 @@ unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
     }
 }
 
+thread_local! {
+    static SET_WHEEL_REM: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static PICK_WHEEL_REM: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+fn pick_wheel_items(delta: i32) -> i32 {
+    // Each notch = 1 item; fractional touchpad deltas accumulate instead of jumping 1 item on every micro-tick.
+    let mut rem = PICK_WHEEL_REM.get();
+    rem -= (delta as f32) * (1.0 / 120.0);
+    let whole = rem.trunc() as i32;
+    rem -= whole as f32;
+    PICK_WHEEL_REM.set(rem);
+    whole
+}
+
+unsafe fn page_wheel_px(delta: i32) -> i32 {
+    let mut rem = SET_WHEEL_REM.get();
+    let whole = winrust_common::scroll::wheel_scroll_px(&mut rem, delta, ROW_H as f32);
+    SET_WHEEL_REM.set(rem);
+    whole
+}
+
 /// Scrolls the rows by `by` logical px, keeping them inside their range (also after a resize).
 unsafe fn clamp_scroll(hwnd: HWND, by: i32) {
     unsafe {
@@ -2356,20 +2378,25 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 0
             }
             WM_MOUSEWHEEL if APP.with_borrow(|a| a.pick.is_some()) => {
-                // the wheel scrolls an open list instead of the page
-                let up = (wp >> 16) as i16 > 0;
-                APP.with_borrow_mut(|a| {
-                    if let Some(pk) = a.pick.as_mut() {
-                        let max = pk.items.len().saturating_sub(PICK_MAX);
-                        pk.top = if up { pk.top.saturating_sub(1) } else { (pk.top + 1).min(max) };
-                    }
-                });
-                InvalidateRect(hwnd, null(), 0);
+                // The wheel scrolls an open list instead of the page (proportional, fractional remainder kept).
+                let whole = pick_wheel_items((wp >> 16) as u16 as i16 as i32);
+                if whole != 0 {
+                    APP.with_borrow_mut(|a| {
+                        if let Some(pk) = a.pick.as_mut() {
+                            let max = pk.items.len().saturating_sub(PICK_MAX) as i32;
+                            pk.top = (pk.top as i32 + whole).clamp(0, max.max(0)) as usize;
+                        }
+                    });
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_MOUSEWHEEL => {
-                clamp_scroll(hwnd, -((wp >> 16) as i16 as i32) / 120 * ROW_H);
-                InvalidateRect(hwnd, null(), 0);
+                let by = page_wheel_px((wp >> 16) as u16 as i16 as i32);
+                if by != 0 {
+                    clamp_scroll(hwnd, by);
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 0
             }
             WM_TIMER if wp == 2 => {

@@ -75,6 +75,7 @@ thread_local! {
     static SORT_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     /// Cached Apps-view blurred backdrop: (w, h, accent, bg color, HBITMAP as isize; -1 = creation failed, use solid).
     static APPS_BG: Cell<(i32, i32, u32, u32, isize)> = const { Cell::new((0, 0, 0, 0, 0)) };
+static APPS_KEY: Cell<(u32, u32, bool, bool)> = const { Cell::new((u32::MAX, u32::MAX, false, false)) };
 }
 
 macro_rules! t8 {
@@ -295,20 +296,22 @@ fn pattern_dll_path() -> Option<std::path::PathBuf> {
 }
 
 fn clear_resource_bitmaps() {
+    // Invalidate the KEY only; keep the last good pattern DIB alive. On a cache miss or a failed recompose the painter
+    // blits/stretches this last good pattern instead of flashing a flat solid colour. The old bitmap has exactly one
+    // owner (PATTERN_BG) and is freed on the next successful compose's atomic swap in paint_imported_background.
     DLL_GEN.set(DLL_GEN.get().wrapping_add(1));
-    let old = PATTERN_BG.replace((0, 0, 0, 0, 0, 0, 0));
-    if old.6 != 0 {
-        unsafe { DeleteObject(old.6 as _) };
-    }
+    PATTERN_BG_RETRY.set(0);
 }
 
-fn clear_dll() {
-    clear_resource_bitmaps();
+/// Unloads the catalog module on Start close/open to keep RAM down, WITHOUT bumping DLL_GEN or dropping PATTERN_BG:
+/// if pattern / background / accent are unchanged, the cached bitmap key still matches and frame 1 blits it directly.
+fn unload_dll_keep_cache() {
     DLL.take();
     DLL_ATTEMPT.take();
     DLL_READY.set(false);
     DLL_ERROR.set(false);
 }
+
 
 /// Reopens the catalog only on the first use after Start opens (or after the picker explicitly replaces it). A failed
 /// attempt is cached too, so a missing DLL cannot make every Start repaint perform file and PE-resource work.
@@ -317,7 +320,11 @@ fn sync_dll() {
         return;
     }
     let wanted = pattern_dll_path();
-    clear_resource_bitmaps();
+    // Only invalidate the cached background bitmap when the catalog path actually changed. Ordinary Start close/open
+    // unloads the catalog in end() to save handles, but re-syncing the same path must NOT delete the cached background.
+    if !DLL_ATTEMPT.with_borrow(|a| a.as_ref() == wanted.as_ref()) {
+        clear_resource_bitmaps();
+    }
     DLL.take();
     DLL_ATTEMPT.set(wanted.clone());
     if let Some(path) = wanted {
@@ -341,11 +348,12 @@ fn sync_dll8() {
         return;
     }
     let wanted = pattern_dll8_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()).map(std::path::PathBuf::from);
+    let same_wanted = DLL8_ATTEMPT.with_borrow(|a| a.as_ref() == wanted.as_ref());
     DLL8.take();
     DLL8_ATTEMPT.set(wanted.clone());
     if let Some(path) = wanted {
         let cat = unsafe { super::start81dll::Catalog::open(&path) };
-        if cat.is_some() {
+        if cat.is_some() && !same_wanted {
             clear_resource_bitmaps();
         }
         DLL8.set(cat);
@@ -444,7 +452,7 @@ fn imported_id(pattern: u16) -> Option<u16> {
 fn choose_pattern_dll() {
     use winrust_common::pick::Picked;
     let title = t!("Импорт орнаментов из DLL", "Import patterns from a DLL", ja: "DLL からパターンを読み込む", pt: "Importar padrões de uma DLL", zh: "从 DLL 导入图案");
-    if let Picked::File(path) = winrust_common::pick::open_file(super::FH.get(), title, &[("Windows resource DLL", "*.dll")]) {
+    if let Picked::File(path) = winrust_common::pick::open_file(winrust_common::pick::choose_owner(crate::charms::settings::router_wnd(), super::FH.get() as isize) as _, title, &[("Windows resource DLL", "*.dll")]) {
         // Validate before saving: a random DLL with no Start-pattern PNGs must not replace a working selection.
         let Some(catalog) = (unsafe { super::start81dll::Catalog::open(&path) }) else {
             DLL_ERROR.set(true);
@@ -662,7 +670,7 @@ pub(crate) fn pick_custom_image_for_pane() {
 pub(crate) fn pick_dll_for_pane_tab() -> Option<u8> {
     use winrust_common::pick::Picked;
     let title = t!("Импорт орнаментов из DLL", "Import patterns from a DLL", ja: "DLL からパターンを読み込む", pt: "Importar padrões de uma DLL", zh: "从 DLL 导入图案");
-    let Picked::File(path) = winrust_common::pick::open_file(super::FH.get(), title, &[("Windows resource DLL", "*.dll")]) else {
+    let Picked::File(path) = winrust_common::pick::open_file(winrust_common::pick::choose_owner(crate::charms::settings::router_wnd(), super::FH.get() as isize) as _, title, &[("Windows resource DLL", "*.dll")]) else {
         return None;
     };
     let Some(catalog) = (unsafe { super::start81dll::Catalog::open(&path) }) else {
@@ -735,7 +743,7 @@ fn choose_custom_pattern() {
     use winrust_common::pick::Picked;
     let title = t!("Выбрать свой орнамент", "Choose a custom pattern", ja: "カスタム パターンを選択", pt: "Escolher padrão personalizado", zh: "选择自定义图案");
     let images = t!("Изображения", "Images", ja: "画像", pt: "Imagens", zh: "图像");
-    if let Picked::File(path) = winrust_common::pick::open_file(super::FH.get(), title, &[(images, "*.png;*.jpg;*.jpeg;*.bmp")]) {
+    if let Picked::File(path) = winrust_common::pick::open_file(winrust_common::pick::choose_owner(crate::charms::settings::router_wnd(), super::FH.get() as isize) as _, title, &[(images, "*.png;*.jpg;*.jpeg;*.bmp")]) {
         if let Some(f) = custom_pattern_file() {
             if let Some(parent) = f.parent() { let _ = std::fs::create_dir_all(parent); }
             if std::fs::write(f, path.to_string_lossy().as_bytes()).is_ok() {
@@ -869,15 +877,43 @@ fn desktop_hidden() -> bool {
     !super::start_pinned(super::start::DESKTOP_PIN_PATH)
 }
 
-fn desktop_hide(hidden: bool) {
-    let currently = !desktop_hidden();
-    if hidden == currently {
-        return;
+/// Pure Desktop-pin action for desired `hidden` vs actual `is_hidden`. Kit 83 bug: compared `hidden` against
+/// `!desktop_hidden()` (currently visible), so `PinStart` on a hidden Desktop returned early and never pinned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DesktopPinAct { Hide, Show }
+
+fn desktop_pin_action(hidden: bool, is_hidden: bool) -> Option<DesktopPinAct> {
+    if hidden == is_hidden {
+        return None;
     }
-    if hidden {
-        super::start_toggle(super::start::DESKTOP_PIN_PATH); // remove if present
-    } else {
-        super::start_pin_at(super::start::DESKTOP_PIN_PATH, 0);
+    Some(if hidden { DesktopPinAct::Hide } else { DesktopPinAct::Show })
+}
+
+fn desktop_hide(hidden: bool) {
+    match desktop_pin_action(hidden, desktop_hidden()) {
+        None => {}
+        Some(DesktopPinAct::Hide) => {
+            if super::start_pinned(super::start::DESKTOP_PIN_PATH) {
+                super::start_toggle(super::start::DESKTOP_PIN_PATH); // remove if present
+            }
+        }
+        Some(DesktopPinAct::Show) => {
+            super::start_pin_at(super::start::DESKTOP_PIN_PATH, 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod kit84_desktop_pin_tests {
+    use super::{desktop_pin_action, DesktopPinAct};
+
+    #[test]
+    fn desktop_pin_action_pins_when_hidden_and_unpins_when_visible_only() {
+        // The broken Kit 83 guard failed both of these transitions.
+        assert_eq!(desktop_pin_action(false, true), Some(DesktopPinAct::Show), "Pin to Start on hidden Desktop must pin it");
+        assert_eq!(desktop_pin_action(true, false), Some(DesktopPinAct::Hide), "Unpin from Start on visible Desktop must unpin it");
+        assert_eq!(desktop_pin_action(false, false), None);
+        assert_eq!(desktop_pin_action(true, true), None);
     }
 }
 
@@ -1077,6 +1113,13 @@ fn bg_color() -> u32 {
 }
 
 /// Pushes `a` at `rc` where it shows on screen (a tile scrolled half out is clickable in its visible half).
+/// Hit rect for an Apps row drawn in `rc` (`rc_of` draws width `colw - sc(12)` at pitch `colw`, row height `rowh - sc(2)`
+/// at pitch `rowh`). Pads right by sc(12) and bottom by sc(2) so adjacent columns/rows tile with zero dead gap and zero
+/// overlap (next row/column pushed later starts exactly at this rect's right/bottom edge).
+fn apps_row_hit_rect(rc: RECT) -> RECT {
+    RECT { left: rc.left, top: rc.top, right: rc.right + sc(12), bottom: rc.bottom + sc(2) }
+}
+
 fn push_clipped(v: &mut Vec<(RECT, Act)>, rc: RECT, area: RECT, a: Act) {
     let c = RECT { left: rc.left.max(area.left), top: rc.top.max(area.top), right: rc.right.min(area.right), bottom: rc.bottom.min(area.bottom) };
     if c.right > c.left && c.bottom > c.top {
@@ -1709,37 +1752,61 @@ unsafe fn draw_win8_strip_into(dc: HDC, graphics: *mut GpGraphics, catalog: &sup
 
 /// Cached full-screen imported pattern background: built once into a single screen-sized 32bpp top-down DIB, then blitted
 /// with one BitBlt on every subsequent Start paint (zero per-frame PNG decode, GDI+ setup, or per-layer work).
+unsafe fn blit_cached_pattern(dc: HDC, e: (i32, i32, u32, u32, u32, u32, isize), w: i32, h: i32) -> bool {
+    if e.6 <= 0 || e.0 <= 0 || e.1 <= 0 {
+        return false;
+    }
+    let src = CreateCompatibleDC(dc);
+    if src.is_null() {
+        return false;
+    }
+    let prev = SelectObject(src, e.6 as _);
+    let ok = if (e.0, e.1) == (w, h) {
+        BitBlt(dc, 0, 0, w, h, src, 0, 0, SRCCOPY) != 0
+    } else {
+        StretchBlt(dc, 0, 0, w, h, src, 0, 0, e.0, e.1, SRCCOPY) != 0
+    };
+    SelectObject(src, prev);
+    DeleteDC(src);
+    ok
+}
+
 unsafe fn paint_imported_background(dc: HDC, w: i32, h: i32, pattern: u16, preview: u16, background: u32, accent: u32, fallback_bg: u32) {
     let area = RECT { left: 0, top: 0, right: w, bottom: h };
     if preview == 20_001 || w <= 0 || h <= 0 {
         fill(dc, area, background, 0);
         return;
     }
-    let dll_gen = DLL_GEN.get();
     let mut e = PATTERN_BG.get();
-    if e.6 != 0 && (e.0, e.1, e.2, e.3, e.4, e.5) == (w, h, pattern as u32, background, accent, dll_gen) {
-        let src = CreateCompatibleDC(dc);
-        if !src.is_null() {
-            let old = SelectObject(src, e.6 as _);
-            BitBlt(dc, 0, 0, w, h, src, 0, 0, SRCCOPY);
-            SelectObject(src, old);
-            DeleteDC(src);
+    // Fast path FIRST: exact key match blits the cached DIB immediately (including the first frame after Start opens).
+    if e.6 > 0 && (e.0, e.1, e.2, e.3, e.4, e.5) == (w, h, pattern as u32, background, accent, DLL_GEN.get()) {
+        if blit_cached_pattern(dc, e, w, h) {
+            return;
+        }
+    }
+    // Cache miss: make sure BOTH the primary 8.1 catalog and the secondary Win 8 catalog are loaded before drawing
+    // (previously sync_dll8 was missing here, so Win 8 patterns fell through to the solid fallback background until
+    // Personalize happened to load DLL8). Re-read DLL_GEN afterwards since sync_* can invalidate on a path change.
+    sync_dll();
+    sync_dll8();
+    let dll_gen = DLL_GEN.get();
+    e = PATTERN_BG.get();
+    if e.6 > 0 && (e.0, e.1, e.2, e.3, e.4, e.5) == (w, h, pattern as u32, background, accent, dll_gen) {
+        if blit_cached_pattern(dc, e, w, h) {
             return;
         }
     }
     let now = now_ms();
-    // PATTERN_BG_RETRY stores `next_retry_at` (0 = never throttled, works even when now_ms() is near zero at startup).
-    if now < PATTERN_BG_RETRY.get() && e.6 <= 0 {
-        fill(dc, area, fallback_bg, 0);
+    // Brief retry backoff ONLY after a real failure; while backing off, keep painting the previous cached background
+    // (stretched if size changed) instead of a flat solid colour.
+    if now < PATTERN_BG_RETRY.get() {
+        if !blit_cached_pattern(dc, e, w, h) {
+            fill(dc, area, background, 0);
+        }
         return;
     }
-    PATTERN_BG_RETRY.set(now.saturating_add(2000));
-    if e.6 != 0 {
-        DeleteObject(e.6 as _);
-        PATTERN_BG.set((0, 0, 0, 0, 0, dll_gen, 0));
-    }
 
-    sync_dll();
+    // Compose into a FRESH DIB without touching the currently displayed cached DIB; swap atomically on success.
     let mut bmi: BITMAPINFO = std::mem::zeroed();
     bmi.bmiHeader = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -1754,13 +1821,19 @@ unsafe fn paint_imported_background(dc: HDC, w: i32, h: i32, pattern: u16, previ
     let dib = CreateDIBSection(null_mut(), &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
     if dib.is_null() || bits.is_null() {
         if !dib.is_null() { DeleteObject(dib as _); }
-        fill(dc, area, fallback_bg, 0);
+        PATTERN_BG_RETRY.set(now.saturating_add(500));
+        if !blit_cached_pattern(dc, e, w, h) {
+            fill(dc, area, background, 0);
+        }
         return;
     }
     let mdc = CreateCompatibleDC(dc);
     if mdc.is_null() {
         DeleteObject(dib as _);
-        fill(dc, area, fallback_bg, 0);
+        PATTERN_BG_RETRY.set(now.saturating_add(500));
+        if !blit_cached_pattern(dc, e, w, h) {
+            fill(dc, area, background, 0);
+        }
         return;
     }
     let old = SelectObject(mdc, dib as _);
@@ -1791,18 +1864,23 @@ unsafe fn paint_imported_background(dc: HDC, w: i32, h: i32, pattern: u16, previ
     DeleteDC(mdc);
     if !drawn_ok {
         DeleteObject(dib as _);
-        PATTERN_BG.set((0, 0, 0, 0, 0, dll_gen, -1));
-        fill(dc, area, fallback_bg, 0);
+        PATTERN_BG_RETRY.set(now.saturating_add(500));
+        // Never overwrite a good cached bitmap with an error sentinel; keep showing the previous pattern bitmap.
+        if !blit_cached_pattern(dc, e, w, h) {
+            fill(dc, area, background, 0);
+        }
+        let _ = fallback_bg;
         return;
     }
-    e = (w, h, pattern as u32, background, accent, dll_gen, dib as isize);
-    PATTERN_BG.set(e);
-    let src = CreateCompatibleDC(dc);
-    if !src.is_null() {
-        let prev = SelectObject(src, dib as _);
-        BitBlt(dc, 0, 0, w, h, src, 0, 0, SRCCOPY);
-        SelectObject(src, prev);
-        DeleteDC(src);
+    let gen_now = DLL_GEN.get();
+    let next = (w, h, pattern as u32, background, accent, gen_now, dib as isize);
+    PATTERN_BG.set(next);
+    PATTERN_BG_RETRY.set(0);
+    if e.6 > 0 && e.6 != dib as isize {
+        DeleteObject(e.6 as _);
+    }
+    if !blit_cached_pattern(dc, next, w, h) {
+        fill(dc, area, fallback_bg, 0);
     }
 }
 
@@ -2236,6 +2314,14 @@ fn header_layout(w: i32, scale: f32, name_w: i32) -> HeaderLayout {
 }
 
 /// Shot 2 bottom-left thin-ring arrow: outer circle `168..208, 990..1030` at 1920x1080 (center `lm + sc(6)`, radius `sc(14)`).
+/// Generous bottom-left touch/mouse target for the footer arrow (the visible 28-logical-px ring is unchanged).
+/// Kit 82 device log: 15 of 32 arrow taps missed the tiny ring by 1-35 px (y up to 15 px below bottom edge, x left of
+/// the ring) and a miss in an empty footer spot was treated as an outside tap. Covers the bottom-left footer band,
+/// which has no other clickable targets while the arrow is shown (`!bar_open && !searching`).
+fn footer_arrow_touch_rect(lm: i32, h: i32, scale: f32) -> RECT {
+    RECT { left: 0, top: h - rl(FOOT, scale), right: lm + rl(44, scale), bottom: h }
+}
+
 fn footer_arrow_rect(lm: i32, h: i32, scale: f32) -> RECT {
     let l = |v: i32| rl(v, scale);
     let d = l(28);
@@ -2308,6 +2394,21 @@ fn apps_bg_color(accent: u32) -> u32 {
 }
 
 /// Canonical lowercase selection key; Desktop's several representations collapse to one key.
+/// Resolves a lowercased selection key back to the app list's real on-disk path casing so `topbar-start.txt` stores
+/// the canonical path instead of an all-lowercase string.
+fn canonical_key_path(apps: &[(String, Vec<u16>)], key: &str) -> String {
+    if key == DESKTOP_PIN_PATH {
+        return key.to_string();
+    }
+    for a in apps {
+        let p = Data::path_of(a);
+        if p.eq_ignore_ascii_case(key) {
+            return p;
+        }
+    }
+    key.to_string()
+}
+
 fn selection_key_for(path: &str, is_desktop: bool) -> String {
     if is_desktop || path.eq_ignore_ascii_case("desktop") || path.eq_ignore_ascii_case(DESKTOP_PIN_PATH) {
         DESKTOP_PIN_PATH.to_string()
@@ -2525,41 +2626,61 @@ unsafe fn run_bar_cmd(cmd: BarCmd) {
         BarCmd::ClearSelection => clear_selection(),
         BarCmd::Resize => SIZE_MENU_OPEN.set(!SIZE_MENU_OPEN.get()),
         BarCmd::PinStart => {
+            let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
+            super::start::input_trace(&format!("bar pin-start count={} keys={keys:?}", keys.len()));
+            let mut show_desktop = false;
             for k in keys {
                 if k == DESKTOP_PIN_PATH {
+                    let was_hidden = desktop_hidden();
                     desktop_hide(false);
-                } else if !super::start_pinned(&k) {
-                    super::start_pin(&k);
+                    show_desktop = show_desktop || was_hidden;
+                    super::start::input_trace(&format!("bar pin-start desktop: was_hidden={was_hidden} now_pinned={}", super::start_pinned(super::start::DESKTOP_PIN_PATH)));
+                } else {
+                    let p = canonical_key_path(&apps, &k);
+                    let added = if !super::start_pinned(&p) { super::start_pin(&p) } else { false };
+                    super::start::input_trace(&format!("bar pin-start path={p} added={added} now_pinned={}", super::start_pinned(&p)));
                 }
             }
             clear_selection();
+            if show_desktop {
+                // Desktop tile lands at pin index 0 on Home: show Home so the newly pinned Desktop tile is immediately visible.
+                super::start::switch_view_now(View::Home);
+            }
         }
         BarCmd::UnpinStart => {
+            let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
             for k in keys {
                 if k == DESKTOP_PIN_PATH {
                     desktop_hide(true);
-                } else if super::start_pinned(&k) {
-                    super::start_toggle(&k);
+                } else {
+                    let p = canonical_key_path(&apps, &k);
+                    if super::start_pinned(&p) {
+                        super::start_toggle(&p);
+                    }
                 }
             }
             clear_selection();
         }
         BarCmd::PinTaskbar => {
+            let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
             for k in keys {
-                if taskbar_capable_path(&k) {
-                    crate::taskbar_pin_path(&k);
+                let p = canonical_key_path(&apps, &k);
+                if taskbar_capable_path(&p) {
+                    crate::taskbar_pin_path(&p);
                 }
             }
             clear_selection();
         }
         BarCmd::UnpinTaskbar => {
+            let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
             for k in keys {
-                if taskbar_capable_path(&k) {
-                    crate::taskbar_unpin_path(&k);
+                let p = canonical_key_path(&apps, &k);
+                if taskbar_capable_path(&p) {
+                    crate::taskbar_unpin_path(&p);
                 }
             }
             clear_selection();
@@ -2647,48 +2768,86 @@ fn win81_blur_on() -> bool {
 
 /// Apps view backdrop: ONE BitBlt per paint. Blur on = cached pre-blurred wallpaper + darkened accent veil bitmap
 /// (rebuilt only when size / accent / background color changes); blur off = precomputed solid darkened accent fill.
+/// Pure veil alpha over the Apps backdrop: lighter over the personalized pattern so its artwork shows instead of
+/// reading as a flat solid colour, deeper over plain blurred wallpaper.
+fn apps_veil_alpha(pattern_art: bool, blur_on: bool) -> u8 {
+    if pattern_art { 170 } else if blur_on { 214 } else { 190 }
+}
+
+#[cfg(test)]
+mod kit85_bg_cache_tests {
+    use super::*;
+
+    #[test]
+    fn veil_is_lighter_over_pattern_art_than_plain_blur() {
+        assert!(apps_veil_alpha(true, true) < apps_veil_alpha(false, true));
+        assert!(apps_veil_alpha(true, false) < apps_veil_alpha(false, false));
+        assert!(apps_veil_alpha(false, true) >= 200);
+    }
+
+    #[test]
+    fn key_invalidation_keeps_last_good_pattern_bitmap_alive() {
+        let g0 = DLL_GEN.get();
+        PATTERN_BG.set((800, 600, 33101, 1, 2, g0, 4242));
+        clear_resource_bitmaps();
+        assert_ne!(DLL_GEN.get(), g0, "DLL_GEN bumped so next compose refreshes");
+        assert_eq!(PATTERN_BG.get().6, 4242, "last good DIB kept for fallback blit (never zeroed/deleted)");
+        assert_eq!(PATTERN_BG_RETRY.get(), 0);
+        PATTERN_BG.set((0, 0, 0, 0, 0, 0, 0)); // restore (sentinel was never a real GDI handle)
+    }
+}
+
+/// Apps view backdrop: ONE BitBlt per paint, cached for BOTH blur on and blur off (never a bare solid fill when a
+/// backdrop/pattern exists). Built offscreen into a fresh bitmap and atomically swapped, so Apps never flashes solid
+/// while rebuilding and keeps the previous cached backdrop on any rebuild failure.
 unsafe fn paint_apps_background(dc: HDC, cx: &Ctx, bgc: u32) {
+    let p = PERSON.get();
+    let blur = win81_blur_on();
+    let art = !p.desktop && imported_id(p.pattern).is_some();
+    let veil = apps_veil_alpha(art, blur);
     let acc = accent();
     let dark = apps_bg_color(acc);
     let full = RECT { left: 0, top: 0, right: cx.w, bottom: cx.h };
-    if !win81_blur_on() {
-        fill(dc, full, dark, 0);
-        return;
-    }
-    let mut cur = APPS_BG.get();
-    let key_differs = (cur.0, cur.1, cur.2, cur.3) != (cx.w, cx.h, acc, bgc);
-    if cur.4 != -1 && (key_differs || cur.4 == 0) {
-        if cur.4 > 0 {
-            DeleteObject(cur.4 as _);
-        }
-        cur = (cx.w, cx.h, acc, bgc, 0);
+    let cur = APPS_BG.get();
+    let akey = (p.pattern as u32, DLL_GEN.get(), blur, p.desktop);
+    let key_differs = (cur.0, cur.1, cur.2, cur.3) != (cx.w, cx.h, acc, bgc) || APPS_KEY.get() != akey;
+    if cur.4 <= 0 || key_differs {
         let tmp_dc = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, cx.w, cx.h);
+        let bmp = if cx.w > 0 && cx.h > 0 { CreateCompatibleBitmap(dc, cx.w, cx.h) } else { std::ptr::null_mut() };
+        let mut next_h: isize = 0;
         if !tmp_dc.is_null() && !bmp.is_null() {
             let old = SelectObject(tmp_dc, bmp as _);
-            background(tmp_dc, cx, bgc); // Start's blurred wallpaper (or solid fallback)
-            fill_a(tmp_dc, full, dark, 214, 0); // deep accent tint over blurred wallpaper, once
+            background(tmp_dc, cx, bgc); // personalized pattern / wallpaper backdrop (cached)
+            fill_a(tmp_dc, full, dark, veil, 0);
             SelectObject(tmp_dc, old);
-            cur.4 = bmp as isize;
-        } else {
-            if !bmp.is_null() {
-                DeleteObject(bmp as _);
-            }
-            cur.4 = -1;
+            next_h = bmp as isize;
+        } else if !bmp.is_null() {
+            DeleteObject(bmp as _);
         }
         if !tmp_dc.is_null() {
             DeleteDC(tmp_dc);
         }
-        APPS_BG.set(cur);
+        if next_h > 0 {
+            APPS_BG.set((cx.w, cx.h, acc, bgc, next_h));
+            APPS_KEY.set(akey);
+            if cur.4 > 0 && cur.4 != next_h {
+                DeleteObject(cur.4 as _);
+            }
+        }
     }
-    if cur.4 > 0 {
+    let now_cur = APPS_BG.get();
+    if now_cur.4 > 0 {
         let src = CreateCompatibleDC(dc);
-        let old = SelectObject(src, cur.4 as _);
-        BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
-        SelectObject(src, old);
-        DeleteDC(src);
+        if !src.is_null() {
+            let old = SelectObject(src, now_cur.4 as _);
+            BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
+            SelectObject(src, old);
+            DeleteDC(src);
+        }
     } else {
-        fill(dc, full, dark, 0);
+        // Last-resort direct draw (only before the first bitmap could be allocated): pattern backdrop + tint, not bare solid.
+        background(dc, cx, bgc);
+        fill_a(dc, full, dark, veil, 0);
     }
 }
 
@@ -3520,7 +3679,7 @@ unsafe fn paint_footer_arrow(dc: HDC, cx: &Ctx, lm: i32, h: i32, scale: f32, app
     });
     fring(dc, cx, focus.len(), rc);
     focus.push(a);
-    v.push((rc, a));
+    v.push((footer_arrow_touch_rect(lm, h, scale), a));
 }
 
 fn t_size_label(s: TileSize) -> &'static str {
@@ -3722,7 +3881,10 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
             let Some(app) = d.item(e.2, e.3) else { continue };
             let a = Act::Item(e.2, e.3);
-            push_clipped(&mut v, rc, screen_rc, a);
+            // Hit box spans the full column pitch and row height (contiguous with neighbours, no overlap); drawing
+            // still uses `rc` with its visual 12px right inset. Device clicks at x=1341 (the old 1332..1350 strip)
+            // now activate the row instead of falling through to None.
+            push_clipped(&mut v, apps_row_hit_rect(rc), screen_rc, a);
             if !in_dirty(&rc) {
                 continue; // outside dirty clip: keep hit rect above, skip GDI+ hover / icon / text drawing
             }
@@ -4190,19 +4352,15 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
 pub(super) fn begin() {
     clear_selection();
     SORT_MENU_OPEN.set(false);
-    {
-        let old_apps = APPS_BG.replace((0, 0, 0, 0, 0));
-        if old_apps.4 > 0 {
-            unsafe { DeleteObject(old_apps.4 as _) };
-        }
-    }
+    // Keep cached APPS_BG and PATTERN_BG bitmaps across opens: keys (size, accent, bg, pattern, blur, DLL_GEN) decide
+    // validity, so an unchanged Start blits its backdrop on frame 1 instead of flashing solid.
     clear_item_launch();
     PERSONALIZING.set(false);
     PERSON_PAGE.set(0);
     COLOR_DRAG.set(None);
     PERSON.set(i18n::style::start81_personalization());
     clear_custom();
-    clear_dll();
+    unload_dll_keep_cache();
     BG_KEY.set(None);
     drop_see_composed();
     let e = BG.replace((0, 0, 0, 0, 0));
@@ -4232,15 +4390,17 @@ pub(super) fn begin() {
 pub(super) fn end() {
     clear_selection();
     SORT_MENU_OPEN.set(false);
-    {
-        let old_apps = APPS_BG.replace((0, 0, 0, 0, 0));
-        if old_apps.4 > 0 {
-            unsafe { DeleteObject(old_apps.4 as _) };
-        }
-    }
+    // Keep cached APPS_BG across closes too (freed on next atomic swap when its key changes).
     clear_item_launch();
     clear_custom();
-    clear_dll();
+    // Unload the DLL module/catalog handles, but KEEP the already-rendered PATTERN_BG bitmap and its DLL_GEN so the next
+    // Start open paints the imported pattern from cache on its very first frame (never a solid colour flash while GDI+
+    // recomposes 1920x1080). Bounded: one screen-sized DIB (~8 MB), invalidated by clear_resource_bitmaps on DLL path
+    // change or explicit cache clear.
+    DLL.take();
+    DLL_READY.set(false);
+    DLL_ERROR.set(false);
+    PATTERN_BG_RETRY.set(0);
     PERSONALIZING.set(false);
     PERSON_PAGE.set(0);
     COLOR_DRAG.set(None);
@@ -5372,3 +5532,71 @@ impl Data {
     }
 }
 
+#[cfg(test)]
+mod kit83_phase4_tests {
+    use super::*;
+    use super::start::wide_path_eq;
+
+    fn point_in(r: RECT, x: i32, y: i32) -> bool {
+        x >= r.left && x < r.right && y >= r.top && y < r.bottom
+    }
+
+    #[test]
+    fn footer_arrow_touch_zone_hits_all_device_near_misses_and_visual_box() {
+        let (w, h, scale) = (1920i32, 1080i32, 1.5f32);
+        let lm = rl(LM, scale).min(w / 10).max(rl(24, scale));
+        let visual = footer_arrow_rect(lm, h, scale);
+        let touch = footer_arrow_touch_rect(lm, h, scale);
+        // Original visual box points still hit and lie inside the touch zone.
+        for y in [visual.top, (visual.top + visual.bottom) / 2, visual.bottom - 1] {
+            for x in [visual.left, (visual.left + visual.right) / 2, visual.right - 1] {
+                assert!(point_in(touch, x, y), "visual point ({x},{y}) inside touch zone");
+            }
+        }
+        assert!(visual.right <= touch.right && visual.top >= touch.top && visual.bottom <= touch.bottom);
+        // Coordinates of the missed device arrow taps from Kit 82 start-input.log (y=1033..1046, x=133..162).
+        let missed = [
+            (184, 1040), (176, 1036), (196, 1037), (187, 1033), (158, 1020), (204, 1031),
+            (192, 1041), (185, 1036), (133, 1030), (172, 1031), (162, 1046), (182, 1037),
+        ];
+        for (x, y) in missed {
+            assert!(!point_in(visual, x, y), "({x},{y}) was indeed outside the old 28px ring");
+            assert!(point_in(touch, x, y), "near-miss ({x},{y}) now hits the footer arrow target");
+        }
+        assert!(!point_in(touch, 700, 1040), "distant background tap still misses the arrow target");
+    }
+
+    #[test]
+    fn apps_hit_rects_tile_columns_and_rows_without_dead_gaps() {
+        let colw = sc(COL_W); // 390 at scale 1.5
+        let lm = sc(LM);
+        let top = sc(LIST_TOP);
+        let rowh = sc(34);
+        // Mimic rc_of layout for adjacent columns and rows.
+        let rc2 = RECT { left: lm + 2 * colw, top: top + rowh, right: lm + 2 * colw + colw - sc(12), bottom: top + 2 * rowh - sc(2) };
+        let rc3 = RECT { left: lm + 3 * colw, top: top + rowh, right: lm + 3 * colw + colw - sc(12), bottom: top + 2 * rowh - sc(2) };
+        let rc2_below = RECT { left: rc2.left, top: top + 2 * rowh, right: rc2.right, bottom: top + 3 * rowh - sc(2) };
+        let h2 = apps_row_hit_rect(rc2);
+        let h3 = apps_row_hit_rect(rc3);
+        let hb = apps_row_hit_rect(rc2_below);
+        assert_eq!(h2.right, h3.left, "adjacent column hit rects touch with zero dead strip");
+        assert_eq!(h2.bottom, hb.top, "adjacent row hit rects touch with zero dead strip");
+        // Device miss coordinate (1341, 591) equivalent in client coordinates:
+        let probe_x = h2.right - 9; // inside old 1332..1350 strip
+        let probe_y = (h2.top + h2.bottom) / 2;
+        assert!(point_in(h2, probe_x, probe_y));
+        assert!(!point_in(h3, probe_x, probe_y));
+        assert!(!point_in(hb, probe_x, probe_y), "gap belongs to the row above only (contiguous, no double hit)");
+    }
+
+    #[test]
+    fn canonical_key_path_restores_real_casing() {
+        let apps = vec![
+            ("Notepad".to_string(), wide("C:\\Windows\\System32\\notepad.exe")),
+            ("My App".to_string(), wide("C:\\Tools\\MyApp.exe")),
+        ];
+        assert_eq!(canonical_key_path(&apps, "c:\\tools\\myapp.exe"), "C:\\Tools\\MyApp.exe");
+        assert_eq!(canonical_key_path(&apps, "shell:AppsFolder\\foo"), "shell:AppsFolder\\foo");
+        assert!(wide_path_eq(wide("C:\\Tools\\MyApp.exe").as_slice(), wide("c:\\tools\\myapp.exe").as_slice()));
+    }
+}

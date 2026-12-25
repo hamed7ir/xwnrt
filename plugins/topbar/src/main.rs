@@ -36,6 +36,7 @@ mod thumbs;
 mod wmi;
 mod touchpad; // winrust-rt: the on-screen touchpad (the bar's touchpad button)
 mod charms; // winrust-rt: charms in the way of Windows 8.1 (charm bar, app switcher, search, action center)
+mod wheelrouter; // mouse/touchpad wheel routing to unfocused topbar Start/flyouts/panes
 mod charms_host; // winrust-rt: what the charms use of the bar
 pub(crate) mod start81_swatches; // Windows 8.1 Personalize swatch palette (plain numeric colors)
 pub(crate) mod winaccent; // Windows accent <-> WinRust accent sync (loop-free)
@@ -214,6 +215,27 @@ struct Cds {
     p: *const u8,
 }
 static USAGE: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None); // launches per shortcut name, lower-case
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Pin2Req { Query(String), Toggle(String) }
+
+/// Pure parser for the `"PIN2"` WM_COPYDATA payload (UTF-16 code units with optional trailing NUL).
+fn pin2_request(units: &[u16]) -> Option<Pin2Req> {
+    if units.is_empty() {
+        return None;
+    }
+    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    let text = String::from_utf16_lossy(&units[..end]);
+    let (op, path) = text.split_once('\t')?;
+    if path.is_empty() {
+        return None;
+    }
+    match op {
+        "Q" => Some(Pin2Req::Query(path.to_string())),
+        "T" => Some(Pin2Req::Toggle(path.to_string())),
+        _ => None,
+    }
+}
 
 fn appdata_file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(name)
@@ -4230,6 +4252,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         WM_COPYDATA => {
             let data = &*(lp as *const Cds);
+            if data.dw == 0x5049_4E32 {
+                // "PIN2" from Explorer / file manager: "Q\t<path>" = query, "T\t<path>" = toggle. Updates PINNED in
+                // memory (PINS_GEN bump -> Data rebuild) and repaints an already-open Start at once.
+                let units = if data.cb >= 4 && data.cb % 2 == 0 && !data.p.is_null() {
+                    std::slice::from_raw_parts(data.p as *const u16, data.cb as usize / 2)
+                } else {
+                    &[]
+                };
+                return match pin2_request(units) {
+                    Some(Pin2Req::Query(path)) => if fly::start_pinned(&path) { 1 } else { 2 },
+                    Some(Pin2Req::Toggle(path)) => {
+                        if fly::start_pinned(&path) {
+                            fly::start_toggle(&path);
+                            fly::invalidate_starts();
+                            2
+                        } else {
+                            fly::start_pin(&path);
+                            fly::invalidate_starts();
+                            1
+                        }
+                    }
+                    None => 0,
+                };
+            }
             if data.dw == 0x5049_4E31 && data.cb >= 2 && data.cb % 2 == 0 && !data.p.is_null() {
                 let units = std::slice::from_raw_parts(data.p as *const u16, data.cb as usize / 2);
                 let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
@@ -4961,5 +5007,22 @@ mod restore_rect_tests {
         assert!(clamp_rect(&mut n, work));
         assert_eq!((n.left, n.top, n.right, n.bottom), (0, 0, 1920, 1040));
         assert!(!clamp_rect(&mut n, work));
+    }
+}
+
+
+#[cfg(test)]
+mod pin2_tests {
+    use super::{pin2_request, Pin2Req};
+
+    #[test]
+    fn pin2_protocol_parses_query_toggle_and_rejects_garbage() {
+        let q: Vec<u16> = "Q\tC:\\Users\\Me\\Desktop\\Folder.lnk\0".encode_utf16().collect();
+        assert_eq!(pin2_request(&q), Some(Pin2Req::Query("C:\\Users\\Me\\Desktop\\Folder.lnk".into())));
+        let t: Vec<u16> = "T\tC:\\Tools\\App.exe".encode_utf16().collect();
+        assert_eq!(pin2_request(&t), Some(Pin2Req::Toggle("C:\\Tools\\App.exe".into())));
+        assert_eq!(pin2_request(&"Q\t".encode_utf16().collect::<Vec<_>>()), None);
+        assert_eq!(pin2_request(&"X\tfoo".encode_utf16().collect::<Vec<_>>()), None);
+        assert_eq!(pin2_request(&[]), None);
     }
 }

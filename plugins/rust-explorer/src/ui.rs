@@ -248,16 +248,42 @@ pub fn toggle_checkboxes() {
 }
 
 unsafe fn checkbox(dc: HDC, r: RECT, selected: bool) {
-    let (pen, old) = (CreatePen(PS_SOLID, 1, if selected { pal().accent } else { pal().dim }), SelectObject(dc, GetStockObject(NULL_BRUSH)));
+    // Solid interior fill (the old NULL_BRUSH left the row/highlight color showing through and drew an accent tick on an
+    // accent highlight, so the tick vanished). Checked = solid accent box + crisp white tick; unchecked = dark fill.
+    let interior = if selected { pal().accent } else { mix(listbg(), pal().text, 0.08) };
+    let border = if selected { pal().accent } else { pal().dim };
+    let brush = CreateSolidBrush(interior);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_brush = SelectObject(dc, brush);
     let old_pen = SelectObject(dc, pen);
     RoundRect(dc, r.left, r.top, r.right, r.bottom, sc(4), sc(4));
     if selected {
-        let points = [POINT { x: r.left + sc(4), y: r.top + sc(8) }, POINT { x: r.left + sc(7), y: r.top + sc(11) }, POINT { x: r.right - sc(3), y: r.top + sc(4) }];
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        let tpen = CreatePen(PS_SOLID, sc(2).max(2), 0x00FF_FFFF);
+        let old_tpen = SelectObject(dc, tpen);
+        let points = [
+            POINT { x: r.left + w * 22 / 100, y: r.top + h * 52 / 100 },
+            POINT { x: r.left + w * 42 / 100, y: r.top + h * 72 / 100 },
+            POINT { x: r.left + w * 80 / 100, y: r.top + h * 28 / 100 },
+        ];
         Polyline(dc, points.as_ptr(), points.len() as i32);
+        SelectObject(dc, old_tpen);
+        DeleteObject(tpen);
     }
+    SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
-    SelectObject(dc, old);
+    DeleteObject(brush);
     DeleteObject(pen);
+}
+
+/// The one checkbox box rect shared by the details and thumbnails painters so what is painted is exactly where clicks land.
+fn checkbox_box_at(r: RECT, thumbs: bool, col0_x: i32) -> RECT {
+    if thumbs {
+        rc(r.left + sc(4), r.top + sc(4), r.left + sc(22), r.top + sc(22))
+    } else {
+        rc(col0_x + sc(6), (r.top + r.bottom - sc(18)) / 2, col0_x + sc(24), (r.top + r.bottom + sc(18)) / 2)
+    }
 }
 
 unsafe fn all_selected(list: HWND) -> bool {
@@ -350,7 +376,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
             SendMessageW(list, LVM_GETITEMRECT, i, &mut r as *mut _ as isize);
             let selected = SendMessageW(list, LVM_GETITEMSTATE, i, LVIS_SELECTED as isize) as u32 & LVIS_SELECTED != 0;
-            let box_rc = rc(r.left + sc(4), r.top + sc(4), r.left + sc(22), r.top + sc(22));
+            let box_rc = checkbox_box_at(r, true, r.left);
             checkbox(cd.nmcd.hdc, box_rc, selected);
         }
         return match cd.nmcd.dwDrawStage {
@@ -432,7 +458,7 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let (mut iw, mut ih) = (0, 0);
             ImageList_GetIconSize(himl as _, &mut iw, &mut ih);
             let box_w = if checkboxes() {
-                let box_rc = rc(x[0] + sc(6), (r.top + r.bottom - sc(18)) / 2, x[0] + sc(24), (r.top + r.bottom + sc(18)) / 2);
+                let box_rc = checkbox_box_at(r, false, x[0]);
                 checkbox(dc, box_rc, sel);
                 sc(26)
             } else {
@@ -495,17 +521,37 @@ unsafe fn checkbox_hit(list: HWND, x: i32, y: i32) -> Option<usize> {
     }
     let mut r = RECT { left: LVIR_BOUNDS as i32, ..std::mem::zeroed() };
     SendMessageW(list, LVM_GETITEMRECT, i as usize, &mut r as *mut _ as isize);
-    let on = if thumbs {
-        inside(&rc(r.left, r.top, r.left + sc(28), r.top + sc(28)), x, y)
-    } else {
-        inside(&rc(r.left, r.top, r.left + sc(34), r.bottom), x, y)
-    };
+    // Hit zone = the shared painted box expanded slightly for fat fingers (never drifts from what is drawn).
+    let b = checkbox_box_at(r, thumbs, r.left);
+    let on = inside(&rc(b.left - sc(6), b.top - sc(6), b.right + sc(8), b.bottom + sc(6)), x, y);
     on.then_some(i as usize)
 }
 
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
+/// Touch-only subclass for the desktop (`desk()`) `LVS_ICON` list: the desktop list intentionally does NOT take
+/// `list_sub` (whose list background/theme styling would break see-through desktop labels), so touch pan / tap / hold
+/// had no handler on desktop icons at all. Keeps desktop styling untouched and adds `touchpan` + `WM_NCDESTROY` cleanup.
+pub unsafe extern "system" fn touch_list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if let Some(r) = crate::touchpan::handle_msg(h, crate::touchpan::Kind::List, m, wp, lp, sc(8).max(6)) {
+        return r;
+    }
+    if m == WM_NCDESTROY {
+        RemoveWindowSubclass(h, Some(touch_list_sub), 0x7441);
+    }
+    DefSubclassProc(h, m, wp, lp)
+}
+
+pub fn attach_desk_touch(list: HWND) {
+    if !list.is_null() {
+        unsafe { SetWindowSubclass(list, Some(touch_list_sub), 0x7441, 0); }
+    }
+}
+
 unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if let Some(r) = crate::touchpan::handle_msg(h, crate::touchpan::Kind::List, m, wp, lp, sc(8).max(6)) {
+        return r;
+    }
     if m == WM_ERASEBKGND && wp != 0 {
         let mut client = RECT::default();
         GetClientRect(h, &mut client);
@@ -782,13 +828,13 @@ unsafe fn paint_chrome(hwnd: HWND) {
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
 
-    // Windows 11 / Chrome style: the window controls share the tab strip instead of a separate title bar.
+    // Windows 10 caption buttons (same painter as WinRust Settings / Task Manager via client_frame).
     SelectObject(dc, f_txt);
     let maximized = IsZoomed(GetParent(hwnd)) != 0;
-    for (k, r, glyph) in [(MIN, l.min, "─"), (MAX, l.max, if maximized { "❐" } else { "□" }), (EXIT, l.exit, "✕")] {
-        let danger = k == EXIT && hot == EXIT;
-        glow(dc, k, r, pal().bg, if k == EXIT { 0x001c2bc4 } else { pal().hover }, 0, hot == k);
-        text(dc, glyph, r, if danger { 0x00ffffff } else { pal().text }, DT_CENTER);
+    let face = mix(pal().bg, pal().text, 0.06);
+    let dpi = (SCALE.get() * 96.0).round() as i32;
+    for (k, r, kind) in [(MIN, l.min, 0u8), (MAX, l.max, 1u8), (EXIT, l.exit, 2u8)] {
+        winrust_common::client_frame::paint_caption_button(dc, kind, r, hot == k, hot == k, maximized, dpi, face, pal().text);
     }
 
     // toolbar buttons
@@ -1229,7 +1275,7 @@ fn nav_clamp(cur: i32, by: i32, content: i32, view: i32) -> i32 {
     (cur + by).min(content - view).max(0)
 }
 
-unsafe fn nav_scroll(hwnd: HWND, by: i32) {
+pub(crate) unsafe fn nav_scroll(hwnd: HWND, by: i32) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     let content = NAV.with_borrow(|n| n.iter().map(nav_h).sum::<i32>()) + sc(16);
@@ -1331,7 +1377,14 @@ unsafe fn paint_nav(hwnd: HWND) {
     EndPaint(hwnd, &ps);
 }
 
+thread_local! {
+    static NAV_WHEEL_FRAC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
 pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if let Some(r) = crate::touchpan::handle_msg(h, crate::touchpan::Kind::Nav, m, wp, lp, sc(8).max(6)) {
+        return r;
+    }
     let y = ((lp >> 16) & 0xFFFF) as i16 as i32;
     match m {
         WM_PAINT => paint_nav(h),
@@ -1345,7 +1398,13 @@ pub unsafe extern "system" fn nav_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSELEAVE => { NAVHOT.set(-1); InvalidateRect(h, ptr::null(), 0); }
         // one wheel notch (120) = two rows
-        WM_MOUSEWHEEL => nav_scroll(h, -i32::from((wp >> 16) as u16 as i16) * sc(NAV_ROW * 2) / 120),
+        WM_MOUSEWHEEL => {
+            let delta = winrust_common::scroll::wheel_delta(wp);
+            let mut frac = NAV_WHEEL_FRAC.get();
+            let px = winrust_common::scroll::wheel_scroll_px(&mut frac, delta, sc(NAV_ROW * 2) as f32);
+            NAV_WHEEL_FRAC.set(frac);
+            if px != 0 { nav_scroll(h, px); }
+        }
         WM_RBUTTONUP => {
             if let Some(i) = nav_hit(y) { PostMessageW(GetParent(h), WM_UI, 22, i as isize); }
         }
@@ -1376,6 +1435,18 @@ mod nav_tests {
 #[cfg(test)]
 mod chrome_layout_tests {
     use super::*;
+
+    #[test]
+    fn checkbox_box_geometry_matches_painted_and_hit_locations() {
+        SCALE.set(1.0);
+        let r = RECT { left: 10, top: 100, right: 410, bottom: 130 };
+        let details = checkbox_box_at(r, false, r.left);
+        assert_eq!((details.left - r.left, details.top + details.bottom - 2 * 115), (6, 0), "details box centred vertically on the row");
+        assert_eq!(details.right - details.left, 18);
+        let thumbs = checkbox_box_at(r, true, r.left);
+        assert_eq!((thumbs.left - r.left, thumbs.top - r.top), (4, 4));
+        assert_eq!(thumbs.right - thumbs.left, 18);
+    }
 
     #[test]
     fn caption_controls_fit_and_hit_at_surface_dpi() {

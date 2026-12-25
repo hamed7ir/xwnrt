@@ -81,9 +81,40 @@ fn clip_text(h: HWND, s: &str) {
 
 fn start_file() -> PathBuf { PathBuf::from(env::var_os("APPDATA").unwrap_or_default()).join("topbar-start.txt") }
 
-/// What Start and the bar can show as an app: programs and shortcuts.
+/// What Start can show and launch: programs, shortcuts (`.lnk`/`.url`), scripts, and folders (desktop folders included).
 fn pinnable(p: &Path) -> bool {
-    p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("exe") || e.eq_ignore_ascii_case("lnk"))
+    if p.is_dir() {
+        return true;
+    }
+    p.is_file() && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["exe", "lnk", "url", "bat", "cmd", "com", "msi"].iter().any(|x| e.eq_ignore_ascii_case(x))
+    })
+}
+
+/// Asks the running bar to query (`q=true`) or toggle (`q=false`) a Start pin via WM_COPYDATA "PIN2".
+/// Returns `Some(true)` = now pinned, `Some(false)` = now not pinned, `None` = bar not reachable (caller falls back to file).
+fn start_pin_ipc(h: HWND, p: &Path, query_only: bool) -> Option<bool> {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    let op = if query_only { "Q" } else { "T" };
+    let text = w(&format!("{op}\t{}", p.to_string_lossy()));
+    let mut r = 0usize;
+    let ok = unsafe {
+        let bar = FindWindowW(w("topbar").as_ptr(), ptr::null());
+        if bar.is_null() {
+            false
+        } else {
+            let c = COPYDATASTRUCT { dwData: 0x5049_4E32, cbData: (text.len() * 2) as u32, lpData: text.as_ptr() as *mut _ };
+            SendMessageTimeoutW(bar, WM_COPYDATA, h as usize, &c as *const _ as isize, SMTO_ABORTIFHUNG, 2000, &mut r) != 0
+        }
+    };
+    if !ok {
+        return None;
+    }
+    match r {
+        1 => Some(true),
+        2 => Some(false),
+        _ => None,
+    }
 }
 
 fn start_pins() -> Vec<String> {
@@ -92,7 +123,11 @@ fn start_pins() -> Vec<String> {
 
 /// Adds `p` to the Start panel's list or takes it out: one path per line in topbar-start.txt, which the panel reads
 /// again every time it opens.
-fn toggle_start(p: &Path) {
+fn toggle_start(h: HWND, p: &Path) {
+    if start_pin_ipc(h, p, false).is_some() {
+        return;
+    }
+    // Fallback when topbar is not running: write the file directly, which the next Start open loads.
     let me = p.to_string_lossy().into_owned();
     let mut v = start_pins();
     let n = v.len();
@@ -195,7 +230,7 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
     }
     if let Some(p) = one.filter(|p| pinnable(p)) {
         let me = p.to_string_lossy();
-        let pinned = start_pins().iter().any(|l| l.eq_ignore_ascii_case(&me));
+        let pinned = start_pin_ipc(h, p, true).unwrap_or_else(|| start_pins().iter().any(|l| l.eq_ignore_ascii_case(&me)));
         m.item(PIN_START, if pinned { "\u{E77A}" } else { "\u{E718}" }, if pinned { t!("Открепить от начального экрана", "Unpin from Start", ja: "スタートからピン留めを外す", pt: "Desafixar de Iniciar", zh: "从“开始”屏幕取消固定") } else { t!("Закрепить на начальном экране", "Pin to Start", ja: "スタートにピン留めする", pt: "Fixar em Iniciar", zh: "固定到“开始”屏幕") });
         m.item(PIN_BAR, "\u{E718}", t!("Закрепить на панели задач", "Pin to taskbar", ja: "タスク バーにピン留めする", pt: "Fixar na barra de tarefas", zh: "固定到任务栏"));
     }
@@ -213,7 +248,7 @@ pub fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf]) {
             MENU_TERM => open_term(folder.map_or(dir, |p| p.as_path())),
             MENU_CODE => open_code(&paths[0]),
             MENU_PIN => ui::toggle_pin(&paths[0]),
-            PIN_START => toggle_start(&paths[0]),
+            PIN_START => toggle_start(h, &paths[0]),
             PIN_BAR => pin_to_bar(h, &paths[0]),
             CUT | COPY => { let _ = sh::clip_set(h, paths, id == CUT); }
             PASTE => if let Some(p) = folder { paste(h, p); },

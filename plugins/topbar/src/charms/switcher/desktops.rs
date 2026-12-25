@@ -160,6 +160,7 @@ pub(super) fn modal() -> bool { BROWSER.with_borrow(|state| state.as_ref().is_so
 
 pub(super) unsafe fn reset(window: HWND) {
     for timer in [LOAD, PREVIEW, SCROLL] { KillTimer(window, timer); }
+    SCROLL_WHEEL_POS.set(None);
     if let Some(state) = BROWSER.take() {
         for entry in state.entries {
             if let Some((thumb, _)) = entry.thumb.filter(|(thumb, _)| *thumb != 0) {
@@ -265,6 +266,7 @@ impl Browser {
             if rect.top - self.scroll < self.top() { self.scroll = rect.top - self.top(); }
             if rect.bottom - self.scroll > self.height { self.scroll = rect.bottom - self.height; }
             self.scroll_target = self.scroll;
+            SCROLL_WHEEL_POS.set(None);
             self.clamp();
         }
     }
@@ -631,10 +633,21 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
     match message {
         WM_TIMER if wp == SCROLL => {
             let moving = BROWSER.with_borrow_mut(|state| state.as_mut().is_some_and(|state| {
-                let remaining = state.scroll_target - state.scroll;
-                state.scroll += if remaining.abs() <= 3 { remaining } else { remaining / 3 };
-                state.scrolling = state.scroll != state.scroll_target;
-                state.scrolling
+                if let Some((pos, last)) = SCROLL_WHEEL_POS.get() {
+                    let dt = (last.elapsed().as_secs_f32() * 1000.0).clamp(1.0, 64.0);
+                    let n = winrust_common::scroll::chase_step(pos, state.scroll_target as f32, dt, winrust_common::scroll::WHEEL_CHASE_TAU_MS);
+                    let done = (n - state.scroll_target as f32).abs() < 0.01;
+                    SCROLL_WHEEL_POS.set(if done { None } else { Some((n, std::time::Instant::now())) });
+                    state.scroll = if done { state.scroll_target } else { n.round() as i32 };
+                    state.clamp();
+                    state.scrolling = !done;
+                    !done
+                } else {
+                    let remaining = state.scroll_target - state.scroll;
+                    state.scroll += if remaining.abs() <= 3 { remaining } else { remaining / 3 };
+                    state.scrolling = state.scroll != state.scroll_target;
+                    state.scrolling
+                }
             }));
             if !moving { KillTimer(window, SCROLL); }
             refresh(window);
@@ -651,6 +664,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 if let Some((origin, start, moved)) = state.press {
                     if moved || (y - origin).abs() >= sc(8) {
                         state.press = Some((origin, start, true));
+                        SCROLL_WHEEL_POS.set(None);
                         state.scroll = start + origin - y;
                         state.scroll_target = state.scroll;
                         state.clamp();
@@ -707,8 +721,14 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             }
         }
         WM_MOUSEWHEEL => {
+            let delta = winrust_common::scroll::wheel_delta(wp);
             BROWSER.with_borrow_mut(|state| if let Some(state) = state {
-                state.scroll_target -= (wp >> 16) as i16 as i32 * sc(75) / 120;
+                let mut frac = SCROLL_WHEEL_FRAC.get();
+                let step = winrust_common::scroll::wheel_scroll_px(&mut frac, delta, sc(144) as f32);
+                SCROLL_WHEEL_FRAC.set(frac);
+                let pos = SCROLL_WHEEL_POS.get().map(|(p, _)| p).unwrap_or(state.scroll as f32);
+                SCROLL_WHEEL_POS.set(Some((pos, std::time::Instant::now())));
+                state.scroll_target = state.scroll_target.saturating_add(step);
                 state.clamp();
             });
             schedule_scroll(window);
@@ -757,6 +777,11 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         _ => return None,
     }
     Some(0)
+}
+
+thread_local! {
+    static SCROLL_WHEEL_FRAC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+    static SCROLL_WHEEL_POS: std::cell::Cell<Option<(f32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
 unsafe fn schedule_scroll(window: HWND) {

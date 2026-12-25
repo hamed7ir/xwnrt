@@ -189,6 +189,7 @@ thread_local! {
     static DEVS: RefCell<HashMap<isize, Option<Dev>>> = RefCell::new(HashMap::new());
     static INPUT_SEEN: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static TRACK: RefCell<Tracker> = RefCell::new(Tracker::default());
+    static TIP_DOWN: RefCell<HashSet<(usize, u32)>> = RefCell::new(HashSet::new());
     static ORIENT: RefCell<(u32, u64)> = const { RefCell::new((0, 0)) };
 }
 
@@ -292,6 +293,94 @@ fn screen_x(u: f32, v: f32, orient: u32) -> f32 {
         3 => 1.0 - v, // DMDO_270
         _ => u,
     }
+}
+
+/// The digitizer's (u, v) (0..1) to the screen's (x, y) (0..1) as the display is turned now; matches `screen_x`.
+fn screen_uv(u: f32, v: f32, orient: u32) -> (f32, f32) {
+    match orient {
+        1 => (v, 1.0 - u),       // DMDO_90
+        2 => (1.0 - u, 1.0 - v), // DMDO_180
+        3 => (1.0 - v, u),       // DMDO_270
+        _ => (u, v),
+    }
+}
+
+/// New touch tip-downs in physical screen pixels from a `WM_INPUT`, independent of the edge-gesture settings and of
+/// edge capture strips: raw input sees every touch contact on the digitizer, so tapping outside an open charm pane
+/// closes it even when Windows does not promote touch to a mouse click (or promotes it on a window that swallows it).
+pub unsafe fn touch_tips_from_input(lp: LPARAM) -> Vec<(i32, i32)> {
+    let mut out = Vec::new();
+    let mut size = 0u32;
+    GetRawInputData(lp as HRAWINPUT, RID_INPUT, null_mut(), &mut size, size_of::<RAWINPUTHEADER>() as u32);
+    if size == 0 || size > 1 << 16 {
+        return out;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if GetRawInputData(lp as HRAWINPUT, RID_INPUT, buf.as_mut_ptr().cast(), &mut size, size_of::<RAWINPUTHEADER>() as u32) == u32::MAX {
+        return out;
+    }
+    let raw = &*(buf.as_ptr() as *const RAWINPUT);
+    if raw.header.dwType != RIM_TYPEHID {
+        return out;
+    }
+    let dev = raw.header.hDevice as isize;
+    let (each, count) = (raw.data.hid.dwSizeHid as usize, raw.data.hid.dwCount as usize);
+    let data_at = std::ptr::addr_of!(raw.data.hid.bRawData) as usize - buf.as_ptr() as usize;
+    if each == 0 || count == 0 || data_at + each * count > buf.len() {
+        return out;
+    }
+    let Some(hid) = hid() else { return out };
+    let orient = orientation();
+    let sw = GetSystemMetrics(SM_CXSCREEN).max(1) as f32;
+    let sh = GetSystemMetrics(SM_CYSCREEN).max(1) as f32;
+    DEVS.with_borrow_mut(|devs| {
+        let Some(d) = devs.entry(dev).or_insert_with(|| load(dev as HANDLE)).as_ref() else { return };
+        if d.usage_page != 0x0D || d.usage != 0x04 {
+            return; // touchscreens only (not pen)
+        }
+        let ppd = d.pp.as_ptr() as PHIDP_PREPARSED_DATA;
+        let mut now_down: HashSet<u32> = HashSet::new();
+        let mut candidates: Vec<(u32, f32, f32)> = Vec::new();
+        for r in 0..count {
+            let report = buf.as_ptr().add(data_at + r * each) as *mut u8;
+            for f in &d.fingers {
+                let mut usages = [0u16; 16];
+                let mut n = usages.len() as u32;
+                let tip = (hid.usages)(HidP_Input, 0x0D, f.link, usages.as_mut_ptr(), &mut n, ppd, report, each as u32) == HIDP_STATUS_SUCCESS && usages[..n as usize].contains(&0x42);
+                if !tip {
+                    continue;
+                }
+                let (mut x, mut y, mut cid) = (0u32, 0u32, f.link as u32);
+                if (hid.value)(HidP_Input, 0x01, f.link, 0x30, &mut x, ppd, report, each as u32) != HIDP_STATUS_SUCCESS
+                    || (hid.value)(HidP_Input, 0x01, f.link, 0x31, &mut y, ppd, report, each as u32) != HIDP_STATUS_SUCCESS
+                {
+                    continue;
+                }
+                _ = (hid.value)(HidP_Input, 0x0D, f.link, 0x51, &mut cid, ppd, report, each as u32);
+                let norm = |v: u32, (lo, hi): (i32, i32)| if hi > lo { ((v as i32 - lo) as f32 / (hi - lo) as f32).clamp(0.0, 1.0) } else { 0.0 };
+                let (sx, sy) = screen_uv(norm(x, f.x), norm(y, f.y), orient);
+                now_down.insert(cid);
+                candidates.push((cid, sx, sy));
+            }
+        }
+        let dev_key = dev as usize;
+        let prev: HashSet<u32> = TIP_DOWN.with_borrow_mut(|m| {
+            let prev: HashSet<u32> = m.iter().filter(|(dv, _)| *dv == dev_key).map(|(_, id)| *id).collect();
+            m.retain(|(dv, _)| *dv != dev_key);
+            for cid in &now_down {
+                m.insert((dev_key, *cid));
+            }
+            prev
+        });
+        for (cid, sx, sy) in candidates {
+            if !prev.contains(&cid) {
+                let px = (sx * (sw - 1.0)).round() as i32;
+                let py = (sy * (sh - 1.0)).round() as i32;
+                out.push((px, py));
+            }
+        }
+    });
+    out
 }
 
 /// A WM_INPUT: every finger of every report it carries goes through the tracker. The gesture it ends, if any.
@@ -444,6 +533,19 @@ mod tests {
             out.extend(t.feed(id, false, *xs.last().unwrap(), now + 10));
         }
         out
+    }
+
+    #[test]
+    fn screen_uv_matches_screen_x_and_rotates_corners() {
+        for orient in 0..=3u32 {
+            for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0), (0.25, 0.75)] {
+                let (sx, sy) = screen_uv(u, v, orient);
+                assert!((sx - screen_x(u, v, orient)).abs() < 1e-6);
+                assert!((0.0..=1.0).contains(&sy), "orient {orient} sy in 0..1");
+            }
+        }
+        assert_eq!(screen_uv(1.0, 0.5, 0), (1.0, 0.5)); // right edge stays right edge upright
+        assert_eq!(screen_uv(0.0, 0.0, 2), (1.0, 1.0)); // 180 deg flips both
     }
 
     #[test]

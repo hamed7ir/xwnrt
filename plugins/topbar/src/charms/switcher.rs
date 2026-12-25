@@ -180,7 +180,14 @@ fn native_watch() {
 }
 
 pub fn is_open() -> bool {
-    with(|s| s.open)
+    let (open, wnd) = with(|s| (s.open, s.wnd as HWND));
+    open && !wnd.is_null() && unsafe { IsWindow(wnd) != 0 }
+}
+
+/// True when the switcher strip window is still visible on screen (used by outside-click dismissal).
+pub(super) fn any_visible() -> bool {
+    let wnd = with(|s| s.wnd as HWND);
+    unsafe { !wnd.is_null() && IsWindow(wnd) != 0 && IsWindowVisible(wnd) != 0 }
 }
 
 pub(super) fn modal() -> bool { desktops::modal() }
@@ -259,8 +266,8 @@ unsafe fn show() {
     let (mon, _) = draw::monitor();
     let (w, h) = (sc(STRIP_W), mon.bottom - mon.top);
     let rest = rc(mon.left, mon.top, mon.left + w, mon.bottom);
-    let wnd = with(|s| s.wnd);
-    let wnd = if wnd == 0 { draw::new_window(CLS, true) } else { wnd as HWND };
+    let wnd = with(|s| s.wnd as HWND);
+    let wnd = if wnd.is_null() || IsWindow(wnd) == 0 { draw::new_window(CLS, true) } else { wnd };
     if wnd.is_null() { return; }
     desktops::reset(wnd);
     SetWindowPos(wnd, HWND_TOPMOST, rest.left - w, rest.top, w, h, SWP_NOACTIVATE);
@@ -273,7 +280,11 @@ unsafe fn show() {
     draw::set_fade(wnd, 0);
     ShowWindow(wnd, SW_SHOWNOACTIVATE);
     draw::focus(wnd);
-    SetTimer(wnd, T_ANIM, 15, None);
+    if SetTimer(wnd, T_ANIM, 15, None) == 0 {
+        with(|s| { s.t0 = None; s.opening = false; s.fade = 255; });
+        draw::set_fade(wnd, 255);
+        SetWindowPos(wnd, std::ptr::null_mut(), rest.left, rest.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 pub unsafe fn alt_tab(back: bool) {
@@ -308,12 +319,17 @@ unsafe fn register_thumbnail(host: HWND, source: HWND) -> Option<(isize, SIZE)> 
 }
 
 pub unsafe fn close() {
-    let (open, wnd) = with(|s| (s.open, s.wnd));
-    if !open {
+    let (open, wnd) = with(|s| (s.open, s.wnd as HWND));
+    let alive = !wnd.is_null() && IsWindow(wnd) != 0;
+    let vis = alive && IsWindowVisible(wnd) != 0;
+    if !open && !vis {
         return;
     }
     with(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
-    SetTimer(wnd as HWND, T_ANIM, 15, None);
+    if !alive || style::reduce_motion() || SetTimer(wnd, T_ANIM, 15, None) == 0 {
+        with(|s| s.t0 = None);
+        if alive { KillTimer(wnd, T_ANIM); ShowWindow(wnd, SW_HIDE); }
+    }
 }
 
 unsafe fn step() {
@@ -355,6 +371,16 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_TIMER if wp == T_ANIM => {
             step();
             0
+        }
+        WM_CLOSE => {
+            close();
+            0
+        }
+        WM_NCDESTROY => {
+            if with(|s| s.wnd as HWND) == h {
+                with(|s| { s.wnd = 0; s.open = false; s.t0 = None; s.opening = false; });
+            }
+            DefWindowProcW(h, m, wp, lp)
         }
         WM_ERASEBKGND => 1,
         WM_PAINT => {

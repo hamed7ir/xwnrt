@@ -717,6 +717,16 @@ unsafe fn font(px: i32, weight: i32, face: &str) -> HFONT {
     CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, w(face).as_ptr())
 }
 
+thread_local! {
+    static NEXT_TOUCH_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Hints that the next `popup()` on this thread was triggered by touch (used by deferred touch-hold menus posted with
+/// `PostMessageW`, where `GetCurrentInputMessageSource` / `GetMessageExtraInfo` would otherwise report mouse or none).
+pub fn note_touch_open() {
+    NEXT_TOUCH_OPEN.with(|c| c.set(true));
+}
+
 /// Was this menu opened by touch / pen (taller rows) or the keyboard (first row lit, access keys shown)?
 unsafe fn opened_by() -> (bool, bool) {
     let mut src: INPUT_MESSAGE_SOURCE = std::mem::zeroed();
@@ -744,7 +754,8 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
     }
     unsafe {
         gdiplus();
-        let (touch, keys) = opened_by();
+        let (touch0, keys) = opened_by();
+        let touch = touch0 || NEXT_TOUCH_OPEN.with(|c| c.replace(false));
         let keys = keys || matches!(at, At::Keys(..));
         let mut pt = POINT { x: 0, y: 0 };
         match at {
