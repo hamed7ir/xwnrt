@@ -1261,6 +1261,29 @@ unsafe fn reveal(li: usize, row: usize) {
 /// One message of the menu's loop; true = handled here (not dispatched).
 unsafe fn handle(msg: &MSG) -> bool {
     let m = msg.message;
+    if m == WM_POINTERDOWN {
+        // Touch WM_POINTER* messages bypass legacy SetCapture, and Start claims PT_TOUCH WM_POINTERDOWN without calling
+        // DefWindowProcW (so no WM_LBUTTONDOWN is promoted either). A finger tapping outside the menu used to be dispatched
+        // straight to Start's window procedure: the menu stayed open while the tile underneath got pressed. Dismiss and
+        // swallow an outside pointer-down, like Windows menus swallow outside clicks; inside-menu touches keep their
+        // normal DefWindowProc mouse-promotion path below.
+        let outside = S.with_borrow(|s| {
+            s.as_ref().is_some_and(|s| {
+                let mut pt = POINT { x: (msg.lParam & 0xFFFF) as u16 as i16 as i32, y: ((msg.lParam >> 16) & 0xFFFF) as u16 as i16 as i32 };
+                let id = (msg.wParam & 0xFFFF) as u32;
+                let mut pi = windows_sys::Win32::UI::Input::Pointer::POINTER_INFO::default();
+                if windows_sys::Win32::UI::Input::Pointer::GetPointerInfo(id, &mut pi) != 0 {
+                    pt = pi.ptPixelLocation;
+                }
+                matches!(hit(s, pt), Hit::Outside)
+            })
+        });
+        if outside {
+            finish(Done::Cancel);
+            return true;
+        }
+        return false;
+    }
     // Clicking another window can take mouse capture before that click reaches us. Do not leave a no-activate popup stuck open.
     if m == WM_CANCELMODE || m == WM_CAPTURECHANGED {
         let root = S.with_borrow(|s| s.as_ref().and_then(|s| s.levels.first().map(|l| l.hwnd)));
@@ -2174,5 +2197,83 @@ mod tests {
         let Sub::Ours(sub) = &rows[0].sub else { panic!("tile lost its submenu") };
         assert_eq!(sub.len(), 1);
         assert!(sub[0].act == Act::Ours(42));
+    }
+
+    #[test]
+    fn outside_touch_pointer_down_cancels_and_is_swallowed_not_dispatched() {
+        // Drives the real modal-loop filter handle() with a synthetic WM_POINTERDOWN. Unknown pointer id falls back to
+        // lParam screen coordinates, so the test needs no window and no real finger.
+        unsafe {
+            let rows = vec![Row::sep()];
+            let mon = RECT { left: 0, top: 0, right: 2400, bottom: 2400 };
+            let mk_session = || Session {
+                scroll_only: false,
+                owner: null_mut(),
+                levels: vec![Level {
+                    hwnd: null_mut(),
+                    rows: rows.clone(),
+                    ys: vec![(0, 40)],
+                    content_h: 40,
+                    scrolling: false,
+                    w: 220,
+                    h: 80,
+                    x: 100,
+                    y: 100,
+                    scroll: 0,
+                    hot: None,
+                    from: 0,
+                    shell_menu: null_mut(),
+                    reread_until: 0,
+                    sig: 0,
+                    dwm_round: false,
+                    own: false,
+                    repaint_until: 0,
+                }],
+                shell: None,
+                filters: Filters { verbs: vec![], labels: vec![] },
+                touch: true,
+                cues: false,
+                scale: 1.0,
+                fonts: std::mem::zeroed(),
+                done: None,
+                armed: true,
+                open_pt: POINT { x: 150, y: 120 },
+                pick_pt: POINT { x: 150, y: 120 },
+                pending: None,
+                drag: None,
+                fg: null_mut(),
+                alt_alone: false,
+                mon,
+                work: mon,
+            };
+            let pm_msg = |x: i32, y: i32| MSG {
+                hwnd: null_mut(),
+                message: WM_POINTERDOWN,
+                wParam: 0x77_0000 + 1, // high bits ignored: id = 1 (no live pointer 1 during unit test)
+                lParam: (((y as u32) & 0xFFFF) << 16 | ((x as u32) & 0xFFFF)) as isize,
+                time: 0,
+                pt: POINT { x, y },
+            };
+
+            S.set(Some(mk_session()));
+            // Far outside (on the Start tiles behind the menu): handled/swallowed and menu cancelled.
+            assert!(handle(&pm_msg(20, 500)));
+            assert!(S.with_borrow(|s| s.as_ref().is_some_and(|s| matches!(s.done, Some(Done::Cancel)))));
+
+            // Right edge is exclusive (x=320 is outside w=220 from x=100).
+            S.set(Some(mk_session()));
+            assert!(handle(&pm_msg(320, 120)));
+            assert!(S.with_borrow(|s| s.as_ref().is_some_and(|s| s.done.is_some())));
+
+            // Inside the menu: NOT consumed here (returns false so normal menu touch handling promotes mouse messages),
+            // and menu stays open.
+            S.set(Some(mk_session()));
+            assert!(!handle(&pm_msg(150, 110)));
+            assert!(S.with_borrow(|s| s.as_ref().is_some_and(|s| s.done.is_none())));
+            assert!(!handle(&pm_msg(100, 100)));
+            assert!(!handle(&pm_msg(319, 179)));
+            assert!(S.with_borrow(|s| s.as_ref().is_some_and(|s| s.done.is_none())));
+            S.set(None);
+        }
     }
 }
