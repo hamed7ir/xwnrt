@@ -826,7 +826,7 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
             return Pick::None;
         }
         SetCapture(root);
-        SetTimer(root, T_TICK, 40, None);
+        SetTimer(root, T_TICK, 120, None);
         let mut msg: MSG = std::mem::zeroed();
         loop {
             if S.with_borrow(|s| s.as_ref().is_none_or(|s| s.done.is_some())) {

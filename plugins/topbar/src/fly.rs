@@ -1922,12 +1922,12 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
                     std::thread::spawn(|| sleep_now());
                 }
                 2 => {
-                    let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::system_tool("shutdown.exe")).args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
                 }
                 4 => start::sign_out(),
                 5 => start::switch_user(),
                 _ => {
-                    let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+                    let _ = Command::new(winrust_common::system_tool("shutdown.exe")).args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
                 }
             }
         }
@@ -2222,10 +2222,10 @@ pub(crate) fn charm_power_exec(choice: u8) {
             std::thread::spawn(|| sleep_now());
         }
         1 => {
-            let _ = Command::new("shutdown").args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+            let _ = Command::new(winrust_common::system_tool("shutdown.exe")).args(["/s", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
         }
         _ => {
-            let _ = Command::new("shutdown").args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
+            let _ = Command::new(winrust_common::system_tool("shutdown.exe")).args(["/r", "/t", "0"]).creation_flags(NO_WINDOW).spawn();
         }
     }
 }

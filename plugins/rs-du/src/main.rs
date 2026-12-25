@@ -12,16 +12,43 @@ use winrust_common::mft::*;
 use std::{collections::{HashMap, HashSet}, env, fs, io::Write, path::{Path, PathBuf}};
 
 /// Bytes under `p`, not following symlinks/junctions.
-fn dir_size(p: &Path) -> u64 {
-    let Ok(rd) = fs::read_dir(p) else { return 0 };
-    rd.flatten().map(|e| match e.file_type() { Ok(t) if t.is_dir() => dir_size(&e.path()), Ok(t) if t.is_symlink() => 0, _ => e.metadata().map_or(0, |m| m.len()) }).sum()
+fn is_reparse(m: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    m.file_attributes() & 0x400 != 0 // FILE_ATTRIBUTE_REPARSE_POINT (junctions, mount points, symlinks)
 }
 
-fn wipe(p: &Path) {
+fn dir_size(p: &Path) -> u64 {
+    let Ok(rd) = fs::read_dir(p) else { return 0 };
+    rd.flatten().map(|e| {
+        let Ok(t) = e.file_type() else { return 0 };
+        if t.is_symlink() { return 0; }
+        let Ok(m) = e.metadata() else { return 0 };
+        if is_reparse(&m) { return 0; } // never follow a junction into another tree (or a loop)
+        if t.is_dir() { dir_size(&e.path()) } else { m.len() }
+    }).sum()
+}
+
+/// Nothing in `p` (modified or created) is newer than `age`. `age == 0` means everything.
+fn older(p: &Path, age: std::time::Duration) -> bool {
+    if age.is_zero() { return true; }
+    let Ok(m) = fs::symlink_metadata(p) else { return false };
+    [m.modified(), m.created()].into_iter().flatten().all(|t| t.elapsed().is_ok_and(|e| e >= age))
+}
+
+fn wipe(p: &Path, min_age: std::time::Duration) {
     if let Ok(rd) = fs::read_dir(p) {
         for e in rd.flatten() {
             let q = e.path();
-            let _ = if e.file_type().is_ok_and(|t| t.is_dir()) { fs::remove_dir_all(&q) } else { fs::remove_file(&q) }; // locked/in-use: skipped
+            let Ok(ft) = e.file_type() else { continue };
+            let reparse = ft.is_symlink() || e.metadata().is_ok_and(|m| is_reparse(&m));
+            if reparse { continue; } // never traverse or delete a link target from inside a wiped directory
+            if ft.is_dir() {
+                wipe(&q, min_age);
+                // Only remove subdirectories that themselves are older than min_age and now empty (never a fresh folder in use).
+                if older(&q, min_age) { let _ = fs::remove_dir(&q); }
+            } else if older(&q, min_age) {
+                let _ = fs::remove_file(&q); // locked/in-use: skipped
+            }
         }
     }
 }
@@ -116,7 +143,7 @@ mod tests {
         fs::write(d.join("a/b/f"), [0u8; 100]).unwrap();
         fs::write(d.join("g"), [0u8; 50]).unwrap();
         assert_eq!(dir_size(&d), 150);
-        wipe(&d);
+        wipe(&d, std::time::Duration::ZERO);
         assert!(d.is_dir() && dir_size(&d) == 0 && fs::read_dir(&d).unwrap().count() == 0);
         fs::remove_dir(&d).unwrap();
     }
@@ -129,5 +156,20 @@ mod tests {
         b[0x3C] = 0x48; b[0x40] = 1; b[0x58] = 0x40; // $DATA, non-resident, runlist at +0x40
         b[0x78..0x7F].copy_from_slice(&[0x21, 0x18, 0x34, 0x12, 0x11, 0x08, 0xFE]);
         assert_eq!(data_runs(&b).unwrap(), vec![(0x1234, 24), (0x1232, 8)]);
+    }
+
+    #[test]
+    fn wipe_respects_min_age_for_recent_files() {
+        let d = env::temp_dir().join("rs-du-test-wipe-age");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("recent/sub")).unwrap();
+        fs::write(d.join("recent/sub/new.txt"), [0u8; 10]).unwrap();
+        fs::write(d.join("fresh.txt"), [0u8; 10]).unwrap();
+        wipe(&d, std::time::Duration::from_secs(3600));
+        assert!(d.join("fresh.txt").is_file());
+        assert!(d.join("recent/sub/new.txt").is_file());
+        wipe(&d, std::time::Duration::ZERO);
+        assert!(d.is_dir() && fs::read_dir(&d).unwrap().count() == 0);
+        fs::remove_dir(&d).unwrap();
     }
 }

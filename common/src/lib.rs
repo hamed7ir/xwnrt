@@ -69,6 +69,31 @@ pub fn wlan_api() -> bool {
     })
 }
 
+/// Bare file name (no directory separators, no `..`) so a helper tool is only ever launched from System32.
+pub fn is_bare_tool_name(name: &str) -> bool {
+    !name.is_empty() && name != ".." && !name.contains("..") && !name.contains(['\\', '/', ':'])
+}
+
+/// Full path to a built-in tool in %SystemRoot%\System32 (e.g. shutdown.exe, schtasks.exe, reg.exe). Launching a bare tool
+/// name lets a planted exe in the current working directory or on PATH win binary-planting; never do that.
+pub fn system_tool(file_name: &str) -> PathBuf {
+    if !is_bare_tool_name(file_name) { return PathBuf::from(file_name); }
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() {
+        PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+    } else {
+        std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\Windows")).join("System32")
+    };
+    dir.join(file_name)
+}
+
+/// Lock a mutex without panicking if an earlier owner unwound while holding it (shell processes must not cascade-crash).
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
     std::env::var_os("ProgramFiles").map(|pf| PathBuf::from(pf).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
@@ -323,6 +348,32 @@ macro_rules! tf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bare_tool_names_and_system_tool_paths() {
+        assert!(super::is_bare_tool_name("shutdown.exe"));
+        assert!(super::is_bare_tool_name("schtasks.exe"));
+        assert!(!super::is_bare_tool_name(""));
+        assert!(!super::is_bare_tool_name(".."));
+        assert!(!super::is_bare_tool_name("..\\shutdown.exe"));
+        assert!(!super::is_bare_tool_name("sub/shutdown.exe"));
+        assert!(!super::is_bare_tool_name("C:\\shutdown.exe"));
+        let p = super::system_tool("shutdown.exe");
+        assert!(p.is_absolute(), "{}", p.display());
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("shutdown.exe"));
+        assert!(p.parent().is_some_and(|d| d.file_name().is_some_and(|n| n.eq_ignore_ascii_case("System32"))), "{}", p.display());
+    }
+
+    #[test]
+    fn lock_recovers_poisoned_mutex() {
+        let m = std::sync::Mutex::new(7u32);
+        let _ = std::panic::catch_unwind(|| {
+            let mut g = m.lock().unwrap();
+            *g = 9;
+            panic!("poison it");
+        });
+        assert!(m.is_poisoned());
+        assert_eq!(*super::lock(&m), 9);
+    }
     #[test]
     fn tests_run_in_russian() {
         assert_eq!(t!("да", "yes"), "да");

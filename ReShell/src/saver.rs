@@ -61,7 +61,7 @@ pub fn run(on: bool) -> i32 {
         if !hz_file().exists() { let _ = fs::write(hz_file(), cur.to_string()); } // remember for 'off'
         if !set_hz(60) { eprintln!("60 Hz not supported on this display"); }
     }
-    let mut kill = Command::new("taskkill");
+    let mut kill = Command::new(winrust_common::system_tool("taskkill.exe"));
     kill.arg("/F");
     for n in LAUNCHERS { kill.args(["/IM", &format!("{n}.exe")]); }
     let _ = kill.output(); // not running -> error exit, ignored on purpose

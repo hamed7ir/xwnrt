@@ -14,7 +14,7 @@ enum Risk { Safe, Rebuild, Ask }
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum How { Wipe, Remove, Quarantine }
 
-struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64 }
+struct Item { risk: Risk, how: How, label: String, note: &'static str, paths: Vec<PathBuf>, bytes: u64, min_age: Duration }
 
 fn size_of(p: &Path) -> u64 { if p.is_dir() { dir_size(p) } else { p.metadata().map_or(0, |m| m.len()) } }
 
@@ -42,7 +42,7 @@ fn rules() -> Vec<Item> {
     let (local, roam, home, win, pdata) = (var("LOCALAPPDATA"), var("APPDATA"), var("USERPROFILE"), var("SystemRoot"), var("ProgramData"));
     let at = |b: &Option<PathBuf>, rel: &[&str]| -> Vec<PathBuf> { b.iter().flat_map(|b| rel.iter().map(move |r| b.join(r))).collect() };
     let mut v: Vec<Item> = vec![];
-    let mut add = |risk, label: &str, note, paths: Vec<PathBuf>| v.push(Item { risk, how: How::Wipe, label: label.into(), note, paths, bytes: 0 });
+    let mut add = |risk, label: &str, note, paths: Vec<PathBuf>| v.push(Item { risk, how: How::Wipe, label: label.into(), note, paths, bytes: 0, min_age: Duration::ZERO });
 
     add(Risk::Safe, t!("Временные файлы", "Temporary files", ja: "一時ファイル", pt: "Arquivos temporários", zh: "临时文件"), t!("Мусор от программ и установщиков. Программы создадут нужное заново.", "Junk left by programs and installers. Programs will recreate what they need.", ja: "プログラムやインストーラーが残した不要ファイルです。必要なものはプログラムが再作成します。", pt: "Lixo deixado por programas e instaladores. Os programas recriam o que precisarem.", zh: "程序和安装程序留下的垃圾文件。程序会重新创建所需内容。"),
         [var("TEMP").into_iter().collect::<Vec<_>>(), at(&win, &["Temp"])].concat());
@@ -72,9 +72,23 @@ fn rules() -> Vec<Item> {
         [at(&home, &[".cargo/registry/cache", ".cargo/registry/src"]), at(&local, &["npm-cache", "pip/cache", "NuGet/v3-cache"]), at(&roam, &["npm-cache"])].concat());
     if let Some(w) = win.as_ref().and_then(|w| w.parent()) {
         v.push(Item { risk: Risk::Ask, how: How::Remove, label: t!("Windows.old (прежняя версия Windows)", "Windows.old (previous Windows version)", ja: "Windows.old (以前の Windows)", pt: "Windows.old (versão anterior do Windows)", zh: "Windows.old（以前的 Windows 版本）").into(),
-            note: t!("Нужна только для отката на старую Windows.", "Only needed to roll back to the old Windows.", ja: "以前の Windows に戻すときにのみ必要です。", pt: "Necessário apenas para voltar ao Windows anterior.", zh: "仅在回滚到旧版 Windows 时才需要。"), paths: vec![w.join("Windows.old")], bytes: 0 });
+            note: t!("Нужна только для отката на старую Windows.", "Only needed to roll back to the old Windows.", ja: "以前の Windows に戻すときにのみ必要です。", pt: "Necessário apenas para voltar ao Windows anterior.", zh: "仅在回滚到旧版 Windows 时才需要。"), paths: vec![w.join("Windows.old")], bytes: 0, min_age: Duration::ZERO });
     }
+    for i in v.iter_mut().filter(|i| i.how == How::Wipe) { i.min_age = default_min_age(&i.paths); }
     v
+}
+
+/// Temp and internet-cache folders are wiped with a 2-day age floor so files an installer/browser is using right now survive.
+fn default_min_age(paths: &[PathBuf]) -> Duration {
+    let two_days = Duration::from_secs(2 * 86400);
+    if paths.iter().any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("Temp") || n.eq_ignore_ascii_case("INetCache"))) { two_days } else { Duration::ZERO }
+}
+
+/// True when a lowercase path sits inside `profile_low` (both like `c:\users\name`) at a component boundary.
+fn in_user_profile(low_path: &str, profile_low: &str) -> bool {
+    let p = profile_low.trim_end_matches('\\');
+    if p.len() < 4 || !low_path.starts_with(p) { return false; }
+    low_path.as_bytes().get(p.len()).is_none_or(|&b| b == b'\\')
 }
 
 /// Project build dirs: target next to Cargo.toml, node_modules next to package.json (outermost only, never inside apps).
@@ -110,7 +124,7 @@ fn old_downloads() -> Option<Item> {
         e.metadata().is_ok_and(|m| m.is_file() && quiet_for(&m, 90)) && p.extension().is_some_and(|x| EXT.contains(&x.to_string_lossy().to_lowercase().as_str()))
     }).map(|e| e.path()).collect();
     Some(Item { risk: Risk::Ask, how: How::Quarantine, label: tf!("Старые установщики и архивы в «Загрузках» ({} шт., старше 90 дней)", "Old installers and archives in Downloads ({} items, older than 90 days)", ja: "ダウンロード フォルダー内の古いインストーラーとアーカイブ ({} 個、90 日以上前)", pt: "Instaladores e arquivos antigos em Downloads ({} itens, com mais de 90 dias)", zh: "下载文件夹中的旧安装程序和压缩包（{} 项，超过 90 天）", paths.len()),
-        note: t!("Скорее всего, программы уже установлены.", "Most likely the programs are already installed.", ja: "おそらくそのプログラムはすでにインストール済みです。", pt: "Provavelmente os programas já estão instalados.", zh: "程序很可能已经安装。"), paths, bytes: 0 })
+        note: t!("Скорее всего, программы уже установлены.", "Most likely the programs are already installed.", ja: "おそらくそのプログラムはすでにインストール済みです。", pt: "Provavelmente os programas já estão instalados.", zh: "程序很可能已经安装。"), paths, bytes: 0, min_age: Duration::ZERO })
 }
 
 /// Biggest forgotten videos/archives/installers in the user's own folders (not cloud folders, not AppData).
@@ -122,11 +136,12 @@ fn big_old(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, skip:
         .map(|(&id, _)| (tot[&id], id)).collect();
     c.sort_by_key(|&(s, _)| Reverse(s));
     let mut out = vec![];
+    let Some(profile) = env::var("USERPROFILE").ok().map(|s| s.to_lowercase()) else { return vec![] };
     for (s, id) in c {
         let p = PathBuf::from(path_of(recs, id, drive).0);
         let low = p.to_string_lossy().to_lowercase();
-        if !low[3..].starts_with("users\\") || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
-        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。"), paths: vec![p], bytes: s });
+        if !in_user_profile(&low, &profile) || NO.iter().any(|k| low.contains(k)) || skip.contains(&p) || !p.metadata().is_ok_and(|m| quiet_for(&m, 180)) { continue; }
+        out.push(Item { risk: Risk::Ask, how: How::Quarantine, label: p.to_string_lossy().into(), note: t!("Большой файл, который давно не открывали.", "A large file that has not been opened for a long time.", ja: "長期間開かれていない大きなファイルです。", pt: "Um arquivo grande que não é aberto há muito tempo.", zh: "很久没有打开过的大文件。"), paths: vec![p], bytes: s, min_age: Duration::ZERO });
         if out.len() == 15 { break; }
     }
     out
@@ -163,7 +178,7 @@ fn mpath(drive: char) -> PathBuf {
 // shortcut: a folder a user created before rs-du ever ran stays owned by them; the trusted list above keeps that harmless.
 fn lock(root: &Path) {
     static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| { let _ = std::process::Command::new("icacls").arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output(); });
+    ONCE.call_once(|| { let _ = std::process::Command::new(winrust_common::system_tool("icacls.exe")).arg(root).args(["/inheritance:r", "/grant:r", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F", "/Q"]).output(); });
 }
 
 fn quarantine(p: &Path, stamp: u64, n: usize) -> bool {
@@ -191,10 +206,16 @@ fn parse(text: &str, drive: char) -> Vec<Row> {
     }).filter(|r: &Row| r.2.starts_with(&root) && !r.2.components().any(|c| c == std::path::Component::ParentDir)).collect()
 }
 
-fn manifest(drive: char) -> (PathBuf, Vec<Row>) {
+/// Reads the quarantine manifest. None when the file exists but cannot be read, so callers never overwrite an unreadable
+/// manifest with an empty list (which would orphan the quarantined files on disk).
+fn manifest(drive: char) -> Option<(PathBuf, Vec<Row>)> {
     let m = mpath(drive);
-    let rows = parse(&fs::read_to_string(&m).unwrap_or_default(), drive);
-    (m, rows)
+    let text = match fs::read_to_string(&m) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => { eprintln!("quarantine manifest {} unreadable: {e}", m.display()); return None; }
+    };
+    Some((m.clone(), parse(&text, drive)))
 }
 
 fn save(m: &Path, rows: &[Row]) {
@@ -205,7 +226,7 @@ fn remove(p: &Path) { let _ = if p.is_dir() { fs::remove_dir_all(p) } else { fs:
 
 /// Deletes quarantined items older than 30 days (all of them with `all`). This is when the space really comes back.
 pub fn purge(drive: char, all: bool) {
-    let (m, rows) = manifest(drive);
+    let Some((m, rows)) = manifest(drive) else { return };
     let (mut keep, mut freed) = (vec![], 0);
     for r in rows {
         if all || now().saturating_sub(r.0) > QUAR_DAYS * 86400 {
@@ -223,7 +244,7 @@ pub fn purge(drive: char, all: bool) {
 
 /// Puts quarantined items back where they were.
 pub fn restore(drive: char) {
-    let (m, rows) = manifest(drive);
+    let Some((m, rows)) = manifest(drive) else { return };
     let mut keep = vec![];
     for r in rows {
         if !r.2.exists() { continue; }
@@ -238,8 +259,8 @@ pub fn restore(drive: char) {
 pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, apply: bool, ask: bool, all: bool, safe_only: bool) {
     let mut items = rules();
     let (proj, pb) = projects(recs, tot, drive);
-    items.push(Item { risk: Risk::Rebuild, how: How::Remove, label: t!("Папки сборки проектов (target, node_modules)", "Project build folders (target, node_modules)", ja: "プロジェクトのビルド フォルダー (target、node_modules)", pt: "Pastas de compilação de projetos (target, node_modules)", zh: "项目构建文件夹（target、node_modules）").into(), note: t!("Пересоберутся при следующей сборке или npm install.", "They are rebuilt on the next build or npm install.", ja: "次回のビルドまたは npm install で再作成されます。", pt: "São recriadas na próxima compilação ou npm install.", zh: "会在下次构建或 npm install 时重新生成。"), paths: proj, bytes: pb });
-    items.push(Item { risk: Risk::Ask, how: How::Wipe, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。"), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0 }); // per-user subfolders need admin
+    items.push(Item { risk: Risk::Rebuild, how: How::Remove, label: t!("Папки сборки проектов (target, node_modules)", "Project build folders (target, node_modules)", ja: "プロジェクトのビルド フォルダー (target、node_modules)", pt: "Pastas de compilação de projetos (target, node_modules)", zh: "项目构建文件夹（target、node_modules）").into(), note: t!("Пересоберутся при следующей сборке или npm install.", "They are rebuilt on the next build or npm install.", ja: "次回のビルドまたは npm install で再作成されます。", pt: "São recriadas na próxima compilação ou npm install.", zh: "会在下次构建或 npm install 时重新生成。"), paths: proj, bytes: pb, min_age: Duration::ZERO });
+    items.push(Item { risk: Risk::Ask, how: How::Wipe, label: t!("Корзина", "Recycle Bin", ja: "ごみ箱", pt: "Lixeira", zh: "回收站").into(), note: t!("Файлы, которые вы уже удалили.", "Files you have already deleted.", ja: "すでに削除したファイルです。", pt: "Arquivos que você já excluiu.", zh: "你已经删除的文件。"), paths: vec![PathBuf::from(format!("{drive}:\\$Recycle.Bin"))], bytes: 0, min_age: Duration::ZERO }); // per-user subfolders need admin
     let dl = old_downloads();
     let skip = dl.as_ref().map(|d| d.paths.clone()).unwrap_or_default();
     items.extend(dl);
@@ -286,7 +307,7 @@ pub fn clean(recs: &HashMap<u32, Rec>, tot: &HashMap<u32, u64>, drive: char, app
     for (i, _) in items.iter().zip(&sel).filter(|(_, s)| **s) {
         for p in &i.paths {
             match i.how {
-                How::Wipe => wipe(p),
+                How::Wipe => wipe(p, i.min_age),
                 How::Remove => remove(p),
                 How::Quarantine => { seq += 1; if !quarantine(p, stamp, seq) { println!("{}", tf!("не удалось убрать: {}", "could not remove: {}", ja: "削除できませんでした: {}", pt: "não foi possível remover: {}", zh: "无法移除：{}", p.display())); } }
             }
@@ -322,6 +343,22 @@ mod tests {
     }
 
     #[test]
+    fn user_profile_scope_and_temp_min_age() {
+        assert!(in_user_profile(r"c:\users\hamed\videos\a.mp4", r"c:\users\hamed\"));
+        assert!(in_user_profile(r"c:\users\hamed", r"c:\users\hamed"));
+        assert!(!in_user_profile(r"c:\users\hamed2\a.mp4", r"c:\users\hamed"));
+        assert!(!in_user_profile(r"c:\users\other\a.mp4", r"c:\users\hamed"));
+        assert!(!in_user_profile(r"c:\windows\a.mp4", r"c:\users\hamed"));
+        assert!(!in_user_profile(r"c:\users\hamed\a.mp4", r"C:\Users\Hamed"));
+        assert_eq!(default_min_age(&[PathBuf::from(r"C:\Users\H\AppData\Local\Temp")]), Duration::from_secs(2 * 86400));
+        assert_eq!(default_min_age(&[PathBuf::from(r"C:\Users\H\AppData\Local\Microsoft\Windows\INetCache")]), Duration::from_secs(2 * 86400));
+        assert_eq!(default_min_age(&[PathBuf::from(r"C:\Windows\SoftwareDistribution\Download")]), Duration::ZERO);
+        for i in rules() {
+            if i.label.contains("Windows.old") { assert_eq!(i.min_age, Duration::ZERO); }
+        }
+    }
+
+    #[test]
     fn manifest_round_trip() {
         let d = env::temp_dir().join("rs-du-test-manifest");
         let _ = fs::create_dir_all(&d);
@@ -335,5 +372,10 @@ mod tests {
     fn manifest_rows_outside_the_quarantine_are_dropped() {
         let t = [r"C:\Windows\System32", r"C:\.rs-du-quarantine\..\Windows", r"D:\.rs-du-quarantine\1\a"].map(|q| format!("0\tC:\\x\t{q}")).join("\n");
         assert!(parse(&t, 'C').is_empty());
+        // a missing manifest is Some(empty); an unreadable (non-UTF8 bytes) manifest is None so it is never overwritten
+        let d = env::temp_dir().join("rs-du-test-manifest-missing");
+        let _ = fs::remove_dir_all(&d);
+        let m = d.join("nope.tsv");
+        assert_eq!(fs::read_to_string(&m).err().map(|e| e.kind()), Some(std::io::ErrorKind::NotFound));
     }
 }

@@ -32,21 +32,29 @@ pub fn fixup(b: &mut [u8]) -> Option<()> {
 /// Data runs (lcn, clusters) of the first unnamed non-resident $DATA of a fixed-up record. Sparse runs have lcn 0.
 pub fn data_runs(b: &[u8]) -> Option<Vec<(u64, u64)>> {
     let mut o = rd(b, 0x14, 2)? as usize;
-    loop {
-        let (ty, len) = (rd(b, o, 4)?, rd(b, o + 4, 4)? as usize);
-        if ty == 0xFFFF_FFFF || len == 0 { return None; }
-        if ty == 0x80 && rd(b, o + 8, 1)? != 0 && rd(b, o + 9, 1)? == 0 { break; }
-        o += len;
-    }
-    let (mut p, mut lcn, mut runs) = (o + rd(b, o + 0x20, 2)? as usize, 0i64, vec![]);
-    while let Some(&h) = b.get(p) {
+    let attr_end = loop {
+        let ty = rd(b, o, 4)?;
+        if ty == 0xFFFF_FFFF { return None; }
+        let len = rd(b, o.checked_add(4)?, 4)? as usize;
+        let end = o.checked_add(len)?;
+        if len == 0 || end > b.len() { return None; }
+        if ty == 0x80 && end >= o.checked_add(10)? && rd(b, o.checked_add(8)?, 1)? != 0 && rd(b, o.checked_add(9)?, 1)? == 0 { break end; }
+        o = end;
+    };
+    if o.checked_add(0x22)? > attr_end { return None; }
+    let p0 = o.checked_add(rd(b, o.checked_add(0x20)?, 2)? as usize)?;
+    if p0 >= attr_end { return None; }
+    let slice = b.get(p0..attr_end)?;
+    let (mut p, mut lcn, mut runs) = (0usize, 0i64, vec![]);
+    while let Some(&h) = slice.get(p) {
         if h == 0 { break; }
         let (ln, on) = ((h & 15) as usize, (h >> 4) as usize);
-        let clusters = rd(b, p + 1, ln)?;
-        let off = rd(b, p + 1 + ln, on)?;
+        let clusters = rd(slice, p + 1, ln)?;
+        let off = rd(slice, p + 1 + ln, on)?;
         let shift = 64 - 8 * on as u32;
         let delta = if on == 0 { 0 } else { ((off << shift) as i64) >> shift };
-        lcn += delta;
+        lcn = lcn.checked_add(delta)?;
+        if lcn < 0 { return None; } // negative offset deltas are fine, an absolute LCN below zero never is
         runs.push((if on == 0 { 0 } else { lcn as u64 }, clusters));
         p += 1 + ln + on;
     }
@@ -64,26 +72,36 @@ pub fn parse(b: &mut [u8]) -> Option<(u64, Rec)> {
     let mut o = rd(b, 0x14, 2)? as usize;
     let (mut name, mut parent, mut ns) = (None::<String>, 0u32, 2u64);
     let (mut alloc, mut logical) = (0u64, 0u64);
-    while o + 8 <= used {
+    while o.checked_add(8).is_some_and(|e| e <= used) {
         let ty = rd(b, o, 4)?;
         let len = rd(b, o + 4, 4)? as usize;
-        if ty == 0xFFFF_FFFF || len == 0 || o + len > used { break; }
+        if ty == 0xFFFF_FFFF || len == 0 || o.checked_add(len).is_none_or(|e| e > used) { break; }
+        let attr_end = o + len;
         let nonres = rd(b, o + 8, 1)? != 0;
-        if ty == 0x30 && !nonres {
-            let c = o + rd(b, o + 0x14, 2)? as usize;
-            let n = rd(b, c + 0x41, 1)?;
-            if name.is_none() || (ns == 2 && n != 2) { // prefer a non-DOS name
-                let nl = rd(b, c + 0x40, 1)? as usize;
-                let u16s: Vec<u16> = (0..nl).map(|i| rd(b, c + 0x42 + 2 * i, 2).unwrap_or(0) as u16).collect();
-                name = Some(String::from_utf16_lossy(&u16s));
-                parent = (rd(b, c, 8)? & MASK) as u32;
-                ns = n;
+        if ty == 0x30 && !nonres && o.checked_add(0x18).is_some_and(|e| e <= attr_end) {
+            // A corrupt value length or name length must never read past this attribute into the next one.
+            let co = rd(b, o + 0x14, 2)? as usize;
+            let vl = rd(b, o + 0x10, 4).and_then(|v| usize::try_from(v).ok());
+            if let (Some(c), Some(vl)) = (o.checked_add(co), vl) {
+                let bound = if vl == 0 { attr_end } else { c.checked_add(vl).map_or(attr_end, |e| e.min(attr_end)) };
+                if c.checked_add(0x42).is_some_and(|e| e <= bound) {
+                    let n = rd(b, c + 0x41, 1).unwrap_or(2);
+                    let nl = rd(b, c + 0x40, 1).unwrap_or(0) as usize;
+                    if (name.is_none() || (ns == 2 && n != 2)) && c.checked_add(0x42 + 2 * nl).is_some_and(|e| e <= bound) { // prefer a non-DOS name
+                        if let Some(pr) = rd(b, c, 8) {
+                            let u16s: Vec<u16> = (0..nl).map(|i| rd(b, c + 0x42 + 2 * i, 2).unwrap_or(0) as u16).collect();
+                            name = Some(String::from_utf16_lossy(&u16s));
+                            parent = (pr & MASK) as u32;
+                            ns = n;
+                        }
+                    }
+                }
             }
         } else if ty == 0x80 {
             if !nonres { logical += rd(b, o + 0x10, 4)?; }
             else if rd(b, o + 0x10, 8)? == 0 { alloc += rd(b, o + 0x28, 8)?; logical += rd(b, o + 0x30, 8)?; }
         }
-        o += len;
+        o = attr_end;
     }
     Some((base, Rec { parent, name: name.unwrap_or_default(), dir: flags & 2 != 0, alloc, logical }))
 }
@@ -101,15 +119,28 @@ pub fn merge(recs: &mut HashMap<u32, Rec>, id: u32, r: Rec) {
     }
 }
 
+struct VolumeHandle(HANDLE);
+impl Drop for VolumeHandle {
+    fn drop(&mut self) {
+        if self.0 != INVALID_HANDLE_VALUE && !self.0.is_null() { unsafe { CloseHandle(self.0); } }
+    }
+}
+
+fn valid_record_size(rs: usize) -> bool {
+    (512..=65536).contains(&rs) && rs.is_power_of_two()
+}
+
 pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let path: Vec<u16> = format!("\\\\.\\{drive}:").encode_utf16().chain([0]).collect();
     let h = unsafe { CreateFileW(path.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, ptr::null(), OPEN_EXISTING, 0, ptr::null_mut()) };
     if h == INVALID_HANDLE_VALUE { return Err(tf!("не удалось открыть том {0}: (нужны права администратора), код {1}", "cannot open volume {0}: (run as administrator), error {1}", ja: "ボリューム {0}: を開けません (管理者として実行してください)、エラー {1}", pt: "não foi possível abrir o volume {0}: (execute como administrador), erro {1}", zh: "无法打开卷 {0}:（请以管理员身份运行），错误 {1}", drive, unsafe { GetLastError() })); }
+    let _vol = VolumeHandle(h); // closes the volume handle on every early return below
     let mut vd: NTFS_VOLUME_DATA_BUFFER = unsafe { std::mem::zeroed() };
     let mut n = 0u32;
     let ok = unsafe { DeviceIoControl(h, FSCTL_GET_NTFS_VOLUME_DATA, ptr::null(), 0, &mut vd as *mut _ as _, size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32, &mut n, ptr::null_mut()) };
     if ok == 0 { return Err(tf!("{0}: не NTFS (код {1})", "{0}: is not NTFS (error {1})", ja: "{0}: は NTFS ではありません (エラー {1})", pt: "{0}: não é NTFS (erro {1})", zh: "{0}: 不是 NTFS（错误 {1}）", drive, unsafe { GetLastError() })); }
     let (rs, cl) = (vd.BytesPerFileRecordSegment as usize, vd.BytesPerCluster as u64);
+    if !valid_record_size(rs) || cl == 0 || vd.MftValidDataLength < 0 { return Err(format!("{drive}: invalid NTFS geometry (record {rs}, cluster {cl})")); }
     // Record 0 is $MFT itself: its data runs say where the whole table lives, then we read it in big chunks.
     let mut out = vec![0u8; 12 + rs];
     let inp = NTFS_FILE_RECORD_INPUT_BUFFER { FileReferenceNumber: 0 };
@@ -123,10 +154,11 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
     let (mut idx, mut buf) = (0u32, vec![0u8; 4 << 20]);
     let (mut seen, mut magic) = (0u32, 0u32);
     for (lcn, clusters) in runs {
-        let mut len = (clusters * cl).min(left);
+        let mut len = clusters.checked_mul(cl).unwrap_or(u64::MAX).min(left);
         left -= len;
         if lcn == 0 { idx += (len / rs as u64) as u32; continue; } // sparse hole
-        let mut pos = (lcn * cl) as i64;
+        let pos_u = lcn.checked_mul(cl).ok_or_else(|| format!("{drive}: MFT run offset overflow"))?;
+        let mut pos = i64::try_from(pos_u).map_err(|_| format!("{drive}: MFT run offset out of range"))?;
         while len > 0 {
             let want = len.min(buf.len() as u64) as usize;
             let mut got = 0u32;
@@ -142,7 +174,6 @@ pub fn scan(drive: char) -> Result<HashMap<u32, Rec>, String> {
             len -= want as u64;
         }
     }
-    unsafe { CloseHandle(h) };
     recs.retain(|_, r| !r.name.is_empty()); // no $FILE_NAME anywhere (e.g. attribute list in a record we never saw)
     eprintln!("mft: {seen} slots read, {magic} with FILE magic, {} named", recs.len());
     Ok(recs)
@@ -182,4 +213,101 @@ pub fn totals(recs: &HashMap<u32, Rec>, logical: bool) -> HashMap<u32, u64> {
         }
     }
     tot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_record() -> Vec<u8> {
+        let mut rec = vec![0u8; 1024];
+        rec[0..4].copy_from_slice(b"FILE");
+        rec[4..6].copy_from_slice(&48u16.to_le_bytes()); // usa offset
+        rec[6..8].copy_from_slice(&2u16.to_le_bytes()); // usa count (1 sector, 512 bytes)
+        rec[0x16..0x18].copy_from_slice(&1u16.to_le_bytes()); // in use
+        rec[0x14..0x16].copy_from_slice(&56u16.to_le_bytes()); // first attr at 0x38
+        rec[48..50].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        rec[510..512].copy_from_slice(&0xAAAAu16.to_le_bytes());
+        rec
+    }
+
+    #[test]
+    fn record_size_bounds() {
+        assert!(valid_record_size(512));
+        assert!(valid_record_size(1024));
+        assert!(valid_record_size(4096));
+        assert!(!valid_record_size(0));
+        assert!(!valid_record_size(100));
+        assert!(!valid_record_size(256));
+        assert!(!valid_record_size(131072));
+    }
+
+    #[test]
+    fn data_runs_reject_out_of_bounds_and_negative_lcn() {
+        let mut b = vec![0u8; 256];
+        b[0x14] = 0x38;
+        b[0x38..0x3C].copy_from_slice(&0x80u32.to_le_bytes()); // type $DATA
+        b[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes()); // attr len 0x40
+        b[0x40] = 1; b[0x58] = 0x50; // runlist at +0x50 > attr size 0x40
+        assert!(data_runs(&b).is_none());
+        let mut b = vec![0u8; 256];
+        b[0x14] = 0x38;
+        b[0x38..0x3C].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x3C..0x40].copy_from_slice(&0x48u32.to_le_bytes());
+        b[0x40] = 1; b[0x58] = 0x40;
+        b[0x78..0x7B].copy_from_slice(&[0x11, 0x05, 0xFE]); // lcn = -2
+        assert!(data_runs(&b).is_none());
+        b[0x3C..0x40].copy_from_slice(&0xFFFFu32.to_le_bytes());
+        assert!(data_runs(&b).is_none());
+    }
+
+    #[test]
+    fn data_runs_stays_within_attribute_and_record_bounds() {
+        let mut b = vec![0u8; 256];
+        b[0x14] = 0x38;
+        b[0x38..0x3C].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x3C..0x40].copy_from_slice(&0x48u32.to_le_bytes()); // attr len 0x48
+        b[0x40] = 1; b[0x58] = 0x42; // runlist at +0x42, ends right at attr_end (0x38+0x48 = 0x80)
+        b[0x7A..0x80].copy_from_slice(&[0x11, 0x05, 0x10, 0x11, 0x02, 0x01]);
+        assert_eq!(data_runs(&b), Some(vec![(0x10, 5), (0x11, 2)]));
+        b[0x58] = 0x48; // runlist offset exactly at attr_end
+        assert_eq!(data_runs(&b), None);
+    }
+
+    #[test]
+    fn parse_reads_valid_filename_and_ignores_truncated_filename_attr() {
+        fn make_record_with_filename(name_len_units: u8, actual_utf16: &str, attr_value_len: u32, extra_after: &[u8]) -> Vec<u8> {
+            let mut rec = base_record();
+            let o = 56usize;
+            let c = o + 24;
+            let mut payload = vec![0u8; 0x42];
+            payload[..8].copy_from_slice(&5u64.to_le_bytes());
+            payload[0x40] = name_len_units;
+            payload[0x41] = 1;
+            for u in actual_utf16.encode_utf16() { payload.extend_from_slice(&u.to_le_bytes()); }
+            let attr_len = (24 + payload.len() + 7) & !7;
+            rec[o..o + 4].copy_from_slice(&0x30u32.to_le_bytes());
+            rec[o + 4..o + 8].copy_from_slice(&(attr_len as u32).to_le_bytes());
+            rec[o + 8] = 0;
+            rec[o + 0x10..o + 0x14].copy_from_slice(&attr_value_len.to_le_bytes());
+            rec[o + 0x14..o + 0x16].copy_from_slice(&24u16.to_le_bytes());
+            rec[c..c + payload.len()].copy_from_slice(&payload);
+            let next = o + attr_len;
+            rec[next..next + extra_after.len()].copy_from_slice(extra_after);
+            let end = next + extra_after.len();
+            rec[end..end + 4].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+            let used = (end + 8) as u32;
+            rec[0x18..0x1C].copy_from_slice(&used.to_le_bytes());
+            rec
+        }
+        let valid_value_len = (0x42 + 4 * 2) as u32;
+        let mut ok = make_record_with_filename(4, "test", valid_value_len, &[]);
+        let (_, r) = parse(&mut ok).expect("valid record should parse");
+        assert_eq!(r.name, "test");
+        assert_eq!(r.parent, 5);
+
+        let mut bad = make_record_with_filename(10, "test", valid_value_len, b"ABCD1234EFGH");
+        let (_, r) = parse(&mut bad).expect("record with truncated filename should still parse without garbage");
+        assert_eq!(r.name, "");
+    }
 }

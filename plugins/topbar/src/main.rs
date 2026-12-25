@@ -3588,7 +3588,8 @@ unsafe fn app_menu(hwnd: HWND, h: i32) {
                 for pid in pids {
                     let p = OpenProcess(1, 0, pid); // PROCESS_TERMINATE; works on elevated apps when the bar itself runs elevated
                     if p.is_null() || TerminateProcess(p, 1) == 0 {
-                        ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+                        let tk = wide(&winrust_common::system_tool("taskkill.exe").to_string_lossy());
+                    ShellExecuteW(null_mut(), wide("runas").as_ptr(), tk.as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
                     }
                     if !p.is_null() {
                         CloseHandle(p);
@@ -3683,7 +3684,8 @@ pub(crate) unsafe fn switcher_app_menu(owner: HWND, target: HWND, x: i32, y: i32
             if pid != 0 {
                 let p = OpenProcess(1, 0, pid); // PROCESS_TERMINATE
                 if p.is_null() || TerminateProcess(p, 1) == 0 {
-                    ShellExecuteW(null_mut(), wide("runas").as_ptr(), wide("taskkill.exe").as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
+                    let tk = wide(&winrust_common::system_tool("taskkill.exe").to_string_lossy());
+                    ShellExecuteW(null_mut(), wide("runas").as_ptr(), tk.as_ptr(), wide(&format!("/F /T /PID {pid}")).as_ptr(), null(), SW_HIDE);
                 }
                 if !p.is_null() {
                     CloseHandle(p);
@@ -3982,8 +3984,8 @@ unsafe fn start_menu() {
             "!taskview" => keys(&[VK_LWIN, VK_TAB]), // virtual desktops (#83)
             "!lock" => quiet(Command::new("rundll32.exe").args(["user32.dll,LockWorkStation"])),
             "!sleep" => fly::sleep_now(),
-            "!restart" => quiet(Command::new("shutdown").args(["/r", "/t", "0"])),
-            "!shutdown" => quiet(Command::new("shutdown").args(["/s", "/t", "0"])),
+            "!restart" => quiet(Command::new(winrust_common::system_tool("shutdown.exe")).args(["/r", "/t", "0"])),
+            "!shutdown" => quiet(Command::new(winrust_common::system_tool("shutdown.exe")).args(["/s", "/t", "0"])),
             _ => open(&wide(to)),
         }
     });

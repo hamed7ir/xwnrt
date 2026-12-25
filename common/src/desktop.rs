@@ -11,17 +11,24 @@ static HIDDEN: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 /// Anything open on screen means "minimize": after a window was brought back by hand the old list must not turn the next
 /// press into a silent "restore".
 pub fn toggle() {
-    let mut hid = HIDDEN.lock().unwrap();
-    unsafe {
-        let mut v: Vec<isize> = vec![];
-        EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
-        if !v.is_empty() {
-            v.iter().for_each(|&h| { ShowWindow(h as HWND, SW_MINIMIZE); });
-            *hid = v;
-        } else {
-            hid.iter().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindow(h as HWND, SW_RESTORE); } });
-            hid.clear();
+    // Decide and swap the saved list under a poison-safe lock, then post window changes unlocked and asynchronously so a
+    // hung app can never stall us and the mutex is never held across window calls.
+    let (to_min, to_restore) = {
+        let mut hid = crate::lock(&HIDDEN);
+        unsafe {
+            let mut v: Vec<isize> = vec![];
+            EnumWindows(Some(collect), &mut v as *mut _ as LPARAM);
+            if !v.is_empty() {
+                *hid = v.clone();
+                (v, Vec::new())
+            } else {
+                (Vec::new(), std::mem::take(&mut *hid))
+            }
         }
+    };
+    unsafe {
+        to_min.iter().for_each(|&h| { ShowWindowAsync(h as HWND, SW_MINIMIZE); });
+        to_restore.iter().for_each(|&h| { if IsWindow(h as HWND) != 0 { ShowWindowAsync(h as HWND, SW_RESTORE); } });
     }
 }
 

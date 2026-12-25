@@ -172,7 +172,7 @@ fn wake(d: char) -> Wake {
                 Err(e) => wake_log(&format!("direct spawn of {} failed: {e}", exe.display())),
             }
         }
-        let out = std::process::Command::new("schtasks")
+        let out = std::process::Command::new(crate::system_tool("schtasks.exe"))
             .args(["/Run", "/TN", &format!("rs-search-{d}")])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .output();
