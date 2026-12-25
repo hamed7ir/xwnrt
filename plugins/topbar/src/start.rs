@@ -41,8 +41,10 @@ fn desktop_app() -> &'static (String, Vec<u16>) {
 /// Act::Model codes the core answers itself, in every model (model_act): the user card's rows, the place a lifted tile
 /// is dropped to start a new group, a tile group's caption (a tap renames it).
 pub(super) const M_USER: u16 = 60000; // + row
-pub(super) const M_NEW_GROUP: u16 = 60100;
-pub(super) const M_GROUP: u16 = 61000; // + group index
+pub(super) const M_GROUP_PICK_DONE: u16 = 60150;
+pub(super) const M_GROUP_PICK_CANCEL: u16 = 60151;
+pub(super) const M_EMPTY_SPACE: u16 = 60152; // right-click / touch-hold on empty Home background (never a painted rect)
+pub(super) const M_GROUP: u16 = 61000; // + group index (tap = rename)
 pub(super) const A_GRID_OFF: u16 = 99;
 pub(super) const A_LETTER: u16 = 100;
 pub(super) const A_HEAD: u16 = 1000;
@@ -82,6 +84,8 @@ thread_local! {
     static POSITIONS_VER: Cell<u32> = const { Cell::new(0) }; // free tile placement changed
     static AUTO: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) }; // the model's own group starts of the last paint (no named groups yet)
     static RENAME: RefCell<Option<(usize, String)>> = const { RefCell::new(None) }; // the group whose caption is typed, the text so far
+    static USER_CARD_RC: Cell<Option<RECT>> = const { Cell::new(None) }; // last painted user card rect (outside-click closes it)
+    static GROUP_PICK: RefCell<Option<Vec<String>>> = const { RefCell::new(None) }; // Some = picking tiles for a new group (lower-case pin paths)
     static CLIENT: Cell<(i32, i32)> = const { Cell::new((0, 0)) }; // the last paint's client size, px
     static OPTS: RefCell<String> = const { RefCell::new(String::new()) }; // the Start choices (style::start_opts), read as Start opens
     static TILES: RefCell<HashMap<String, TileSize>> = RefCell::new(HashMap::new()); // by lower-case path
@@ -248,6 +252,8 @@ pub(super) fn begin() {
     USERM.set(false);
     LIFT.set(None);
     RENAME.set(None);
+    GROUP_PICK.with_borrow_mut(|p| *p = None);
+    USER_CARD_RC.set(None);
     OPTS.set(i18n::style::start_opts());
     groups_load();
     positions_load();
@@ -297,12 +303,20 @@ pub(super) unsafe fn model_act(n: u16) -> bool {
     if (M_USER..M_USER + 16).contains(&n) {
         return user_act((n - M_USER) as u8);
     }
+    if n == M_GROUP_PICK_DONE {
+        group_pick_commit();
+        return false;
+    }
+    if n == M_GROUP_PICK_CANCEL {
+        cancel_group_pick();
+        return false;
+    }
+    if n == M_EMPTY_SPACE {
+        return false; // context / hold flow handles it, never a direct click action
+    }
     if n >= M_GROUP {
         rename_begin((n - M_GROUP) as usize);
         return false;
-    }
-    if n == M_NEW_GROUP {
-        return false; // only a place to drop a lifted tile
     }
     match MODEL.get() {
         StartMenu::Win11 => super::start11::act(n),
@@ -1851,6 +1865,13 @@ pub(super) fn query_changed() {
 /// Esc: the power card closes first, then all apps goes back home; false = nothing left (fly clears the query, else
 /// closes the panel).
 pub(super) fn escape() -> bool {
+    if group_pick_active() {
+        cancel_group_pick();
+        return true;
+    }
+    if MODEL.get() == StartMenu::Win11 && super::start11::escape() {
+        return true;
+    }
     if RENAME.with_borrow(|r| r.is_some()) {
         rename_end(false);
         return true;
@@ -2081,12 +2102,6 @@ pub(super) fn rect_for_act(a: Act) -> Option<RECT> {
     RECTS.with_borrow(|r| r.iter().find(|(_, ra)| *ra == a).map(|(rc, _)| *rc))
 }
 
-/// The topmost fixed new-group target owns this point. Drag placement, release and edge scrolling all use the same test,
-/// so a tile cannot snap into an ordinary group beneath the overlay or make that overlay drift by scrolling the content.
-pub(super) fn new_group_drop(x: i32, y: i32) -> bool {
-    matches!(hit(x, y), Some((_, Act::Model(M_NEW_GROUP))))
-}
-
 /// The pinned tile `a` can be moved: a tile of the tile models' home page.
 fn movable(a: Act) -> Option<usize> {
     if !(tile_model() && VIEW.get() == View::Home && QUERY.with_borrow(|q| q.is_empty())) {
@@ -2097,6 +2112,19 @@ fn movable(a: Act) -> Option<usize> {
         Act::Desktop => super::pin_index(DESKTOP_PIN_PATH),
         _ => None,
     }
+}
+
+/// Mouse drag lift: Start 10 / 8.1 movable tiles plus Windows 11 pinned icons (dropped onto icons/folders to group them).
+fn drag_liftable(a: Act) -> Option<usize> {
+    if movable(a).is_some() {
+        return movable(a);
+    }
+    if MODEL.get() == StartMenu::Win11 && VIEW.get() == View::Home && QUERY.with_borrow(|q| q.is_empty()) {
+        if let Act::Item(LIST_PINNED, k) = a {
+            return Some(k);
+        }
+    }
+    None
 }
 
 fn lift_begin(k: usize, rc: RECT, x: i32, y: i32) {
@@ -2165,9 +2193,6 @@ pub(super) unsafe fn lift_slot(dc: HDC, rc: RECT) {
 /// While a tile is lifted near an end of scrolling area `id` (call after its scroll_content): the area scrolls on.
 pub(super) fn lift_scroll(id: u8) {
     let Some(l) = LIFT.get() else { return };
-    if new_group_drop(l.x, l.y) {
-        return;
-    }
     let Some(a) = AREAS_NOW.with_borrow(|v| v.iter().find(|a| a.id == id).copied()) else { return };
     let (p, lo, hi) = if a.horizontal { (l.x, a.rc.left, a.rc.right) } else { (l.y, a.rc.top, a.rc.bottom) };
     let d = if p < lo + sc(36) { -sc(12) } else if p > hi - sc(36) { sc(12) } else { 0 };
@@ -2250,6 +2275,20 @@ fn hold_apply(p: &mut Press) -> bool {
                 p.held_bar = super::start81::appbar_open();
                 return true;
             }
+            if group_pick_active() {
+                return false; // taps add/remove picker tiles; holding never lifts while picking
+            }
+            if let Some(gi) = group_caption_at(a) {
+                input_trace(&format!("hold group-caption gi={gi}"));
+                if MODEL.get() == StartMenu::Win81 {
+                    super::start81::group_bar_for_caption(gi);
+                    p.held = true;
+                    p.held_bar = true;
+                } else {
+                    p.held = true; // menu on release: context menu with group removal choices
+                }
+                return true;
+            }
             match movable(a) {
                 Some(k) => {
                     input_trace(&format!("hold lift action={a:?} pin={k}"));
@@ -2263,10 +2302,30 @@ fn hold_apply(p: &mut Press) -> bool {
             true
         }
         None => {
-            input_trace(&format!("hold ignored=no-hit x={} y={}", p.x, p.y));
+            input_trace(&format!("hold empty-space x={} y={}", p.x, p.y));
+            if empty_space_menu_ok() {
+                if MODEL.get() == StartMenu::Win81 {
+                    super::start81::group_bar_for_empty();
+                    p.held = true;
+                    p.held_bar = true;
+                } else {
+                    p.held = true; // menu on release: "New group"
+                }
+                return true;
+            }
             false
         }
     }
+}
+
+/// Touch-hold / right-click on empty Start background offers group creation on Home in 8.1 and 10 (not while typing,
+/// personalizing, or on the All Apps view).
+fn empty_space_context_ok(model: StartMenu, view: View, query_empty: bool, pers: bool) -> bool {
+    !pers && query_empty && view == View::Home && matches!(model, StartMenu::Win10 | StartMenu::Win81)
+}
+
+fn empty_space_menu_ok() -> bool {
+    empty_space_context_ok(MODEL.get(), VIEW.get(), QUERY.with_borrow(|q| q.is_empty()), personalizing())
 }
 
 /// Pure touch-fling travel in px from sampled finger velocity (px/ms), clamped to a responsive 320 ms coast.
@@ -2304,7 +2363,14 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
         }
         // The 8.1 screen places a lifted tile freely (a cell in a group); the other models reorder it by the tile it is over.
         if MODEL.get() == StartMenu::Win81 {
+            let lift_path = pin_paths().get(l.k).cloned();
             let changed = super::start81::lift_place(l.k, l.gx, l.gy, x, y);
+            // Cross-group placement can reorder PINNED: keep tracking the same tile afterwards.
+            if let Some(path) = lift_path {
+                if let Some(nk) = super::pin_index(&path) {
+                    l.k = nk;
+                }
+            }
             let moved = l.moved;
             LIFT.set(Some(l));
             if !changed {
@@ -2312,16 +2378,58 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
             }
             return changed || moved; // the lifted preview follows the pointer even while its target cell stays the same
         }
-        let over = hit(x, y).and_then(|(_, a)| match a {
-            Act::Item(LIST_PINNED, j) => Some(j),
-            Act::Desktop => super::pin_index(DESKTOP_PIN_PATH),
-            _ => None,
-        });
-        if let Some(j) = over {
-            // (a little way from the last change, so tiles of different sizes do not flip back and forth)
-            if j != l.k && ((x - l.sx).abs() >= sc(20) || (y - l.sy).abs() >= sc(20)) {
-                move_pin(l.k, j);
-                (l.k, l.sx, l.sy, l.moved) = (j, x, y, true);
+        if MODEL.get() == StartMenu::Win11 {
+            // Windows 11 folders: dropping a dragged pinned icon on another icon (or on a folder cell) groups them.
+            let over = hit(x, y).and_then(|(_, a)| match a {
+                Act::Item(LIST_PINNED, j) => Some((Some(j), None)),
+                Act::Model(n) if super::start11::is_folder_open_code(n) => Some((None, Some(super::start11::folder_index_of_code(n)))),
+                _ => None,
+            });
+            if let Some((pin_j, folder_j)) = over {
+                if l.moved && (folder_j.is_some() || pin_j.is_some_and(|j| j != l.k)) {
+                    let d = unsafe { Data::now() };
+                    let from_path = d.item(LIST_PINNED, l.k).map(Data::path_of);
+                    let done = match (from_path, folder_j, pin_j) {
+                        (Some(fp), Some(fi), _) => super::start11::add_pin_to_folder(fi, &fp),
+                        (Some(fp), None, Some(j)) => d.item(LIST_PINNED, j).map(Data::path_of).is_some_and(|tp| !tp.eq_ignore_ascii_case(&fp) && super::start11::create_folder_with(&fp, &tp)),
+                        _ => false,
+                    };
+                    if done {
+                        LIFT.set(None);
+                        PRESS.set(None); // the drop already grouped the tile: release must not click or open a menu
+                        return true;
+                    }
+                }
+            }
+        } else {
+            enum Spot {
+                Pin(usize),
+                Group(usize),
+            }
+            let over = hit(x, y).and_then(|(_, a)| match a {
+                Act::Item(LIST_PINNED, j) => Some(Spot::Pin(j)),
+                Act::Desktop => super::pin_index(DESKTOP_PIN_PATH).map(Spot::Pin),
+                Act::Model(n) if n >= M_GROUP => group_caption_at(Act::Model(n)).map(Spot::Group),
+                _ => None,
+            });
+            if let Some(spot) = over {
+                // (a little way from the last change, so tiles of different sizes do not flip back and forth)
+                if (x - l.sx).abs() >= sc(20) || (y - l.sy).abs() >= sc(20) {
+                    let moved_path = super::pins().get(l.k).cloned();
+                    let done = match spot {
+                        Spot::Pin(j) if j != l.k => move_pin(l.k, j),
+                        Spot::Group(gi) => move_pin_to_group(l.k, gi),
+                        _ => false,
+                    };
+                    if done {
+                        if let Some(np) = moved_path.and_then(|p| super::pin_index(&p)) {
+                            l.k = np;
+                        }
+                        l.sx = x;
+                        l.sy = y;
+                        l.moved = true;
+                    }
+                }
             }
         }
         LIFT.set(Some(l));
@@ -2358,7 +2466,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
         p.strayed = true;
         PRESS.set(Some(p));
         if !p.touch {
-            if let Some((rc, k)) = hit(p.x, p.y).and_then(|(rc, a)| movable(a).map(|k| (rc, k))) {
+            if let Some((rc, k)) = hit(p.x, p.y).and_then(|(rc, a)| drag_liftable(a).map(|k| (rc, k))) {
                 lift_begin(k, rc, p.x, p.y);
                 return drag(x, y);
             }
@@ -2421,9 +2529,6 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         if let Some(l) = LIFT.take() {
             if l.moved {
                 input_trace("release after bar-hold tile drag: saving moved position, app bar kept");
-                if new_group_drop(x, y) {
-                    new_group(l.k);
-                }
                 super::pins_save();
                 groups_save();
                 positions_save();
@@ -2439,9 +2544,6 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
             let a = if super::pin_index(DESKTOP_PIN_PATH) == Some(l.k) { Act::Desktop } else { Act::Item(LIST_PINNED, l.k) };
             input_trace(&format!("release menu-after-lift action={a:?}"));
             return Some(Released::Menu(a));
-        }
-        if new_group_drop(x, y) {
-            new_group(l.k);
         }
         super::pins_save();
         groups_save();
@@ -2467,10 +2569,25 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         return None;
     }
     let h = hit(x, y);
+    if USERM.get() {
+        let on_anchor = matches!(h.map(|(_, a)| a), Some(Act::User));
+        if user_card_outside(USERM.get(), x, y, USER_CARD_RC.get(), on_anchor) {
+            USERM.set(false);
+            return None; // clicking outside the user card closes it and never hits the tile underneath
+        }
+    }
     if RENAME.with_borrow(|r| r.as_ref().is_some_and(|r| h.map(|h| h.1) != Some(Act::Model(M_GROUP + r.0 as u16)))) {
         rename_end(true); // a tap anywhere else keeps the typed caption
     }
-    let (rc, a) = h?;
+    let (rc, a) = match h {
+        Some(v) => v,
+        None => {
+            if p.held && empty_space_menu_ok() {
+                return Some(Released::Menu(Act::Model(M_EMPTY_SPACE)));
+            }
+            return None;
+        }
+    };
     input_trace(&format!("release {} action={a:?}", if p.held { "menu" } else { "click" }));
     Some(if p.held { Released::Menu(a) } else { Released::Click(rc, a) })
 }
@@ -2513,11 +2630,9 @@ fn groups_load() {
 }
 
 fn groups_save() {
-    GROUPS.with_borrow(|g| {
-        if !g.is_empty() {
-            let _ = std::fs::write(groups_file(), g.iter().map(|(t, p)| format!("{t}\t{p}\n")).collect::<String>());
-        }
-    });
+    // Also write the empty file when the last named group was removed, or a stale file would resurrect it next open.
+    let text = GROUPS.with_borrow(|g| g.iter().map(|(t, p)| format!("{t}\t{p}\n")).collect::<String>());
+    let _ = std::fs::write(groups_file(), text);
 }
 
 pub(super) fn groups_ver() -> u32 {
@@ -2668,18 +2783,213 @@ pub(super) fn tile_groups(d: &Data, auto: &[usize], pin_idx: &[usize]) -> Vec<(u
     (0..starts.len()).map(|i| (starts[i].0, starts.get(i + 1).map_or(paths.len(), |n| n.0), starts[i].1.clone())).filter(|g| g.1 > g.0).collect()
 }
 
-/// The lifted tile `k` takes place `j`: it joins the group of the tile it found there.
-fn move_pin(k: usize, j: usize) {
-    let (mut g, titles) = gids();
-    super::pins_move(k, j);
-    if k < g.len() && j < g.len() {
-        let to = g[j];
-        g.remove(k);
-        g.insert(j, to);
-        if !GROUPS.with_borrow(|x| x.is_empty()) {
-            gids_store(&g, &titles);
+/// Pure plan: pin `k` moves into group `target_gi` at post-removal pin index `j_hint` (clamped to that group's span).
+/// Returns `(insert_index_for_pins_order, new_gids_aligned_to_new_pin_order, new_titles_by_compact_group_ordinal)`.
+/// Group ordinals in `new_gids` are compact `0..` in run order, matching what `gids_store` then `gids` produce.
+fn group_move_plan(g: &[usize], titles: &[String], k: usize, target_gi: usize, j_hint: usize) -> Option<(usize, Vec<usize>, Vec<String>)> {
+    if k >= g.len() || !g.iter().any(|&x| x == target_gi) {
+        return None;
+    }
+    let target_count = g.iter().filter(|&&x| x == target_gi).count();
+    if g[k] == target_gi && target_count <= 1 {
+        return None; // sole member of its group dropped back on its own group
+    }
+    let mut gs = g.to_vec();
+    gs.remove(k);
+    let first_old = g.iter().position(|&x| x == target_gi)?;
+    let fs = if first_old > k { first_old - 1 } else { first_old };
+    let mut fe = fs;
+    while fe < gs.len() && gs[fe] == gs[fs] {
+        fe += 1;
+    }
+    if gs.get(fs).copied() != Some(target_gi) {
+        return None;
+    }
+    let j = j_hint.clamp(fs, fe);
+    let target_val = gs[fs];
+    let mut seq = gs;
+    seq.insert(j, target_val);
+    let mut ng = vec![0usize; seq.len()];
+    let mut nt: Vec<String> = Vec::new();
+    for (i, &v) in seq.iter().enumerate() {
+        if i == 0 || seq[i - 1] != v {
+            nt.push(titles.get(v).cloned().unwrap_or_default());
+        }
+        ng[i] = nt.len() - 1;
+    }
+    Some((j, ng, nt))
+}
+
+/// Pure removal plan: group `gi` is removed. `remove_tiles` = also unpin its tiles; otherwise its tiles move to the first
+/// Pinned group (group 0; or merge into the next group when removing group 0 itself). `keep_old` lists surviving original
+/// pin indices in their new order; `new_g` and `new_titles` match `gids_store` conventions.
+struct GroupRemovePlan {
+    keep_old: Vec<usize>,
+    new_g: Vec<usize>,
+    new_titles: Vec<String>,
+}
+
+fn remove_group_plan(g: &[usize], titles: &[String], gi: usize, remove_tiles: bool) -> Option<GroupRemovePlan> {
+    if !g.iter().any(|&x| x == gi) {
+        return None;
+    }
+    let mut items: Vec<(usize, usize)> = Vec::new(); // (old pin index, old group key)
+    if remove_tiles {
+        for (i, &gv) in g.iter().enumerate() {
+            if gv != gi {
+                items.push((i, gv));
+            }
+        }
+    } else if gi > 0 {
+        for (i, &gv) in g.iter().enumerate() {
+            if gv != gi {
+                items.push((i, gv));
+            }
+        }
+        let end0 = items.iter().take_while(|(_, key)| *key == 0).count();
+        let moved: Vec<(usize, usize)> = g.iter().enumerate().filter_map(|(i, gv)| if *gv == gi { Some((i, 0usize)) } else { None }).collect();
+        for (off, item) in moved.into_iter().enumerate() {
+            items.insert(end0 + off, item);
+        }
+    } else {
+        let has_one = g.iter().any(|&x| x == 1);
+        let target_key = if has_one { 1 } else { 0 };
+        for (i, &gv) in g.iter().enumerate() {
+            items.push((i, if gv == 0 { target_key } else { gv }));
         }
     }
+    let mut new_g = vec![0usize; items.len()];
+    let mut new_titles: Vec<String> = Vec::new();
+    for (idx, &(_, key)) in items.iter().enumerate() {
+        if idx == 0 || items[idx - 1].1 != key {
+            new_titles.push(titles.get(key).cloned().unwrap_or_default());
+        }
+        new_g[idx] = new_titles.len() - 1;
+    }
+    Some(GroupRemovePlan { keep_old: items.into_iter().map(|x| x.0).collect(), new_g, new_titles })
+}
+
+/// Pure `POSITIONS` remap for an arbitrary reorder/filter (`keep_old` = original pin indices in new order): surviving
+/// pinned paths keep their `(col, row)` with their `group` field updated to the pin's new group ordinal; unpinned paths go.
+fn remap_positions_for_order(positions: &HashMap<String, (usize, i32, i32)>, old_paths_lower: &[String], old_g: &[usize], keep_old: &[usize], new_g: &[usize]) -> HashMap<String, (usize, i32, i32)> {
+    let mut old_to_new: HashMap<usize, usize> = HashMap::new();
+    for (m, &old_idx) in keep_old.iter().enumerate() {
+        if old_idx < old_g.len() && m < new_g.len() {
+            old_to_new.entry(old_g[old_idx]).or_insert(new_g[m]);
+        }
+    }
+    let mut out = HashMap::new();
+    for (m, &old_idx) in keep_old.iter().enumerate() {
+        if old_idx >= old_paths_lower.len() || m >= new_g.len() {
+            continue;
+        }
+        let key = &old_paths_lower[old_idx];
+        if let Some(&(_, col, row)) = positions.get(key) {
+            let ng = old_g.get(old_idx).and_then(|og| old_to_new.get(og)).copied().unwrap_or(new_g[m]);
+            out.insert(key.clone(), (ng, col, row));
+        }
+    }
+    out
+}
+
+/// Applies a pin order / group rebuild and persists pins, groups and remapped free-tile positions.
+fn apply_group_order(order: &[usize], new_g: &[usize], new_titles: &[String]) {
+    let old_paths_lower = pin_paths();
+    let (old_g, _) = gids();
+    let next_pos = POSITIONS.with_borrow(|pos| remap_positions_for_order(pos, &old_paths_lower, &old_g, order, new_g));
+    super::pins_apply_order(order);
+    gids_store(new_g, new_titles);
+    POSITIONS.set(next_pos);
+    POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+    super::pins_save();
+    groups_save();
+    positions_save();
+}
+
+/// The lifted tile `k` takes place `j`: it joins the group of the tile it finds there, even when groups were only the
+/// model's automatic groups (they are materialized into named group boundaries so membership really changes).
+fn move_pin(k: usize, j: usize) -> bool {
+    let (g, titles) = gids();
+    if k >= g.len() || j >= g.len() {
+        return false;
+    }
+    let mut gs = g.to_vec();
+    gs.remove(k);
+    let Some(target_gi) = gs.get(j).copied().or_else(|| gs.last().copied()) else { return false };
+    let Some((j_real, ng, nt)) = group_move_plan(&g, &titles, k, target_gi, j) else { return false };
+    let mut order: Vec<usize> = (0..g.len()).collect();
+    let x = order.remove(k);
+    order.insert(j_real, x);
+    apply_group_order(&order, &ng, &nt);
+    true
+}
+
+/// Moves pin `k` to the end of group `target_gi` (used by cross-group drops on captions and 8.1 cross-group cells).
+pub(super) fn move_pin_to_group(k: usize, target_gi: usize) -> bool {
+    let (g, titles) = gids();
+    let Some((j_real, ng, nt)) = group_move_plan(&g, &titles, k, target_gi, usize::MAX) else { return false };
+    let mut order: Vec<usize> = (0..g.len()).collect();
+    let x = order.remove(k);
+    order.insert(j_real, x);
+    apply_group_order(&order, &ng, &nt);
+    true
+}
+
+/// 8.1 far-outside drop approved from the bottom app bar: tile `k` becomes a new group of its own at the end.
+pub(super) fn move_pin_to_new_group(k: usize) {
+    let (g, _) = gids();
+    if k >= g.len() {
+        return;
+    }
+    new_group(k);
+    super::pins_save();
+    groups_save();
+    positions_save();
+}
+
+/// A newly pinned app is appended to PINNED by fly::start_toggle; move it from the end into the first Pinned group.
+pub(super) fn new_pin_added() {
+    let (g, titles) = gids();
+    if g.len() < 2 {
+        return;
+    }
+    let k = g.len() - 1;
+    if let Some((j_real, ng, nt)) = group_move_plan(&g, &titles, k, 0, usize::MAX) {
+        let mut order: Vec<usize> = (0..g.len()).collect();
+        let x = order.remove(k);
+        order.insert(j_real, x);
+        apply_group_order(&order, &ng, &nt);
+    }
+}
+
+pub(super) fn group_count() -> usize {
+    gids().1.len()
+}
+
+/// The ordinal group (0..) pin `k` currently belongs to.
+pub(super) fn pin_group_ordinal(k: usize) -> Option<usize> {
+    gids().0.get(k).copied()
+}
+
+/// Removes group `gi` from Start groups: `remove_tiles` unpins its tiles from Start too, otherwise they move to Pinned.
+pub(super) fn remove_group(gi: usize, remove_tiles: bool) {
+    let (g, titles) = gids();
+    if let Some(plan) = remove_group_plan(&g, &titles, gi, remove_tiles) {
+        apply_group_order(&plan.keep_old, &plan.new_g, &plan.new_titles);
+    }
+}
+
+/// Group index when `a` is a painted group caption hit (`Act::Model(M_GROUP + gi)`).
+pub(super) fn group_caption_at(a: Act) -> Option<usize> {
+    if let Act::Model(n) = a {
+        if n >= M_GROUP {
+            let gi = (n - M_GROUP) as usize;
+            if gi < gids().1.len() {
+                return Some(gi);
+            }
+        }
+    }
+    None
 }
 
 /// The lifted tile `k` was dropped on the "new group" place: it goes to the end as a group of its own.
@@ -2699,7 +3009,7 @@ fn new_group(k: usize) {
 }
 
 /// A pinned app is about to leave Start (unpin): the groups keep their tiles.
-fn group_forget(path: &str) {
+pub(super) fn group_forget(path: &str) {
     if GROUPS.with_borrow(|x| x.is_empty()) {
         forget_tile_position(path);
         return;
@@ -2723,7 +3033,7 @@ fn group_forget(path: &str) {
 }
 
 /// A tap on group `gi`'s caption: its name is typed in place (Enter or a tap elsewhere keeps it, Esc does not).
-fn rename_begin(gi: usize) {
+pub(super) fn rename_begin(gi: usize) {
     if RENAME.with_borrow(|r| r.as_ref().is_some_and(|r| r.0 == gi)) {
         return;
     }
@@ -2759,6 +3069,9 @@ pub(super) fn renaming(gi: usize) -> Option<String> {
 
 /// A typed character while a caption is renamed (fly's WM_CHAR); false = no rename is on.
 pub(super) fn rename_char(c: u32) -> bool {
+    if MODEL.get() == StartMenu::Win11 && super::start11::folder_rename_char(c) {
+        return true;
+    }
     if RENAME.with_borrow(|r| r.is_none()) {
         return false;
     }
@@ -2800,18 +3113,177 @@ pub(super) unsafe fn group_caption(dc: HDC, cx: &Ctx, f: HFONT, rc: RECT, gi: us
     }
 }
 
-/// The place a lifted tile is dropped to start a new group (drawn only while a tile is lifted). Push the rect as
-/// `Act::Model(M_NEW_GROUP)`.
-pub(super) unsafe fn new_group_zone(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, col: u32) {
-    let on = LIFT.get().is_some_and(|l| inside(rc, l.x, l.y));
-    fill_a(dc, rc, if on { pal().accent } else { col }, if on { 150 } else { 26 }, tile_rad());
-    stroke_a(dc, rc, col, 120, tile_rad(), 1.0);
-    let _ = cx;
+// ---------------------------------------------------------------- new-group tile picker & group context menus
+
+pub(super) fn group_pick_active() -> bool {
+    GROUP_PICK.with_borrow(|p| p.is_some())
+}
+
+pub(super) fn group_pick_count() -> usize {
+    GROUP_PICK.with_borrow(|p| p.as_ref().map_or(0, Vec::len))
+}
+
+pub(super) fn group_pick_has(path: &str) -> bool {
+    let l = path.to_lowercase();
+    GROUP_PICK.with_borrow(|p| p.as_ref().is_some_and(|v| v.iter().any(|x| *x == l)))
+}
+
+pub(super) fn begin_group_pick() {
+    LIFT.set(None);
+    PRESS.set(None);
+    RENAME.set(None);
+    USERM.set(false);
+    POWER.set(false);
+    GROUP_PICK.with_borrow_mut(|p| *p = Some(Vec::new()));
+}
+
+pub(super) fn cancel_group_pick() {
+    GROUP_PICK.with_borrow_mut(|p| *p = None);
+}
+
+fn group_pick_toggle_path(path: &str) {
+    let key = path.to_lowercase();
+    GROUP_PICK.with_borrow_mut(|p| {
+        if let Some(v) = p.as_mut() {
+            if let Some(i) = v.iter().position(|x| *x == key) {
+                v.remove(i);
+            } else {
+                v.push(key);
+            }
+        }
+    });
+}
+
+fn group_pick_toggle_index(i: usize) {
+    let d = unsafe { Data::now() };
+    let path = if d.pinned.get(i).copied() == Some(DESKTOP_PIN_IDX) {
+        Some(DESKTOP_PIN_PATH.to_string())
+    } else {
+        d.item(LIST_PINNED, i).map(Data::path_of)
+    };
+    if let Some(p) = path {
+        group_pick_toggle_path(&p);
+    }
+}
+
+pub(super) fn group_pick_toggle_desktop() {
+    group_pick_toggle_path(DESKTOP_PIN_PATH);
+}
+
+/// Pure plan: gather the picked pins (matched case-insensitively, deduplicated, in their original pin order) together at
+/// the END of the pin list as a brand-new last group. Returns `(order of old indices, new_g, new_titles)`.
+fn group_pick_plan(paths: &[String], g: &[usize], titles: &[String], picked_lower: &[String]) -> Option<(Vec<usize>, Vec<usize>, Vec<String>)> {
+    let set: std::collections::HashSet<String> = picked_lower.iter().map(|k| k.to_lowercase()).collect();
+    let sel: Vec<usize> = (0..paths.len()).filter(|&i| set.contains(paths[i].as_str())).collect();
+    if sel.is_empty() || paths.len() != g.len() {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..paths.len()).filter(|&i| !set.contains(paths[i].as_str())).collect();
+    let mut keys: Vec<usize> = order.iter().map(|&i| g[i]).collect();
+    order.extend_from_slice(&sel);
+    keys.extend(std::iter::repeat(usize::MAX).take(sel.len()));
+    let mut new_g = vec![0usize; keys.len()];
+    let mut new_titles: Vec<String> = Vec::new();
+    for (idx, &key) in keys.iter().enumerate() {
+        if idx == 0 || keys[idx - 1] != key {
+            new_titles.push(if key == usize::MAX { String::new() } else { titles.get(key).cloned().unwrap_or_default() });
+        }
+        new_g[idx] = new_titles.len() - 1;
+    }
+    Some((order, new_g, new_titles))
+}
+
+pub(super) fn group_pick_commit() {
+    let picked = GROUP_PICK.with_borrow(|p| p.clone());
+    cancel_group_pick();
+    if let Some(picked) = picked.filter(|p| !p.is_empty()) {
+        let paths = pin_paths();
+        let (g, titles) = gids();
+        if let Some((order, ng, nt)) = group_pick_plan(&paths, &g, &titles, &picked) {
+            apply_group_order(&order, &ng, &nt);
+        }
+    }
+}
+
+/// Floating "New group" prompt card for Start 10 while the tile picker is armed (push rects last).
+pub(super) unsafe fn group_pick_card(dc: HDC, cx: &Ctx, f: &Fonts) -> Vec<(RECT, Act)> {
+    let n = group_pick_count();
+    let label = format!("{} ({})", t!("Новая группа — выберите плитки", "New group: tap tiles to add", ja: "新しいグループ — タイルをタップ", pt: "Novo grupo: toque nos mosaicos", zh: "新建组：点击磁贴添加"), n);
+    let (bw, bh) = (sc(92), sc(32));
+    let pad = sc(10);
     SelectObject(dc, f.small);
-    let mut r = RECT { left: rc.left + sc(6), top: (rc.top + rc.bottom) / 2 - sc(18), right: rc.right - sc(6), bottom: rc.bottom };
-    SetTextColor(dc, col);
-    let w = wide(t!("Новая группа", "New group", ja: "新しいグループ", pt: "Novo grupo", zh: "新建组"));
-    DrawTextW(dc, w.as_ptr(), -1, &mut r, DT_CENTER | DT_WORDBREAK | DT_NOPREFIX);
+    let tw = text_size(dc, f.small, &label).0;
+    let w = (tw + 2 * bw + 4 * pad).min(cx.w - sc(16));
+    let h = sc(48);
+    let left = ((cx.w - w) / 2).max(sc(8));
+    let top = (cx.h - h - sc(28)).max(sc(8));
+    let rc_card = RECT { left, top, right: left + w, bottom: top + h };
+    surface(dc, rc_card, card(), sc(8));
+    stroke_a(dc, rc_card, pal().accent, 220, sc(8), 1.5);
+    let mut out = vec![(rc_card, Act::Nop)];
+    text(dc, &label, RECT { left: left + pad, top, right: left + tw + 2 * pad, bottom: top + h }, pal().text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let by0 = top + (h - bh) / 2;
+    let done = RECT { left: rc_card.right - 2 * bw - 3 * pad, top: by0, right: rc_card.right - bw - 3 * pad, bottom: by0 + bh };
+    let cancel = RECT { left: rc_card.right - bw - 2 * pad, top: by0, right: rc_card.right - 2 * pad, bottom: by0 + bh };
+    for (rc, code, lbl) in [(done, M_GROUP_PICK_DONE, t!("Готово", "Done", ja: "完了", pt: "Concluir", zh: "完成")), (cancel, M_GROUP_PICK_CANCEL, t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消"))] {
+        fill_a(dc, rc, pal().accent, 200, sc(6));
+        text(dc, lbl, rc, pal().text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        out.push((rc, Act::Model(code)));
+    }
+    out
+}
+
+/// Context menu on a group caption in Start 10 / 11 / 7: rename, remove only (tiles to Pinned), remove with tiles.
+/// Always returns false so Start stays open and repaints.
+pub(super) unsafe fn group_menu(hw: HWND, gi: usize, x: i32, y: i32) -> bool {
+    use winrust_common::menu::{Menu, popup, At, Pick};
+    if gi >= gids().1.len() {
+        return false;
+    }
+    PRESS.set(None);
+    LIFT.set(None);
+    USERM.set(false);
+    let mut m = Menu::new();
+    m.item(1, "", t!("Переименовать группу", "Rename group", ja: "グループ名を変更", pt: "Renomear grupo", zh: "重命名组"));
+    m.item(2, "", t!("Удалить только группу (плитки в Закреплённые)", "Remove group only (tiles move to Pinned)", ja: "グループのみ削除 (タイルはピン留めのまま)", pt: "Remover só o grupo (mosaicos em Fixado)", zh: "仅删除组（磁贴移到已固定）"));
+    m.item(3, "", t!("Удалить группу вместе с плитками", "Remove group with tiles", ja: "グループとタイルを削除", pt: "Remover grupo com mosaicos", zh: "删除组和磁贴"));
+    let mut pt = POINT { x, y };
+    ClientToScreen(hw, &mut pt);
+    KillTimer(hw, 1);
+    KillTimer(hw, 3);
+    let picked = popup(hw, m, At::Point(pt.x, pt.y));
+    SetTimer(hw, 1, 1000, None);
+    SetTimer(hw, 3, 16, None);
+    match picked {
+        Pick::Item(1) => rename_begin(gi),
+        Pick::Item(2) => remove_group(gi, false),
+        Pick::Item(3) => remove_group(gi, true),
+        _ => {}
+    }
+    false
+}
+
+/// Context menu on empty Start 10 background with a "New group" command that arms the tile picker.
+pub(super) unsafe fn empty_space_menu(hw: HWND, x: i32, y: i32) -> bool {
+    use winrust_common::menu::{Menu, popup, At, Pick};
+    if !empty_space_menu_ok() || MODEL.get() != StartMenu::Win10 {
+        return false;
+    }
+    PRESS.set(None);
+    LIFT.set(None);
+    let mut m = Menu::new();
+    m.item(1, "", t!("Новая группа", "New group", ja: "新しいグループ", pt: "Novo grupo", zh: "新建组"));
+    let mut pt = POINT { x, y };
+    ClientToScreen(hw, &mut pt);
+    KillTimer(hw, 1);
+    KillTimer(hw, 3);
+    let picked = popup(hw, m, At::Point(pt.x, pt.y));
+    SetTimer(hw, 1, 1000, None);
+    SetTimer(hw, 3, 16, None);
+    if let Pick::Item(1) = picked {
+        begin_group_pick();
+    }
+    false
 }
 
 // ---------------------------------------------------------------- the Start choices, recent files, new apps
@@ -2892,6 +3364,19 @@ pub(super) fn toggle_user() {
     POWER.set(false);
 }
 
+/// Pure decision: while the user card is open, a press point outside the card and not on its user anchor closes it and
+/// swallows the release so nothing underneath (tiles, buttons) is triggered by that same click.
+fn user_card_outside(open: bool, x: i32, y: i32, card: Option<RECT>, on_anchor: bool) -> bool {
+    open && !on_anchor && card.is_none_or(|rc| !inside(rc, x, y))
+}
+
+/// Right-click outside the open user card closes it too (fly::start_context).
+pub(super) fn dismiss_user_card_outside(x: i32, y: i32) {
+    if user_card_outside(USERM.get(), x, y, USER_CARD_RC.get(), false) {
+        USERM.set(false);
+    }
+}
+
 /// The user card inside the panel, like the power card: account settings, lock, switch user, sign out. Opens above
 /// `anchor` (below it when `down`). Push its rects last.
 pub(super) unsafe fn user_card(dc: HDC, cx: &Ctx, f: &Fonts, anchor: RECT, down: bool) -> Vec<(RECT, Act)> {
@@ -2904,6 +3389,7 @@ pub(super) unsafe fn user_card(dc: HDC, cx: &Ctx, f: &Fonts, anchor: RECT, down:
     let left = anchor.left.min(cx.w - w - sc(4)).max(sc(4));
     let top = if down { anchor.bottom + sc(4) } else { anchor.top - h - sc(4) }.max(sc(4)).min(cx.h - h - sc(4));
     let card_rc = RECT { left, top, right: left + w, bottom: top + h };
+    USER_CARD_RC.set(Some(card_rc));
     surface(dc, card_rc, card(), sc(8));
     let mut v = vec![(card_rc, Act::Nop)];
     for (i, (code, g, label)) in rows.iter().enumerate() {
@@ -2970,6 +3456,12 @@ pub(super) enum ItemOpen {
 /// Opens the app `i` of `list` as the last paint drew it. Only a home-screen tile in the 8.1 model can defer that same
 /// launch for its expand / vertical-turn animation; search results and Apps rows always open immediately.
 pub(super) unsafe fn request_item(list: u8, i: usize, rect: RECT) -> ItemOpen {
+    if group_pick_active() {
+        if list == LIST_PINNED {
+            group_pick_toggle_index(i);
+        }
+        return ItemOpen::Missing; // picker consumes the tap: never launch the app
+    }
     let d = drawn();
     let Some(app) = d.item(list, i).cloned() else { return ItemOpen::Missing };
     if model() == StartMenu::Win81
@@ -3032,6 +3524,19 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             }
         }
     }
+    if MODEL.get() == StartMenu::Win11 && list == LIST_PINNED {
+        let folders = super::start11::folder_names();
+        if !folders.is_empty() {
+            let mut sub = Menu::new();
+            for (fi, fname) in folders.iter().enumerate().take(200) {
+                sub.item(30 + fi as u32, "", fname);
+            }
+            m.submenu("", t!("Добавить в папку", "Add to folder", ja: "フォルダーに追加", pt: "Adicionar à pasta", zh: "添加到文件夹"), sub);
+        }
+        if super::start11::in_folder(&pin_path) {
+            m.item(21, "", t!("Убрать из папки", "Remove from folder", ja: "フォルダーから削除", pt: "Remover da pasta", zh: "从文件夹中移除"));
+        }
+    }
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
     // The full-screen Start must not repaint over its owned context menu while the popup's nested loop runs.
@@ -3071,6 +3576,14 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
         }
         Pick::Item(20) if !desktop => {
             super::livetile::toggle(&path);
+            false
+        }
+        Pick::Item(21) if MODEL.get() == StartMenu::Win11 => {
+            super::start11::remove_path_from_folder(&pin_path);
+            false
+        }
+        Pick::Item(id) if MODEL.get() == StartMenu::Win11 && (30..230).contains(&id) => {
+            super::start11::add_pin_to_folder((id - 30) as usize, &pin_path);
             false
         }
         _ => false,
@@ -3253,31 +3766,91 @@ mod tests {
     }
 
     #[test]
-    fn fixed_new_group_target_owns_drop_and_suppresses_edge_scroll() {
-        let zone = RECT { left: 700, top: 100, right: 1000, bottom: 340 };
-        RECTS.set(vec![
-            (zone, Act::Item(LIST_PINNED, 0)), // the group painted beneath the fixed overlay
-            (zone, Act::Model(M_NEW_GROUP)),
-        ]);
-        assert!(new_group_drop(950, 200));
-        assert!(!new_group_drop(650, 200));
+    fn group_move_plan_moves_across_groups_even_with_unmaterialized_groups() {
+        use super::*;
+        let titles = vec!["Pinned".to_string(), "Games".to_string(), "Work".to_string()];
+        // groups [0,0,1,1,2,2], move pin 0 (group 0) to end of group 2
+        let g = vec![0, 0, 1, 1, 2, 2];
+        let (j, ng, nt) = group_move_plan(&g, &titles, 0, 2, usize::MAX).unwrap();
+        assert_eq!(j, 5);
+        assert_eq!(ng, vec![0, 1, 1, 2, 2, 2]);
+        assert_eq!(nt, titles);
 
-        AREAS_NOW.with_borrow_mut(|areas| *areas = vec![Area { id: 0, rc: zone, max: 900, horizontal: true }]);
-        SCROLLS.set([0; AREAS_MAX as usize]);
-        BUSY.set(false);
-        LIFT.set(Some(Lift { k: 0, gx: 0, gy: 0, x: 990, y: 200, sx: 700, sy: 200, moved: true }));
-        lift_scroll(0);
-        assert_eq!(SCROLLS.get()[0], 0, "the fixed target must not scroll out from under the held tile");
+        // emptying group 0 (k=0 is sole member of group 0) and moving into group 2 compacts ordinals to 0..1
+        let g2 = vec![0, 1, 1, 2];
+        let (j2, ng2, nt2) = group_move_plan(&g2, &titles, 0, 2, usize::MAX).unwrap();
+        assert_eq!(j2, 3);
+        assert_eq!(ng2, vec![0, 0, 1, 1]);
+        assert_eq!(nt2, vec!["Games".to_string(), "Work".to_string()]);
 
-        // The same pointer at the content edge does scroll when the overlay is not the topmost hit.
-        RECTS.set(vec![(zone, Act::Item(LIST_PINNED, 0))]);
-        lift_scroll(0);
-        assert!(SCROLLS.get()[0] > 0);
-        LIFT.set(None);
-        AREAS_NOW.with_borrow_mut(|areas| areas.clear());
-        RECTS.set(Vec::new());
-        SCROLLS.set([0; AREAS_MAX as usize]);
-        BUSY.set(false);
+        // moving the sole member onto its own group is a no-op
+        assert!(group_move_plan(&g2, &titles, 0, 0, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn remove_group_plan_moves_tiles_to_pinned_or_unpins_and_remaps_positions() {
+        use super::*;
+        let g = vec![0, 0, 1, 1, 2];
+        let titles = vec!["Pinned".into(), "Games".into(), "Work".into()];
+        // remove group 1 keeping tiles -> group 0 gets them, groups compact to 2 runs
+        let p = remove_group_plan(&g, &titles, 1, false).unwrap();
+        assert_eq!(p.keep_old, vec![0, 1, 2, 3, 4]);
+        assert_eq!(p.new_g, vec![0, 0, 0, 0, 1]);
+        assert_eq!(p.new_titles, vec!["Pinned".to_string(), "Work".to_string()]);
+
+        // remove group 1 with tiles -> its two pins are unpinned, others keep order and group 2 compacts to 1
+        let p2 = remove_group_plan(&g, &titles, 1, true).unwrap();
+        assert_eq!(p2.keep_old, vec![0, 1, 4]);
+        assert_eq!(p2.new_g, vec![0, 0, 1]);
+        assert_eq!(p2.new_titles, vec!["Pinned".to_string(), "Work".to_string()]);
+
+        // remove group 0 keeping tiles -> tiles merge into the next group (new first group)
+        let p0 = remove_group_plan(&g, &titles, 0, false).unwrap();
+        assert_eq!(p0.keep_old.len(), 5);
+        assert_eq!(p0.new_g, vec![0, 0, 0, 0, 1]);
+        assert_eq!(p0.new_titles, vec!["Games".to_string(), "Work".to_string()]);
+
+        // POSITIONS remapping drops unpinned paths and shifts group ordinals of survivors
+        let mut pos = HashMap::new();
+        pos.insert("a".to_string(), (0usize, 2, 2));
+        pos.insert("c".to_string(), (1usize, 4, 0));
+        pos.insert("e".to_string(), (2usize, 6, 4));
+        let paths: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let rem = remap_positions_for_order(&pos, &paths, &g, &p2.keep_old, &p2.new_g);
+        assert_eq!(rem.len(), 2);
+        assert_eq!(rem.get("a"), Some(&(0, 2, 2)));
+        assert_eq!(rem.get("e"), Some(&(1, 6, 4)), "group 2 compacted to ordinal 1");
+    }
+
+    #[test]
+    fn group_pick_plan_groups_selected_pins_at_end_and_user_card_outside_rule() {
+        use super::*;
+        let paths: Vec<String> = ["a", "b", "c", "d", "e"].iter().map(|s| s.to_string()).collect();
+        let g = vec![0, 0, 1, 1, 1];
+        let titles = vec!["Pinned".into(), "Games".into()];
+        let picked = vec!["E".to_string(), "b".to_string(), "B".to_string()];
+        let (order, ng, nt) = group_pick_plan(&paths, &g, &titles, &picked).unwrap();
+        assert_eq!(order, vec![0, 2, 3, 1, 4], "dedup, case-insensitive, original order inside group");
+        assert_eq!(ng, vec![0, 1, 1, 2, 2]);
+        assert_eq!(nt.len(), 3);
+        assert_eq!(nt[2], "");
+
+        let card = Some(RECT { left: 10, top: 10, right: 200, bottom: 150 });
+        assert!(user_card_outside(true, 500, 500, card, false), "outside click dismisses and is swallowed");
+        assert!(!user_card_outside(true, 50, 50, card, false), "inside card keeps it open");
+        assert!(!user_card_outside(true, 500, 500, card, true), "anchor toggles itself via toggle_user");
+        assert!(!user_card_outside(false, 500, 500, card, false));
+    }
+
+    #[test]
+    fn empty_space_menu_rule_matches_home_8_1_and_10() {
+        use super::*;
+        assert!(empty_space_context_ok(StartMenu::Win10, View::Home, true, false));
+        assert!(empty_space_context_ok(StartMenu::Win81, View::Home, true, false));
+        assert!(!empty_space_context_ok(StartMenu::Win11, View::Home, true, false));
+        assert!(!empty_space_context_ok(StartMenu::Win10, View::AllApps, true, false));
+        assert!(!empty_space_context_ok(StartMenu::Win10, View::Home, false, false));
+        assert!(!empty_space_context_ok(StartMenu::Win81, View::Home, true, true));
     }
 
     #[test]

@@ -440,13 +440,26 @@ pub fn note(s: &str) {
 
 /// Adds the app to the Start panel, or removes it when it is already there.
 pub fn start_toggle(path: &str) {
-    let mut p = PINNED.lock().unwrap();
-    match p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
-        Some(i) => drop(p.remove(i)),
-        None => p.push(path.to_string()),
+    let added = {
+        let mut p = PINNED.lock().unwrap();
+        let added = match p.iter().position(|x| x.eq_ignore_ascii_case(path)) {
+            Some(i) => {
+                p.remove(i);
+                false
+            }
+            None => {
+                p.push(path.to_string());
+                true
+            }
+        };
+        PINS_GEN.fetch_add(1, Relaxed);
+        added
+    };
+    // Never call back into start:: while holding the PINNED mutex (new_pin_added reads the pin list and moves the pin).
+    if added {
+        start::new_pin_added();
     }
-    PINS_GEN.fetch_add(1, Relaxed);
-    let _ = std::fs::write(pin_file(), p.join("\n"));
+    pins_save();
 }
 
 /// Adds the app at the given position in the Start pin order if it is not pinned yet.
@@ -477,6 +490,20 @@ fn pins_move(k: usize, j: usize) {
     if k != j && k < p.len() && j < p.len() {
         let x = p.remove(k);
         p.insert(j, x);
+        PINS_GEN.fetch_add(1, Relaxed);
+    }
+}
+
+/// Reorders / retains `PINNED` by original indices `order` (each kept index appears once, in the order given).
+fn pins_apply_order(order: &[usize]) {
+    let mut p = PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if order.iter().any(|&i| i >= p.len()) {
+        return;
+    }
+    let old = p.clone();
+    let next: Vec<String> = order.iter().map(|&i| old[i].clone()).collect();
+    if *p != next {
+        *p = next;
         PINS_GEN.fetch_add(1, Relaxed);
     }
 }
@@ -1896,6 +1923,10 @@ unsafe fn run_act(a: Act, rect: RECT, x: i32) {
         }
         Act::AllApps => start::switch_view(start::View::AllApps),
         Act::Desktop => {
+            if start::group_pick_active() {
+                start::group_pick_toggle_desktop();
+                return;
+            }
             start81::desktop_open();
             close();
             reveal_desktop();
@@ -3394,6 +3425,8 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if START_TOUCH_ID.get().is_some() { return 0; }
             if let Some((_, a)) = act_at(Kind::Start, x, y) {
                 start_context(hw, a, x, y);
+            } else {
+                start_context(hw, Act::Model(start::M_EMPTY_SPACE), x, y);
             }
             InvalidateRect(hw, null(), 0);
             return 0;
@@ -3410,6 +3443,37 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 unsafe fn start_context(hw: HWND, a: Act, x: i32, y: i32) -> bool {
     if start::item_launching() {
         return true; // no context menu may interrupt the retained-tile launch
+    }
+    start::dismiss_user_card_outside(x, y);
+    if start::group_pick_active() {
+        return false; // while picking tiles for a new group, right-clicks do not open menus
+    }
+    if start::model() == i18n::style::StartMenu::Win81 && !start::personalizing() {
+        if let Some(gi) = start::group_caption_at(a) {
+            start81::group_bar_for_caption(gi);
+            InvalidateRect(hw, null(), 0);
+            return false;
+        }
+        if a == Act::Model(start::M_EMPTY_SPACE) {
+            start81::group_bar_for_empty();
+            InvalidateRect(hw, null(), 0);
+            return false;
+        }
+    }
+    if !start::personalizing() && matches!(start::model(), i18n::style::StartMenu::Win10 | i18n::style::StartMenu::Win11 | i18n::style::StartMenu::Win7) {
+        if let Some(gi) = start::group_caption_at(a) {
+            return start::group_menu(hw, gi, x, y); // context menu on a group caption (never a popup dialog box)
+        }
+        if a == Act::Model(start::M_EMPTY_SPACE) {
+            return start::empty_space_menu(hw, x, y);
+        }
+    }
+    if start::model() == i18n::style::StartMenu::Win11 {
+        if let Act::Model(n) = a {
+            if start11::is_folder_open_code(n) {
+                return start11::folder_menu(hw, start11::folder_index_of_code(n), x, y);
+            }
+        }
     }
     if start::model() == i18n::style::StartMenu::Win81 && !start::personalizing() && matches!(a, Act::Item(..) | Act::Desktop) {
         start81::select_context(a);
@@ -3943,6 +4007,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             match (k, act_at(k, x, y)) {
                 (Kind::Start, Some((_, a))) => {
                     if start_context(hw, a, x, y) {
+                        return 0;
+                    }
+                }
+                (Kind::Start, None) => {
+                    if start_context(hw, Act::Model(start::M_EMPTY_SPACE), x, y) {
                         return 0;
                     }
                 }

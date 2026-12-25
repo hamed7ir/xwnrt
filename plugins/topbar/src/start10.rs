@@ -374,19 +374,16 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
                         lift_slot(dc, r);
                     } else if let Some(app) = d.item(LIST_PINNED, p.k) {
                         tile(dc, cx, f, a, Some(base + p.k), r, app, p.size);
+                        if group_pick_has(&Data::path_of(app)) {
+                            fill_a(dc, r, pal().accent, 60, tile_rad());
+                            stroke_a(dc, r, pal().accent, 255, tile_rad(), sc(3) as f32);
+                        }
                     }
                     push_clipped(v, r, area, a);
                 }
             }
         }
         len += sc(colh.iter().copied().max().unwrap_or(0));
-        if lifted().is_some() {
-            let c = (0..ncols as usize).min_by_key(|&c| colh[c]).unwrap_or(0);
-            let zone = rc(x0 + sc(c as i32 * (gw + GROUP_GAP)), top + sc(colh[c]), x0 + sc(c as i32 * (gw + GROUP_GAP) + gw), top + sc(colh[c] + 104));
-            new_group_zone(dc, cx, f, zone, pal().text);
-            push_clipped(v, zone, area, Act::Model(M_NEW_GROUP));
-            len = len.max(sc(colh[c] + 112));
-        }
     }
     for &k in &pin_idx {
         focus.push(Act::Item(LIST_PINNED, k));
@@ -547,6 +544,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     }
     if cx.user {
         v.extend(user_card(dc, cx, f, pw, false));
+    }
+    if group_pick_active() {
+        v.extend(group_pick_card(dc, cx, f));
     }
     let cols = if alphabet_open() {
         paint_alphabet(dc, cx, f, rc(sc(RAIL), 0, sc(RAIL + LIST_W).min(cx.w), cx.h),

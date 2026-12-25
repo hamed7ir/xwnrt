@@ -18,7 +18,6 @@ use windows_sys::Win32::Graphics::GdiPlus::{
 };
 
 const LM: i32 = 120; // left margin (8.1 has about this much)
-const GAP: i32 = 10;
 const GROUP_GAP: i32 = 50; // between two tile groups
 const HEAD: i32 = 104; // where the header ends (the area below scrolls)
 const FOOT: i32 = 76; // the bottom bar (round arrow, status line)
@@ -61,6 +60,117 @@ const M_AB_CLEAR: u16 = 10;
 const M_AB_CUSTOMIZE: u16 = 11;
 const M_AB_SIZE0: u16 = 12; // 12..=15: Small, Medium, Wide, Large in the inline resize strip
 const M_HDR_SEARCH: u16 = 16;
+// Bottom app bar group commands live in the free 85..=91 island (above M_COLOR_CANCEL = 84, below A_GRID_OFF = 99).
+const M_AB_GRP_ONLY: u16 = 85; // remove only the group (tiles move to the Pinned group)
+const M_AB_GRP_TILES: u16 = 86; // remove group and unpin its tiles from Start
+const M_AB_GRP_NAME: u16 = 87; // rename the group
+const M_AB_NEW_GROUP: u16 = 88; // start picking tiles for a new group
+const M_AB_PICK_DONE: u16 = 89; // finish picking: create the group from chosen tiles
+const M_AB_DROP_NEW: u16 = 90; // approve moving a far-outside dragged tile to a new group
+const M_AB_GRP_CANCEL: u16 = 91; // cancel the group bar / picker
+
+// ---------- group bottom-bar modes (no popup dialog boxes) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GroupBar {
+    Caption(usize),      // right-click / touch-hold on group caption gi
+    Empty,               // touch-hold / right-click on empty Home space
+    PickNewGroup,        // picking tiles for a new group (start::group_pick_active())
+    DropNewGroup(usize), // dragged tile pin index far outside its group: approve moving to a new group
+}
+
+fn is_group_bar_code(n: u16) -> bool {
+    (M_AB_GRP_ONLY..=M_AB_GRP_CANCEL).contains(&n)
+}
+
+fn group_bar_items(mode: GroupBar) -> Vec<(u16, &'static str)> {
+    match mode {
+        GroupBar::Caption(_) => vec![
+            (M_AB_GRP_ONLY, t!("Только группа", "Group only")),
+            (M_AB_GRP_TILES, t!("С плитками", "With tiles")),
+            (M_AB_GRP_NAME, t!("Имя", "Name")),
+            (M_AB_GRP_CANCEL, t!("Отмена", "Cancel")),
+        ],
+        GroupBar::Empty => vec![
+            (M_AB_NEW_GROUP, t!("Новая группа", "New group")),
+            (M_AB_GRP_CANCEL, t!("Отмена", "Cancel")),
+        ],
+        GroupBar::PickNewGroup => vec![
+            (M_AB_PICK_DONE, t!("Создать группу", "Create group")),
+            (M_AB_GRP_CANCEL, t!("Отмена", "Cancel")),
+        ],
+        GroupBar::DropNewGroup(_) => vec![
+            (M_AB_DROP_NEW, t!("В новую группу", "Move to new group")),
+            (M_AB_GRP_CANCEL, t!("Отмена", "Cancel")),
+        ],
+    }
+}
+
+fn group_bar_hint(mode: GroupBar, picked: usize) -> String {
+    match mode {
+        GroupBar::Caption(_) => t!("Удаление группы: «Только группа» переносит плитки в Закреплённые, «С плитками» открепляет их", "Remove group: 'Group only' moves tiles to Pinned, 'With tiles' unpins them too").to_string(),
+        GroupBar::Empty => t!("Новая группа: нажмите «Новая группа», затем выберите плитки", "Create a new group: choose New group, then tap the tiles to put in it").to_string(),
+        GroupBar::PickNewGroup => format!("{} ({picked}): {}", t!("Новая группа — выбрано плиток", "New group tiles chosen"), t!("нажмите «Создать группу»", "tap Create group when done")),
+        GroupBar::DropNewGroup(_) => t!("Плитка далеко за пределами группы — перенести её в новую группу?", "Tile is far outside its group — move it to a new group?").to_string(),
+    }
+}
+
+fn set_group_bar(mode: GroupBar) {
+    SEL_KEYS.with_borrow_mut(|k| k.clear());
+    CUSTOMIZE_MODE.set(false);
+    SIZE_MENU_OPEN.set(false);
+    SORT_MENU_OPEN.set(false);
+    GROUP_BAR.set(Some(mode));
+    set_power_open(false);
+}
+
+/// Right-click / touch-hold on a group caption (fly::start_context and start::hold_apply).
+pub(super) fn group_bar_for_caption(gi: usize) {
+    if gi < super::start::group_count() {
+        set_group_bar(GroupBar::Caption(gi));
+    }
+}
+
+/// Right-click / touch-hold on empty Home background.
+pub(super) fn group_bar_for_empty() {
+    set_group_bar(GroupBar::Empty);
+}
+
+unsafe fn run_group_bar_cmd(n: u16) {
+    match n {
+        M_AB_GRP_ONLY | M_AB_GRP_TILES => {
+            if let Some(GroupBar::Caption(gi)) = GROUP_BAR.get() {
+                super::start::remove_group(gi, n == M_AB_GRP_TILES);
+            }
+            clear_selection();
+        }
+        M_AB_GRP_NAME => {
+            if let Some(GroupBar::Caption(gi)) = GROUP_BAR.get() {
+                clear_selection();
+                super::start::rename_begin(gi);
+            }
+        }
+        M_AB_NEW_GROUP => {
+            super::start::begin_group_pick();
+            set_group_bar(GroupBar::PickNewGroup);
+        }
+        M_AB_PICK_DONE => {
+            if GROUP_BAR.get() == Some(GroupBar::PickNewGroup) {
+                super::start::group_pick_commit();
+                GROUP_BAR.set(None);
+            }
+        }
+        M_AB_DROP_NEW => {
+            if let Some(GroupBar::DropNewGroup(k)) = GROUP_BAR.get() {
+                super::start::move_pin_to_new_group(k);
+            }
+            clear_selection();
+        }
+        M_AB_GRP_CANCEL => clear_selection(),
+        _ => {}
+    }
+}
+
 
 thread_local! {
     /// Offscreen unit renders force English strings (lang!() is Ru under cfg!(test)); always false on device.
@@ -71,6 +181,7 @@ thread_local! {
     static SEL_APPS: Cell<bool> = const { Cell::new(false) };
     /// Customize-only bar mode with Name group boxes on groups.
     static CUSTOMIZE_MODE: Cell<bool> = const { Cell::new(false) };
+    static GROUP_BAR: Cell<Option<GroupBar>> = const { Cell::new(None) }; // group / empty-space / far-drop bottom app bar mode
     static SIZE_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     static SORT_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     /// Cached Apps-view blurred backdrop: (w, h, accent, bg color, HBITMAP as isize; -1 = creation failed, use solid).
@@ -1164,9 +1275,14 @@ unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
         SelectObject(dc, f.glyph);
         text(dc, "\u{E7F4}", rc, WHITE, DT_CENTER);
     }
-    SelectObject(dc, f.small);
-    let label = RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6), bottom: rc.bottom - sc(4) };
-    text(dc, t8!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面"), label, WHITE, DT_LEFT);
+    if crate::opt(crate::Opt::TileNames) != 0 {
+        SelectObject(dc, f.small);
+        let label = RECT { left: rc.left + sc(8), top: rc.bottom - sc(26), right: rc.right - sc(6), bottom: rc.bottom - sc(4) };
+        let label_t = t8!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面");
+        let sr = RECT { left: label.left + sc(1), top: label.top + sc(1), right: label.right + sc(1), bottom: label.bottom + sc(1) };
+        text(dc, label_t, sr, 0x0014_1414, DT_LEFT);
+        text(dc, label_t, label, WHITE, DT_LEFT);
+    }
 }
 
 unsafe fn desktop_tile(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT) {
@@ -2808,13 +2924,17 @@ fn t_name_group() -> &'static str {
 // ---------- live selection / menu state (in-memory only; never touches disk on its own) ----------
 
 pub(super) fn appbar_open() -> bool {
-    SEL_KEYS.with_borrow(|k| !k.is_empty()) || CUSTOMIZE_MODE.get()
+    SEL_KEYS.with_borrow(|k| !k.is_empty()) || CUSTOMIZE_MODE.get() || GROUP_BAR.get().is_some()
 }
 
 pub(super) fn clear_selection() {
     SEL_KEYS.with_borrow_mut(|k| k.clear());
     CUSTOMIZE_MODE.set(false);
     SIZE_MENU_OPEN.set(false);
+    if super::start::group_pick_active() {
+        super::start::cancel_group_pick();
+    }
+    GROUP_BAR.set(None);
 }
 
 fn sel_for_path(path_key: &str) -> bool {
@@ -2826,7 +2946,10 @@ pub(super) fn outside_tap_if_win81() {
         return;
     }
     if appbar_open() {
-        clear_selection();
+        // The tile picker stays open on background taps so the finger can keep choosing tiles; other group bars dismiss.
+        if !matches!(GROUP_BAR.get(), Some(GroupBar::PickNewGroup)) {
+            clear_selection();
+        }
     }
     if SORT_MENU_OPEN.get() {
         SORT_MENU_OPEN.set(false);
@@ -2836,6 +2959,9 @@ pub(super) fn outside_tap_if_win81() {
 /// Right-click / touch-hold context on a tile or Apps row: selects (or toggles when already selecting in the same view)
 /// and opens the bottom accent app bar. Never opens a native popup and never closes Start.
 pub(super) fn select_context(a: Act) {
+    if GROUP_BAR.get().is_some() {
+        clear_selection();
+    }
     let d = unsafe { Data::now() };
     let Some(key) = selection_key_of(d.as_ref(), a) else { return };
     let in_apps = APPS_MODE.get();
@@ -2940,6 +3066,8 @@ unsafe fn run_bar_cmd(cmd: BarCmd) {
 
 /// Pure group-naming mode toggle for `Customize` (in-memory only; switches Apps -> Home so group boxes show).
 fn toggle_customize_mode() {
+    GROUP_BAR.set(None);
+    super::start::cancel_group_pick();
     if CUSTOMIZE_MODE.get() {
         clear_selection();
         return;
@@ -2970,10 +3098,13 @@ pub(super) unsafe fn tap_intercept(a: Act, _rc: RECT) -> bool {
     if super::start::model() != i18n::style::StartMenu::Win81 || personalizing() {
         return false;
     }
+    if group_pick_active() {
+        return false; // picker taps and group-bar buttons go to request_item / start81::act
+    }
     match a {
         Act::Model(n) => {
             // App bar codes and group-name boxes run through start81::act / model_act (which return false = stay open).
-            if n == M_AB_BG || n == M_AB_CUSTOMIZE || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || n >= M_GROUP {
+            if n == M_AB_BG || n == M_AB_CUSTOMIZE || is_group_bar_code(n) || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || n >= M_GROUP {
                 return false;
             }
             if appbar_open() {
@@ -3960,7 +4091,68 @@ fn t_size_label(s: TileSize) -> &'static str {
 
 /// Bottom accent app bar (Shots 1/31/32/33) + optional inline Resize flyout above it. Pushes hit rects LAST so bar hits
 /// always beat tiles/rows underneath; the bar strip absorber (`M_AB_BG`) prevents gap taps from reaching tiles below.
+unsafe fn paint_group_bar_overlay(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, v: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>, mode: GroupBar) {
+    let (w, h) = (cx.w, cx.h);
+    let acc = accent();
+    let blur = win81_blur_on();
+    let items = group_bar_items(mode);
+    let g = appbar_layout(w, h, scale, items.len());
+    if blur {
+        fill_a(dc, g.bar, acc, appbar_fill_alpha(true), 0);
+    } else {
+        fill(dc, g.bar, acc, 0);
+    }
+    v.push((g.bar, Act::Model(M_AB_BG)));
+    let l = |x: i32| rl(x, scale);
+    // Explain the choices in a one-line strip above the circles (labels stay short enough to fit the circles).
+    let hint_rc = RECT { left: l(28), top: g.bar.top - l(30), right: (w - l(140)).max(l(228)).min(w - l(8)), bottom: g.bar.top - l(3) };
+    fill_a(dc, hint_rc, acc, 215, l(6));
+    SelectObject(dc, f.get(11, 500, false));
+    text(dc, &group_bar_hint(mode, super::start::group_pick_count()), RECT { left: hint_rc.left + l(10), right: hint_rc.right - l(8), ..hint_rc }, WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+    for (i, (code, label)) in items.iter().enumerate() {
+        let c = g.circles[i];
+        lit(dc, cx, Act::Model(*code), HK + 1200 + i as i32, c, c.right - c.left);
+        let sym = match *code {
+            M_AB_GRP_ONLY => "-",
+            M_AB_GRP_TILES | M_AB_GRP_CANCEL => "×",
+            M_AB_GRP_NAME => "Aa",
+            _ => "+",
+        };
+        SelectObject(dc, f.get(if sym == "Aa" { 15 } else { 22 }, 500, false));
+        text(dc, sym, c, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rings_draw(dc, &[c], WHITE, (1.5 * scale).max(1.2));
+        SelectObject(dc, f.get(11, 400, false));
+        text(dc, label, g.labels[i], WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let act = Act::Model(*code);
+        fring(dc, cx, focus.len(), c);
+        focus.push(act);
+        v.push((g.cells[i], act));
+    }
+
+    // Right-aligned Customize circle (same as the ordinary app bar).
+    fill_disc(dc, g.cust_circle, WHITE, 255);
+    let sq = l(8);
+    let gap = l(2);
+    let total = 2 * sq + gap;
+    let x0 = (g.cust_circle.left + g.cust_circle.right) / 2 - total / 2;
+    let y0 = (g.cust_circle.top + g.cust_circle.bottom) / 2 - total / 2;
+    for (dx, dy) in [(0, 0), (sq + gap, 0), (0, sq + gap), (sq + gap, sq + gap)] {
+        fill(dc, RECT { left: x0 + dx, top: y0 + dy, right: x0 + dx + sq, bottom: y0 + dy + sq }, acc, 0);
+    }
+    SelectObject(dc, f.get(11, 400, false));
+    text(dc, t_customize(), g.cust_label, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    rings_draw(dc, &[g.cust_circle], WHITE, (1.5 * scale).max(1.2));
+    fring(dc, cx, focus.len(), g.cust_circle);
+    focus.push(Act::Model(M_AB_CUSTOMIZE));
+    v.push((g.cust_cell, Act::Model(M_AB_CUSTOMIZE)));
+}
+
 unsafe fn paint_appbar_overlay(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, v: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>) {
+    if let Some(mode) = GROUP_BAR.get() {
+        paint_group_bar_overlay(dc, cx, f, scale, v, focus, mode);
+        return;
+    }
     let (w, h) = (cx.w, cx.h);
     let acc = accent();
     let blur = win81_blur_on();
@@ -4216,7 +4408,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         let gap = sc(gap_l);
         let zone_top = sc(HEAD) + sc(CAP);
         let avail = foot_top - zone_top;
-        let rows = (((avail + gap) / step) & !1).clamp(4, if tiles_cfg.more_tiles { 20 } else { 16 });
+        let rows = home_rows(avail, step, gap, tiles_cfg.more_tiles);
         let content_h = rows * step - gap;
         let ty = zone_top + ((avail - content_h) / 2).max(0);
         let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
@@ -4277,7 +4469,6 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         }
         // This is a fixed screen-space drop target, not another content group. Live free-cell placement can widen an
         // existing group while the finger moves; anchoring the target at lay.end made it run away from that same finger.
-        let new_group = lifted().is_some().then(|| new_group_target(w, ty, step));
         scroll_content(0, lay.end + lm / 2);
 
         let named_groups = lay.caps.iter().filter(|cap| cap.group.is_some()).count();
@@ -4299,6 +4490,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
             let rect = RECT { left: l, top: ty - sc(CAP), right: l + cap.w, bottom: ty - sc(4) };
             if let Some(gi) = cap.group {
+                if GROUP_BAR.get() == Some(GroupBar::Caption(gi)) {
+                    stroke_a(dc, rect, WHITE, 235, sc(4), sc(2) as f32);
+                }
                 if bar_open && (CUSTOMIZE_MODE.get() || group_has_sel.get(gi).copied().unwrap_or(false)) {
                     // Name group inline edit box above selected group (or all groups in Customize mode).
                     let box_rc = RECT { left: l, top: rect.top - sc(2), right: (l + cap.w.min(sc(267))).min(w), bottom: rect.bottom };
@@ -4374,11 +4568,6 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
         }
         focus.extend_from_slice(&lay.focus);
-        // The fixed target overlays whatever content scrolls beneath it, and its hit rect is last (topmost) as well.
-        if let Some(zone) = new_group {
-            new_group_zone(dc, cx, f, zone, WHITE);
-            push_clipped(&mut v, zone, screen_rc, Act::Model(M_NEW_GROUP));
-        }
         lift_draw(dc, cx, f, d, step, gap);
         lift_scroll(0);
         HOME.set(lay);
@@ -4510,13 +4699,19 @@ fn appbar_top_or_bottom(h: i32, scale: f32, bar_open: bool) -> i32 {
     if bar_open { h - appbar_height(h, scale) } else { h }
 }
 
-/// A new-group drop target in screen coordinates. It deliberately has no content offset or dependency on `HomeLay::end`:
-/// neither horizontal scrolling nor a live group width change can move it away from the held tile.
-fn new_group_target(w: i32, ty: i32, step: i32) -> RECT {
-    let margin = sc(LM);
-    let width = (4 * step - sc(GAP)).min((w - 2 * margin).max(step));
-    let right = (w - margin).max(width);
-    RECT { left: right - width, top: ty, right, bottom: ty + 3 * step - sc(GAP) }
+/// Home small-cell row count (even, minimum 4): with Show more tiles on (`tile_grid(true)` step 58 / gap 4 logical) a
+/// 1080p Surface Start zone (`avail = 765` physical px) fits 8 small rows = 4 medium-tile rows instead of 6.
+fn home_rows(avail: i32, step: i32, gap: i32, more_tiles: bool) -> i32 {
+    (((avail + gap).max(0) / step.max(1)) & !1).clamp(4, if more_tiles { 20 } else { 16 })
+}
+
+/// Pure: true when `pointer` lies farther than `margin` from every `[left, right]` group span (far outside its group).
+fn far_outside_groups(spans: &[(i32, i32)], pointer: i32, margin: i32) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    let d = spans.iter().map(|&(l, r)| if pointer < l { l - pointer } else if pointer > r { pointer - r } else { 0 }).min().unwrap_or(0);
+    d > margin.max(1)
 }
 
 /// Client-space dirty rect covering a lifted tile's old and new positions when it moves within the same target cell.
@@ -4569,17 +4764,17 @@ fn nearest_free_cell(occ: &[u32], rows: i32, cw: i32, ch: i32, target_col: i32, 
     best.map(|(c, r, _)| (c, r))
 }
 
-/// Snaps a lifted pinned tile to the nearest free cell of the nearest pinned group. Unlike the Windows 10 model this
-/// changes no pin order: holes are intentional and the path/group/cell triple is persisted by Start when the drag ends.
+/// Snaps a lifted pinned tile to a free cell of a group: dropping in ANOTHER group moves the pin into that group's pin
+/// range (updating GROUPS so it stays there) and saves its target cell for the new group ordinal. Dragging far outside
+/// every group opens the bottom app bar asking to approve a new group instead of using a static drop rectangle.
 pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
-    if new_group_drop(x, y) {
-        return false; // the overlay owns the drop; do not leave a live free-cell assignment in the group underneath
-    }
     let d = unsafe { Data::now() };
     let Some(app) = d.item(LIST_PINNED, k) else { return false };
-    let path = Data::path_of(app);
+    let is_desktop = d.pinned.get(k).copied() == Some(DESKTOP_PIN_IDX);
+    let path = if is_desktop { DESKTOP_PIN_PATH.to_string() } else { Data::path_of(app) };
     let (cw, ch) = tile_size(&path).cells();
     let desktop_k = super::pin_index(DESKTOP_PIN_PATH);
+    let pin_k_now = super::pin_index(&path).unwrap_or(k);
     let candidate = HOME.with_borrow(|lay| {
         if lay.groups.is_empty() || lay.key.3 <= 0 || ch > lay.key.0 || ch > 32 || lay.key.0 > 32 {
             return None;
@@ -4587,6 +4782,10 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
         let (rows, ty, step) = (lay.key.0, lay.key.1, lay.key.3);
         let scroll = scroll_of(0);
         let pointer = x + scroll;
+        let spans: Vec<(i32, i32)> = lay.groups.iter().map(|r| (r.x, r.x + r.w)).collect();
+        if far_outside_groups(&spans, pointer, 2 * step) {
+            return Some(None); // far outside every group -> bottom app bar approval mode
+        }
         let region = lay.groups.iter().min_by_key(|region| {
             if pointer < region.x { region.x - pointer } else if pointer > region.x + region.w { pointer - region.x - region.w } else { 0 }
         })?;
@@ -4596,7 +4795,10 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
         let max_col = (region.w / step + 8).max(target_col + 2).clamp(1, 128).max(0);
         let mut occ = vec![0u32; (max_col + cw).max(1) as usize + 2];
         for placed in &lay.placed {
-            if placed.group != group || placed.a == Act::Item(LIST_PINNED, k) || (placed.a == Act::Desktop && desktop_k == Some(k)) {
+            let self_tile = placed.a == Act::Item(LIST_PINNED, k)
+                || (placed.a == Act::Desktop && desktop_k == Some(k))
+                || (placed.a == Act::Item(LIST_PINNED, pin_k_now));
+            if placed.group != group || self_tile {
                 continue;
             }
             let pc = (placed.x - region.x) / step;
@@ -4610,9 +4812,34 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
             }
         }
         nearest_free_cell(&occ, rows, cw, ch, target_col, target_row, max_col)
-            .map(|(col, row)| (group, col, row))
+            .map(|(col, row)| Some((group, col, row)))
     });
-    candidate.is_some_and(|(group, col, row)| set_tile_position(&path, group, col, row))
+    let Some(inner) = candidate else { return false };
+    let pin_k = super::pin_index(&path).unwrap_or(k);
+    let Some((group, col, row)) = inner else {
+        let mode = GroupBar::DropNewGroup(pin_k);
+        let changed = GROUP_BAR.get() != Some(mode);
+        if changed {
+            set_group_bar(mode);
+        }
+        return changed;
+    };
+    if matches!(GROUP_BAR.get(), Some(GroupBar::DropNewGroup(_))) {
+        GROUP_BAR.set(None); // dragged back into a group: dismiss the far-outside prompt
+    }
+    let cur_group = super::start::pin_group_ordinal(pin_k).unwrap_or(group);
+    let pos_group = if group != cur_group {
+        if super::start::move_pin_to_group(pin_k, group) {
+            let npk = super::pin_index(&path).unwrap_or(pin_k);
+            super::start::pin_group_ordinal(npk).unwrap_or(group)
+        } else {
+            group
+        }
+    } else {
+        group
+    };
+    let changed = set_tile_position(&path, pos_group, col, row);
+    changed || pos_group != cur_group
 }
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
@@ -4799,6 +5026,10 @@ pub(super) unsafe fn act(n: u16) -> bool {
         update_personalization(|p| *p = next);
         return false;
     }
+    if is_group_bar_code(n) {
+        run_group_bar_cmd(n);
+        return false;
+    }
     match n {
         M_NAME | M_USED => {
             SORT_MENU_OPEN.set(false);
@@ -4838,7 +5069,7 @@ pub(super) unsafe fn act(n: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_style_defaults, remap_straight_rgb, AppsLay, COLOR_WORK, M_ACCENT, M_BACKGROUND, M_DESKTOP_BG, M_GROUP, M_NEW_GROUP, M_PATTERN, M_USER, PERSON, PERSONALIZING, PERSON_COLORS, PERSON_PAGE, alphabet_heading_command, artwork_size, band_part_y, choose_custom_color, color_at, color_editor_layout, color_hex, color_palette_layout, color_with_channel, cover_crop, first_free, free, edge_bands, imported_id, imported_pattern, nearest_free_cell, recolor_pixels, launch_geometry, leave_custom_color, new_group_target, occupy, owns, personalization_choice, sc};
+    use super::{apply_style_defaults, remap_straight_rgb, AppsLay, COLOR_WORK, M_ACCENT, M_BACKGROUND, M_DESKTOP_BG, M_GROUP, M_PATTERN, M_USER, PERSON, PERSONALIZING, PERSON_COLORS, PERSON_PAGE, alphabet_heading_command, artwork_size, band_part_y, choose_custom_color, color_at, color_editor_layout, color_hex, color_palette_layout, color_with_channel, cover_crop, first_free, free, edge_bands, imported_id, imported_pattern, nearest_free_cell, recolor_pixels, launch_geometry, leave_custom_color, occupy, owns, personalization_choice, sc};
 
     #[test]
     fn imported_style_selection_adopts_its_default_colors_and_accent_remaps_follow_shading() {
@@ -5040,27 +5271,31 @@ mod tests {
         }
         let _reset = Reset;
         PERSONALIZING.set(true);
-        for command in [M_USER, M_NEW_GROUP, M_GROUP, M_GROUP + 200] {
+        for command in [M_USER, 60100u16, M_GROUP, M_GROUP + 200] { // 60100 overlaps imported pattern ids
             assert!(owns(command), "the pane did not claim imported command {command}");
             assert!(personalization_choice(winrust_common::style::Start81Personalization::DEFAULT, command).is_some());
         }
         assert!(!owns(65_000));
         PERSONALIZING.set(false);
-        assert!(!owns(M_NEW_GROUP), "a closed pane must leave Start's core commands alone");
+        assert!(!owns(M_GROUP), "a closed pane must leave Start's core commands alone");
     }
 
     #[test]
-    fn new_group_target_is_fixed_screen_geometry_and_stays_on_screen() {
-        let zone = new_group_target(1280, 160, 80);
-        assert_eq!(zone.right, 1280 - super::sc(super::LM));
-        assert_eq!(zone.left, zone.right - (4 * 80 - super::sc(super::GAP)));
-        assert_eq!((zone.top, zone.bottom), (160, 160 + 3 * 80 - super::sc(super::GAP)));
-        // There is intentionally no content-end or scroll argument: a wider nearest group cannot move this rectangle.
-        let same = new_group_target(1280, 160, 80);
-        assert_eq!((zone.left, zone.top, zone.right, zone.bottom), (same.left, same.top, same.right, same.bottom));
-        for width in [100, 400, 1280, 1920] {
-            let small = new_group_target(width, 160, 80);
-            assert!(small.left >= 0 && small.right <= width && small.right > small.left, "{width}: ({}, {}, {}, {})", small.left, small.top, small.right, small.bottom);
+    fn more_tiles_gives_four_medium_rows_on_1080p_and_far_outside_group_detects() {
+        use super::{far_outside_groups, group_bar_items, home_rows, is_group_bar_code, GroupBar};
+        // Surface 1920x1080 at 150%: Home zone avail = 765 physical px. step/gap are physical px here.
+        assert_eq!(home_rows(765, 120, 15, false), 6, "Show more tiles off: 3 medium-tile rows (6 small rows)");
+        assert_eq!(home_rows(765, 87, 6, true), 8, "Show more tiles on: 4 medium-tile rows (8 small rows)");
+        let spans = [(100, 400), (460, 760)];
+        assert!(!far_outside_groups(&spans, 200, 200));
+        assert!(!far_outside_groups(&spans, 430, 100), "in the small 60px gap between groups is not far outside");
+        assert!(far_outside_groups(&spans, 1100, 200), "well past the last group is far outside");
+        assert!(!far_outside_groups(&[], 1100, 200));
+        for m in [GroupBar::Caption(0), GroupBar::Empty, GroupBar::PickNewGroup, GroupBar::DropNewGroup(1)] {
+            for (code, label) in group_bar_items(m) {
+                assert!(is_group_bar_code(code));
+                assert!(!label.is_empty());
+            }
         }
     }
 

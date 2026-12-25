@@ -542,9 +542,10 @@ pub(crate) fn apps_row_pitch(more_apps: bool) -> i32 {
     if more_apps { 38 } else { 46 }
 }
 
-/// Pure Start Home grid `(step, gap)` logical values driven by `Show more tiles on the Start screen`.
+/// Pure Start Home grid `(step, gap)` logical values driven by `Show more tiles on the Start screen`: with the setting on
+/// small cells shrink enough for 8 small rows (4 medium-tile rows) to fit the 1080p Start zone instead of rounding to 6.
 pub(crate) fn tile_grid(more_tiles: bool) -> (i32, i32) {
-    if more_tiles { (72, 6) } else { (80, 10) }
+    if more_tiles { (58, 4) } else { (80, 10) }
 }
 
 /// Pure Start 10 group grid width in small cells driven by `Show more tiles`: 6 cells (3 medium tiles per row) normally,
@@ -3910,7 +3911,7 @@ mod phase4_tests {
         assert_eq!(apps_row_pitch(false), 46);
         assert!(apps_row_pitch(false) > apps_row_pitch(true));
         assert_eq!(tile_grid(false), (80, 10));
-        assert_eq!(tile_grid(true), (72, 6));
+        assert_eq!(tile_grid(true), (58, 4));
         assert!(tile_grid(true).0 * 16 < tile_grid(false).0 * 16, "more_tiles fits more tile rows");
         assert_eq!(group_cell_cols(false), 6); // 3 medium tiles per row by default
         assert_eq!(group_cell_cols(true), 8); // 4 medium tiles per row with Show more tiles
