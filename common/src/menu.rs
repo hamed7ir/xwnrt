@@ -2069,6 +2069,78 @@ unsafe fn row(s: &Session, lv: &Level, i: usize, r: &Row, dc: HDC, rc: RECT) {
     }
 }
 
+/// Offscreen BMP snapshot of `menu` painted by the real menu renderer without opening a modal window loop; used by
+/// UI preview tests so context menu layout can be reviewed before packaging. Never called by production shell code.
+#[doc(hidden)]
+pub fn debug_snapshot(menu: &Menu, scale: f32, hot_row: Option<usize>, path: &std::path::Path) {
+    unsafe {
+        gdiplus();
+        let px = |v: i32| (v as f32 * scale).round() as i32;
+        let fonts = Fonts {
+            text: font(px(15), 400, style::ui_face()),
+            bold: font(px(15), 600, style::ui_face()),
+            glyph: font(px(16), 400, style::icon_face()),
+            big_glyph: font(px(24), 400, style::icon_face()),
+            title: font(px(15), 600, style::ui_face()),
+            small: font(px(12), 400, style::ui_face()),
+        };
+        let filters = Filters { verbs: menu.hide_verbs.clone(), labels: menu.hide_labels.clone() };
+        let rows = our_rows(menu, menu.shell.as_ref(), &filters);
+        let mon = RECT { left: 0, top: 0, right: 2400, bottom: 2400 };
+        let mut s = Session {
+            scroll_only: menu.scroll_only,
+            owner: null_mut(),
+            levels: Vec::new(),
+            shell: None,
+            filters,
+            touch: true,
+            cues: false,
+            scale,
+            fonts,
+            done: None,
+            armed: false,
+            open_pt: POINT { x: 0, y: 0 },
+            pick_pt: POINT { x: 0, y: 0 },
+            pending: None,
+            drag: None,
+            fg: null_mut(),
+            alt_alone: false,
+            mon,
+            work: mon,
+        };
+        let (ys, content_h, width) = layout(&s, &rows);
+        let (ys, content_h, h, scrolling) = fit_level(ys, content_h, mon.bottom, s.sc(PAD), s.sc(ARROW));
+        s.levels.push(Level { hwnd: null_mut(), rows, ys, content_h, scrolling, w: width, h, x: 0, y: 0, scroll: 0, hot: hot_row,
+            from: 0, shell_menu: null_mut(), reread_until: 0, sig: 0, dwm_round: false, own: false, repaint_until: 0 });
+        let dc = CreateCompatibleDC(null_mut());
+        assert!(!dc.is_null());
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = width;
+        info.bmiHeader.biHeight = h;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut pixels = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+        assert!(!bitmap.is_null());
+        let previous = SelectObject(dc, bitmap);
+        paint(&s, 0, dc);
+        GdiFlush();
+        let data = std::slice::from_raw_parts(pixels.cast::<u8>(), (width * h * 4) as usize);
+        let mut out = Vec::with_capacity(54 + data.len());
+        out.extend_from_slice(b"BM");
+        out.extend_from_slice(&(54u32 + data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&54u32.to_le_bytes());
+        out.extend_from_slice(std::slice::from_raw_parts((&info.bmiHeader as *const BITMAPINFOHEADER).cast::<u8>(), 40));
+        out.extend_from_slice(data);
+        std::fs::write(path, out).unwrap();
+        SelectObject(dc, previous);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

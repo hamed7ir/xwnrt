@@ -72,8 +72,15 @@ unsafe fn capture(path: &Path, all: bool) {
 fn capture_switcher_offscreen() {
     let Ok(folder) = std::env::var("WINRUST_SWITCHER_SHOTS") else { return };
     crate::SCALE.set(1.5);
+    let folder = Path::new(&folder);
     unsafe {
-        capture(&Path::new(&folder).join("kit57-all-apps.bmp"), true);
-        capture(&Path::new(&folder).join("kit57-desktop-hover.bmp"), false);
+        capture(&folder.join("kit57-all-apps.bmp"), true);
+        capture(&folder.join("kit57-desktop-hover.bmp"), false);
+        capture(&folder.join("kit-switcher-tiles-all.bmp"), true);
+        capture(&folder.join("kit-switcher-tiles-d4.bmp"), false);
+        let menu = desktops::desktop_menu(0, true, true, false);
+        winrust_common::menu::debug_snapshot(&menu, 1.5, None, &folder.join("kit-desktop-context-menu.bmp"));
+        let menu_other = desktops::desktop_menu(1, true, false, true);
+        winrust_common::menu::debug_snapshot(&menu_other, 1.5, None, &folder.join("kit-desktop-context-menu-other.bmp"));
     }
 }

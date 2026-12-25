@@ -16,9 +16,27 @@ pub(super) const ACTION: usize = 13;
 const SCROLL: usize = 14;
 const HOLD_MENU: usize = 15;
 const CARD_BAND: i32 = 22;
+const TILE_FIRST_ROW: usize = 2;
+const TILE_OTHER_ROW: usize = 3;
+const TILE_MAX_ROWS: usize = 3;
+const MENU_ID_SWITCH: u32 = 1;
+const MENU_ID_SHOW_DESK: u32 = 2;
+const MENU_ID_SHOW_ALL: u32 = 3;
+const MENU_ID_CLOSE_KEEP: u32 = 4;
+const MENU_ID_CLOSE_OPTIONS: u32 = 5;
+
+/// What a press-and-hold is aiming at: an app card or a desktop button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HoldWhat { Card(usize), Desktop(usize) }
 
 thread_local! {
-    static HOLD_CARD: std::cell::Cell<Option<(usize, i32, i32)>> = const { std::cell::Cell::new(None) };
+    static HOLD_TARGET: std::cell::Cell<Option<(HoldWhat, i32, i32)>> = const { std::cell::Cell::new(None) };
+    static LAST_MENU_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// Swallows a duplicate context menu request (e.g. Windows' own touch-hold WM_CONTEXTMENU arriving after ours).
+fn menu_cooldown_ok(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(800))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -167,7 +185,8 @@ pub(super) fn modal() -> bool { BROWSER.with_borrow(|state| state.as_ref().is_so
 
 pub(super) unsafe fn reset(window: HWND) {
     for timer in [LOAD, PREVIEW, SCROLL, HOLD_MENU] { KillTimer(window, timer); }
-    HOLD_CARD.set(None);
+    HOLD_TARGET.set(None);
+    LAST_MENU_AT.set(None);
     SCROLL_WHEEL_POS.set(None);
     if let Some(state) = BROWSER.take() {
         for entry in state.entries {
@@ -249,22 +268,63 @@ unsafe fn load(window: HWND) {
     refresh(window);
 }
 
+/// "All desktops" pill on the left of the header bar above the bigger 2-then-3 desktop buttons.
+fn all_rect(width: i32) -> RECT { rc(sc(8), sc(8), width - sc(44), sc(36)) }
+
+/// Finger-sized "+" (new desktop) square button at the right end of the header bar.
+fn add_rect(width: i32) -> RECT { rc(width - sc(36), sc(8), width - sc(8), sc(36)) }
+
+/// Up to three rows of numbered desktop buttons (2 in the first row, 3 in each row below); `Add` lives in the header.
+fn tile_views(desktops: usize) -> Vec<View> {
+    let cap = TILE_FIRST_ROW + (TILE_MAX_ROWS - 1) * TILE_OTHER_ROW;
+    (0..desktops.min(cap)).map(View::Desk).collect()
+}
+
+/// Two big desktop buttons in the first row, three in each row below; short last rows stay left-aligned.
+fn tile_rects(count: usize, width: i32) -> Vec<RECT> {
+    let gap = sc(6).max(1);
+    let side = sc(8);
+    let tile_h = sc(52).max(1);
+    let pitch = tile_h + gap;
+    let grid_top = all_rect(width).bottom + gap;
+    let mut out = Vec::with_capacity(count);
+    let (mut done, mut row) = (0usize, 0i32);
+    while done < count {
+        let cols = if row == 0 { TILE_FIRST_ROW } else { TILE_OTHER_ROW } as i32;
+        let tile_w = ((width - 2 * side - (cols - 1) * gap) / cols).max(1);
+        let n = (count - done).min(cols as usize);
+        for col in 0..n {
+            let left = side + col as i32 * (tile_w + gap);
+            let top = grid_top + row * pitch;
+            out.push(rc(left, top, left + tile_w, top + tile_h));
+        }
+        done += n;
+        row += 1;
+    }
+    out
+}
+
 impl Browser {
-    fn tiles(&self) -> impl Iterator<Item = (View, RECT)> + '_ {
-        let cell = sc(39).max(1);
-        let cols = ((self.width - sc(12)) / cell).max(1);
-        let max = (cols * ((self.height / 3 - sc(14)) / sc(34)).max(1)).max(3) as usize;
-        (0..(self.ids.len() + 2).min(max)).map(move |index| {
-            let view = if index == 0 { View::All } else if index <= self.ids.len() { View::Desk(index - 1) } else { View::Add };
-            let col = index as i32 % cols;
-            let row = index as i32 / cols;
-            let left = sc(6) + col * cell;
-            let top = sc(8) + row * sc(34);
-            (view, rc(left, top, left + cell - sc(3), top + sc(30)))
-        })
+    fn tiles(&self) -> Vec<(View, RECT)> {
+        let views = tile_views(self.ids.len());
+        let rects = tile_rects(views.len(), self.width);
+        let mut out = Vec::with_capacity(rects.len() + 2);
+        out.push((View::All, all_rect(self.width)));
+        out.extend(views.into_iter().zip(rects));
+        out.push((View::Add, add_rect(self.width)));
+        out
     }
 
-    fn top(&self) -> i32 { self.tiles().last().map_or(sc(45), |(_, r)| r.bottom + sc(25)) }
+    fn top(&self) -> i32 {
+        let count = tile_views(self.ids.len()).len();
+        let last_bottom = if count == 0 { all_rect(self.width).bottom } else {
+            let gap = sc(6).max(1);
+            let tile_h = sc(52).max(1);
+            let rows = if count <= TILE_FIRST_ROW { 1 } else { 1 + (count - TILE_FIRST_ROW + TILE_OTHER_ROW - 1) / TILE_OTHER_ROW };
+            all_rect(self.width).bottom + gap + (rows as i32 - 1) * (tile_h + gap) + tile_h
+        };
+        last_bottom + sc(25)
+    }
 
     fn view(&self) -> View { self.preview.unwrap_or(self.selected) }
 
@@ -333,8 +393,11 @@ impl Browser {
     }
 }
 
-fn close_rect(tile: RECT) -> RECT {
-    rc(tile.right - sc(17), tile.top, tile.right, tile.top + sc(17))
+fn desktop_tile_at(state: &Browser, x: i32, y: i32) -> Option<usize> {
+    state.tiles().into_iter().find_map(|(view, rect)| match view {
+        View::Desk(index) if draw::inside(&rect, x, y) => Some(index),
+        _ => None,
+    })
 }
 
 /// Top-right close button of an app card; lives in the top band ABOVE the DWM thumbnail destination so Windows'
@@ -408,15 +471,10 @@ pub(super) unsafe fn paint(dc: HDC) {
             let selected = state.selected == view;
             draw::round(dc, rect, if selected { colors.active } else { colors.hover }, sc(5));
             if let View::Desk(index) = view {
-                draw::text(dc, "\u{E7F4}", rc(rect.left, rect.top, rect.right, rect.bottom - sc(8)), colors.text, glyph, DT_CENTER);
-                draw::text(dc, &(index + 1).to_string(), rc(rect.left, rect.bottom - sc(15), rect.right, rect.bottom), colors.text, font, DT_CENTER);
-                if hot || selected {
-                    let corner = close_rect(rect);
-                    draw::round(dc, corner, colors.bg, sc(4));
-                    draw::text(dc, "×", corner, colors.text, font, DT_CENTER);
-                }
+                draw::text(dc, "\u{E7F4}", rc(rect.left, rect.top + sc(3), rect.right, rect.top + sc(26)), colors.text, glyph, DT_CENTER);
+                draw::text(dc, &(index + 1).to_string(), rc(rect.left, rect.top + sc(24), rect.right, rect.bottom - sc(2)), colors.text, font, DT_CENTER);
             } else {
-                draw::text(dc, if view == View::All { "All" } else { "+" }, rect, colors.text, font, DT_CENTER);
+                draw::text(dc, if view == View::All { winrust_common::t!("Все столы", "All desktops") } else { "+" }, rect, colors.text, font, DT_CENTER);
             }
             if hot { draw::fill(dc, rc(rect.left + sc(5), rect.bottom - 2, rect.right - sc(5), rect.bottom), colors.text); }
         }
@@ -547,7 +605,7 @@ unsafe fn close_card(window: HWND, index: usize) {
 /// Opens the topbar-style app menu for one card at client `(x, y)` and keeps the switcher open afterwards.
 unsafe fn open_card_menu(window: HWND, index: usize, x: i32, y: i32) {
     KillTimer(window, HOLD_MENU);
-    HOLD_CARD.set(None);
+    HOLD_TARGET.set(None);
     KillTimer(window, PREVIEW);
     let target = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| state.entries.get(index)).map(|entry| (entry.window, entry.pid)));
     let Some((hwnd, pid)) = target else { return };
@@ -559,10 +617,75 @@ unsafe fn open_card_menu(window: HWND, index: usize, x: i32, y: i32) {
     if GetCapture() == window { ReleaseCapture(); }
     let mut pt = POINT { x, y };
     ClientToScreen(window, &mut pt);
+    LAST_MENU_AT.set(Some(Instant::now()));
     crate::switcher_app_menu(window, hwnd, pt.x, pt.y);
+    LAST_MENU_AT.set(Some(Instant::now()));
     BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.modal = false; });
     SetTimer(window, LOAD, 500, None);
     refresh(window);
+}
+
+/// Menu of one desktop button (right-click, touch-hold, or Shift+F10/menu key). Closing a desktop's window-less shell
+/// lives here instead of a tiny corner `x` that is hard to hit with a finger.
+pub(super) fn desktop_menu(index: usize, multiple: bool, is_current: bool, showing_this: bool) -> winrust_common::menu::Menu {
+    use winrust_common::menu as wm;
+    let mut m = wm::Menu::new();
+    m.head(wm::Icon::None, &format!("Desktop {}", index + 1), if is_current {
+        winrust_common::t!("Текущий рабочий стол", "Current desktop")
+    } else {
+        winrust_common::t!("Рабочий стол Windows", "Virtual desktop")
+    });
+    m.item(MENU_ID_SWITCH, "\u{E7F4}", winrust_common::t!("Перейти на рабочий стол", "Switch to this desktop")).disabled(is_current);
+    if showing_this {
+        m.item(MENU_ID_SHOW_ALL, "\u{E71D}", winrust_common::t!("Показать окна всех столов", "Show windows from all desktops"));
+    } else {
+        m.item(MENU_ID_SHOW_DESK, "\u{E71D}", winrust_common::t!("Показать только окна этого стола", "Show only this desktop's windows"));
+    }
+    m.sep();
+    if multiple {
+        m.item(MENU_ID_CLOSE_KEEP, "\u{E8BB}", winrust_common::t!("Закрыть стол, оставить окна", "Close desktop, keep windows"))
+            .hint(winrust_common::t!("переедут", "move to neighbour"));
+    }
+    m.item(MENU_ID_CLOSE_OPTIONS, "\u{E74D}", if multiple {
+        winrust_common::t!("Закрыть окна / стол…", "More close options…")
+    } else {
+        winrust_common::t!("Закрыть окна стола…", "Close this desktop's windows…")
+    }).danger();
+    m
+}
+
+unsafe fn open_desktop_menu(window: HWND, index: usize, x: i32, y: i32) {
+    use winrust_common::menu as wm;
+    KillTimer(window, HOLD_MENU);
+    HOLD_TARGET.set(None);
+    KillTimer(window, PREVIEW);
+    let Some((target, multiple, is_current, showing_this)) = BROWSER.with_borrow(|state| {
+        let state = state.as_ref()?;
+        let target = *state.ids.get(index)?;
+        Some((target, state.ids.len() > 1, state.current == Some(target), state.selected == View::Desk(index)))
+    }) else { return };
+    BROWSER.with_borrow_mut(|state| if let Some(state) = state {
+        state.press = None; // a finger-up after the menu closed must not also switch desktops
+        state.modal = true;
+        state.hover = None;
+        state.preview = None;
+    });
+    if GetCapture() == window { ReleaseCapture(); }
+    InvalidateRect(window, null(), 0);
+    let mut pt = POINT { x, y };
+    ClientToScreen(window, &mut pt);
+    LAST_MENU_AT.set(Some(Instant::now()));
+    let pick = wm::popup(window, desktop_menu(index, multiple, is_current, showing_this), wm::At::Point(pt.x, pt.y));
+    LAST_MENU_AT.set(Some(Instant::now()));
+    BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.modal = false; });
+    match pick {
+        wm::Pick::Item(MENU_ID_SWITCH) if !is_current => switch_desktop(window, index),
+        wm::Pick::Item(MENU_ID_SHOW_DESK) if !showing_this => selection(window, Some(View::Desk(index)), true),
+        wm::Pick::Item(MENU_ID_SHOW_ALL) if showing_this => selection(window, Some(View::All), true),
+        wm::Pick::Item(MENU_ID_CLOSE_KEEP) if multiple => queue(window, target, Goal::Close(false)),
+        wm::Pick::Item(MENU_ID_CLOSE_OPTIONS) => confirm(window, index),
+        _ => refresh(window),
+    }
 }
 
 unsafe fn queue(window: HWND, target: GUID, goal: Goal) {
@@ -760,8 +883,10 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         WM_TIMER if wp == LOAD => { KillTimer(window, LOAD); load(window); }
         WM_TIMER if wp == HOLD_MENU => {
             KillTimer(window, HOLD_MENU);
-            if let Some((card, hx, hy)) = HOLD_CARD.take() {
-                open_card_menu(window, card, hx, hy);
+            match HOLD_TARGET.take() {
+                Some((HoldWhat::Card(card), hx, hy)) => open_card_menu(window, card, hx, hy),
+                Some((HoldWhat::Desktop(desk), hx, hy)) => open_desktop_menu(window, desk, hx, hy),
+                None => {}
             }
         }
         WM_TIMER if wp == PREVIEW => {
@@ -773,9 +898,9 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             let (hover_changed, dragging) = BROWSER.with_borrow_mut(|state| {
                 let state = state.as_mut().unwrap();
                 if let Some((origin, start, moved)) = state.press {
-                    if moved || (y - origin).abs() >= sc(8) {
+                    if moved || (y - origin).abs() >= sc(12) {
                         KillTimer(window, HOLD_MENU);
-                        HOLD_CARD.set(None);
+                        HOLD_TARGET.set(None);
                         state.press = Some((origin, start, true));
                         SCROLL_WHEEL_POS.set(None);
                         state.scroll = start + origin - y;
@@ -784,7 +909,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                         return (false, true);
                     }
                 }
-                let hover = state.tiles().find(|(_, rect)| draw::inside(rect, x, y)).map(|(view, _)| view);
+                let hover = state.tiles().into_iter().find(|(_, rect)| draw::inside(rect, x, y)).map(|(view, _)| view);
                 let changed = state.hover != hover;
                 state.hover = hover;
                 state.focus = None;
@@ -800,10 +925,11 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 }
             }
             if dragging { schedule_scroll(window); } else if hover_changed { InvalidateRect(window, null(), 0); }
-            if let Some((_, hx, hy)) = HOLD_CARD.get() {
-                if (x - hx).abs() + (y - hy).abs() > sc(12) {
+            // Finger jitter while holding still: cancel only outside a generous box, not on tiny drift.
+            if let Some((_, hx, hy)) = HOLD_TARGET.get() {
+                if (x - hx).abs() > sc(16) || (y - hy).abs() > sc(16) {
                     KillTimer(window, HOLD_MENU);
-                    HOLD_CARD.set(None);
+                    HOLD_TARGET.set(None);
                 }
             }
             TrackMouseEvent(&mut TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: window, dwHoverTime: 0 });
@@ -816,30 +942,71 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         WM_LBUTTONDOWN => {
             BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = Some((y, state.scroll, false)); });
             SetCapture(window);
-            let holdable = BROWSER.with_borrow(|state| state.as_ref().and_then(|state| {
-                let card = state.card(x, y)?;
-                if state.card_close(x, y).is_some() { None } else { Some(card) }
-            }));
-            if let Some(card) = holdable {
-                HOLD_CARD.set(Some((card, x, y)));
-                SetTimer(window, HOLD_MENU, 550, None);
+            KillTimer(window, PREVIEW); // a press-and-hold is not a hover preview
+            let holdable = BROWSER.with_borrow(|state| {
+                let state = state.as_ref()?;
+                if let Some(desk) = desktop_tile_at(state, x, y) {
+                    return Some(HoldWhat::Desktop(desk));
+                }
+                if state.card_close(x, y).is_some() { None } else { state.card(x, y).map(HoldWhat::Card) }
+            });
+            if let Some(target) = holdable {
+                HOLD_TARGET.set(Some((target, x, y)));
+                SetTimer(window, HOLD_MENU, 500, None);
             } else {
                 KillTimer(window, HOLD_MENU);
-                HOLD_CARD.set(None);
+                HOLD_TARGET.set(None);
             }
         }
         WM_CAPTURECHANGED => {
             KillTimer(window, HOLD_MENU);
-            HOLD_CARD.set(None);
+            HOLD_TARGET.set(None);
             BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = None; });
+        }
+        WM_CONTEXTMENU => {
+            if !menu_cooldown_ok(LAST_MENU_AT.get(), Instant::now()) { return Some(0); }
+            KillTimer(window, HOLD_MENU);
+            HOLD_TARGET.set(None);
+            KillTimer(window, PREVIEW);
+            BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = None; });
+            // WM_CONTEXTMENU carries SCREEN coords (or -1,-1 from the keyboard menu key / Shift+F10).
+            let client: Option<(i32, i32)> = if x == -1 && y == -1 {
+                BROWSER.with_borrow(|state| {
+                    let state = state.as_ref()?;
+                    let view = state.focus.or(Some(state.selected));
+                    let tile_rect = view.and_then(|v| state.tiles().into_iter().find(|(tv, _)| *tv == v).map(|(_, r)| r));
+                    if let Some(r) = tile_rect { return Some(((r.left + r.right) / 2, (r.top + r.bottom) / 2)); }
+                    let card_rect = state.cards.iter().find(|(i, _)| Some(*i) == state.active).map(|(_, r)| *r);
+                    Some(card_rect.map_or((state.width / 2, state.top() + sc(20)),
+                        |r| ((r.left + r.right) / 2, (r.top + r.bottom) / 2 - state.scroll)))
+                })
+            } else {
+                let mut pt = POINT { x, y };
+                ScreenToClient(window, &mut pt);
+                Some((pt.x, pt.y))
+            };
+            let Some((cx, cy)) = client else { return Some(0) };
+            let (tile, card) = BROWSER.with_borrow(|state| {
+                let Some(state) = state.as_ref() else { return (None, None) };
+                let tile = state.tiles().into_iter().find(|(_, r)| draw::inside(r, cx, cy)).map(|(v, _)| v);
+                let card = if state.card_close(cx, cy).is_some() { None } else { state.card(cx, cy) };
+                (tile, card)
+            });
+            match tile {
+                Some(View::Desk(index)) => open_desktop_menu(window, index, cx, cy),
+                Some(_) => return Some(0),
+                None => match card {
+                    Some(card) => open_card_menu(window, card, cx, cy),
+                    None => return Some(0),
+                },
+            }
         }
         WM_LBUTTONUP | WM_RBUTTONUP => {
             KillTimer(window, HOLD_MENU);
-            HOLD_CARD.set(None);
+            HOLD_TARGET.set(None);
             let (pressed, tile, card, close_hit) = BROWSER.with_borrow_mut(|state| {
                 let state = state.as_mut().unwrap();
-                let tile = state.tiles().find(|(_, rect)| draw::inside(rect, x, y))
-                    .map(|(view, rect)| (view, draw::inside(&close_rect(rect), x, y) && (state.hover == Some(view) || state.selected == view)));
+                let tile = state.tiles().into_iter().find(|(_, rect)| draw::inside(rect, x, y)).map(|(view, _)| view);
                 (state.press.take(), tile, state.card(x, y), state.card_close(x, y))
             });
             if message == WM_LBUTTONUP {
@@ -847,12 +1014,17 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 if !pressed.is_some_and(|(_, _, moved)| !moved) { return Some(0); }
             }
             match tile {
-                Some((View::Desk(index), true)) => confirm(window, index),
-                Some((View::Desk(index), _)) if message == WM_RBUTTONUP => confirm(window, index),
-                Some((View::Desk(index), _)) if message == WM_LBUTTONUP => switch_desktop(window, index),
-                Some((View::Add, _)) if message == WM_LBUTTONUP => add_desktop(),
-                Some((view, _)) if message == WM_LBUTTONUP => selection(window, Some(view), true),
-                None if message == WM_RBUTTONUP => if let Some(card) = card { open_card_menu(window, card, x, y); },
+                Some(View::Desk(index)) if message == WM_RBUTTONUP => {
+                    if menu_cooldown_ok(LAST_MENU_AT.get(), Instant::now()) { open_desktop_menu(window, index, x, y); }
+                }
+                Some(View::Desk(index)) if message == WM_LBUTTONUP => switch_desktop(window, index),
+                Some(View::Add) if message == WM_LBUTTONUP => add_desktop(),
+                Some(view) if message == WM_LBUTTONUP => selection(window, Some(view), true),
+                None if message == WM_RBUTTONUP => {
+                    if menu_cooldown_ok(LAST_MENU_AT.get(), Instant::now()) {
+                        if let Some(card) = card { open_card_menu(window, card, x, y); }
+                    }
+                }
                 None if message == WM_LBUTTONUP => {
                     if let Some(ci) = close_hit {
                         close_card(window, ci);
@@ -886,7 +1058,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             VK_TAB | VK_LEFT | VK_RIGHT => {
                 let view = BROWSER.with_borrow_mut(|state| {
                     let state = state.as_mut()?;
-                    let views: Vec<_> = state.tiles().map(|(view, _)| view).collect();
+                    let views: Vec<_> = state.tiles().into_iter().map(|(view, _)| view).collect();
                     let index = views.iter().position(|view| *view == state.focus.unwrap_or(state.selected)).unwrap_or(0);
                     state.focus = Some(views[next_hot(index as i32, views.len() as i32, wp as u16 == VK_LEFT) as usize]);
                     state.focus.filter(|view| *view != View::Add)
@@ -1071,5 +1243,53 @@ mod card_close_tests {
         });
         BROWSER.take();
         assert!(ok);
+    }
+
+    #[test]
+    fn desktop_buttons_are_two_in_first_row_and_three_below() {
+        let ids: Vec<GUID> = (1..=5).map(GUID::from_u128).collect();
+        assert_eq!(tile_views(ids.len()), vec![View::Desk(0), View::Desk(1), View::Desk(2), View::Desk(3), View::Desk(4)]);
+        let rects = tile_rects(6, sc(184));
+        assert_eq!(rects.len(), 6);
+        assert_eq!(rects[0].top, rects[1].top, "first row holds two desktop buttons");
+        assert_eq!(rects[1].bottom, rects[2].top - sc(6), "second row starts below first row");
+        assert_eq!(rects[2].top, rects[3].top, "row 1 holds three");
+        assert_eq!(rects[3].top, rects[4].top);
+        assert_ne!(rects[4].top, rects[5].top, "sixth item wraps to next row");
+        for pair in &rects[..6] {
+            assert!(pair.left >= sc(8) && pair.right <= sc(184) - sc(8), "tile stays inside strip width");
+            assert!(pair.right - pair.left >= sc(48), "tiles are finger-sized");
+            assert!(pair.bottom - pair.top >= sc(48));
+        }
+        assert!(rects[0].right - rects[0].left > rects[2].right - rects[2].left, "first row buttons are wider than 3-per-row");
+        for i in 0..rects.len() {
+            for j in i + 1..rects.len() {
+                let a = rects[i];
+                let b = rects[j];
+                assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, "tiles never overlap");
+            }
+        }
+        assert_eq!(tile_views(20).len(), 8);
+
+        sample(sc(184), sc(535), true);
+        let ok = BROWSER.with_borrow(|state| {
+            let state = state.as_ref().unwrap();
+            let tiles = state.tiles();
+            tiles.first().map(|(v, _)| *v) == Some(View::All)
+                && tiles.last().map(|(v, _)| *v) == Some(View::Add)
+                && tiles.iter().filter(|(v, _)| matches!(v, View::Desk(_))).count() == 5
+                && desktop_tile_at(state, (tiles[1].1.left + tiles[1].1.right) / 2, (tiles[1].1.top + tiles[1].1.bottom) / 2) == Some(0)
+        });
+        BROWSER.take();
+        assert!(ok);
+    }
+
+    #[test]
+    fn context_menu_cooldown_blocks_immediate_duplicates() {
+        let t0 = Instant::now();
+        assert!(menu_cooldown_ok(None, t0));
+        assert!(!menu_cooldown_ok(Some(t0), t0 + Duration::from_millis(200)));
+        assert!(!menu_cooldown_ok(Some(t0), t0 + Duration::from_millis(799)));
+        assert!(menu_cooldown_ok(Some(t0), t0 + Duration::from_millis(800)));
     }
 }
