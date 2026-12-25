@@ -4,7 +4,7 @@
 
 this is our arm32 fork of [WinRust](https://github.com/Lemxy/WinRust), now named xwnrt. we made it because we wanted a real windows-style shell on arm tablets like the surface 2 (windows rt 8.1 / windows 10 arm32). upstream is x64 only, so we took the source and built it for arm32 ourselves.
 
-our first arm beta is `0.0.8` (`0.0.8-beta.62`). **this beta is for windows 10 arm32 build 15035 only** (like a surface 2 running windows 10) — windows rt 8.1 is not supported.
+our arm beta is `0.0.8` (`0.0.8-beta.63`, arm32 beta 2 — fixes touch in settings, task manager and the other framed apps, plus finger-drag task manager scroll). **this beta is for windows 10 arm32 build 15035 only** (like a surface 2 running windows 10) — windows rt 8.1 is not supported.
 
 ## what you get
 
@@ -16,7 +16,7 @@ our first arm beta is `0.0.8` (`0.0.8-beta.62`). **this beta is for windows 10 a
 
 ## install (arm32 beta)
 
-1. download `xwnrt-0.0.8-arm32-beta.1.7z` from [releases](https://github.com/hamed7ir/xwnrt/releases) and extract it on your arm32 device.
+1. download `xwnrt-0.0.8-arm32-beta.2.7z` from [releases](https://github.com/hamed7ir/xwnrt/releases) and extract it on your arm32 device.
 2. right-click `fresh-install.cmd` and choose **run as administrator**.
 3. turn on our file picker with `picker-on.cmd` if you want programs to use our file dialogs.
 
