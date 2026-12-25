@@ -16,9 +16,7 @@ pub(super) const ACTION: usize = 13;
 const SCROLL: usize = 14;
 const HOLD_MENU: usize = 15;
 const CARD_BAND: i32 = 22;
-const TILE_FIRST_ROW: usize = 2;
-const TILE_OTHER_ROW: usize = 3;
-const TILE_MAX_ROWS: usize = 3;
+const TILE_COLS: usize = 3; // three square desktop buttons per row; rows appear only as desktops are added
 const MENU_ID_SWITCH: u32 = 1;
 const MENU_ID_SHOW_DESK: u32 = 2;
 const MENU_ID_SHOW_ALL: u32 = 3;
@@ -268,62 +266,69 @@ unsafe fn load(window: HWND) {
     refresh(window);
 }
 
-/// "All desktops" pill on the left of the header bar above the bigger 2-then-3 desktop buttons.
-fn all_rect(width: i32) -> RECT { rc(sc(8), sc(8), width - sc(44), sc(36)) }
+/// Wide filter button on the left of the bar below the grid ("All windows", or the filtered "Desktop N": tap for all).
+fn all_bar_rect(width: i32, top: i32) -> RECT { rc(sc(8), top - sc(25), width - sc(62), top - sc(2)) }
 
-/// Finger-sized "+" (new desktop) square button at the right end of the header bar.
-fn add_rect(width: i32) -> RECT { rc(width - sc(36), sc(8), width - sc(8), sc(36)) }
+/// Finger-sized "+" (new desktop) button on the right of that bar.
+fn add_bar_rect(width: i32, top: i32) -> RECT { rc(width - sc(52), top - sc(25), width - sc(8), top - sc(2)) }
 
-/// Up to three rows of numbered desktop buttons (2 in the first row, 3 in each row below); `Add` lives in the header.
-fn tile_views(desktops: usize) -> Vec<View> {
-    let cap = TILE_FIRST_ROW + (TILE_MAX_ROWS - 1) * TILE_OTHER_ROW;
-    (0..desktops.min(cap)).map(View::Desk).collect()
+fn tile_h() -> i32 { sc(52).max(1) }
+
+fn grid_last_bottom(count: usize) -> Option<i32> {
+    if count == 0 { return None; }
+    let pitch = tile_h() + sc(6).max(1);
+    let rows = (count + TILE_COLS - 1) / TILE_COLS;
+    Some(sc(8) + (rows as i32 - 1) * pitch + tile_h())
 }
 
-/// Two big desktop buttons in the first row, three in each row below; short last rows stay left-aligned.
+/// Three equal square desktop buttons per row starting at the top of the strip; short last rows stay left-aligned.
 fn tile_rects(count: usize, width: i32) -> Vec<RECT> {
     let gap = sc(6).max(1);
     let side = sc(8);
-    let tile_h = sc(52).max(1);
-    let pitch = tile_h + gap;
-    let grid_top = all_rect(width).bottom + gap;
-    let mut out = Vec::with_capacity(count);
-    let (mut done, mut row) = (0usize, 0i32);
-    while done < count {
-        let cols = if row == 0 { TILE_FIRST_ROW } else { TILE_OTHER_ROW } as i32;
-        let tile_w = ((width - 2 * side - (cols - 1) * gap) / cols).max(1);
-        let n = (count - done).min(cols as usize);
-        for col in 0..n {
-            let left = side + col as i32 * (tile_w + gap);
-            let top = grid_top + row * pitch;
-            out.push(rc(left, top, left + tile_w, top + tile_h));
-        }
-        done += n;
-        row += 1;
+    let tile_w = ((width - 2 * side - (TILE_COLS as i32 - 1) * gap) / TILE_COLS as i32).max(1);
+    (0..count).map(|i| {
+        let row = (i / TILE_COLS) as i32;
+        let col = (i % TILE_COLS) as i32;
+        let left = side + col * (tile_w + gap);
+        let top = sc(8) + row * (tile_h() + gap);
+        rc(left, top, left + tile_w, top + tile_h())
+    }).collect()
+}
+
+/// Row budget so desktop buttons never take more than roughly the top third of the strip away from app cards.
+fn max_grid_desktops(height: i32) -> usize {
+    let pitch = tile_h() + sc(6).max(1);
+    let budget = (height / 3).max(sc(8) + tile_h());
+    let (mut total, mut rows) = (0usize, 0i32);
+    loop {
+        let bottom = sc(8) + rows * pitch + tile_h();
+        if rows > 0 && bottom > budget { break; }
+        total += TILE_COLS;
+        rows += 1;
+        if rows >= 8 { break; }
     }
-    out
+    total.max(TILE_COLS)
+}
+
+fn grid_views(desktops: usize, height: i32) -> Vec<View> {
+    (0..desktops.min(max_grid_desktops(height))).map(View::Desk).collect()
 }
 
 impl Browser {
     fn tiles(&self) -> Vec<(View, RECT)> {
-        let views = tile_views(self.ids.len());
+        let views = grid_views(self.ids.len(), self.height);
         let rects = tile_rects(views.len(), self.width);
-        let mut out = Vec::with_capacity(rects.len() + 2);
-        out.push((View::All, all_rect(self.width)));
+        let top = self.top();
+        let mut out = Vec::with_capacity(views.len() + 2);
         out.extend(views.into_iter().zip(rects));
-        out.push((View::Add, add_rect(self.width)));
+        out.push((View::All, all_bar_rect(self.width, top)));
+        out.push((View::Add, add_bar_rect(self.width, top)));
         out
     }
 
     fn top(&self) -> i32 {
-        let count = tile_views(self.ids.len()).len();
-        let last_bottom = if count == 0 { all_rect(self.width).bottom } else {
-            let gap = sc(6).max(1);
-            let tile_h = sc(52).max(1);
-            let rows = if count <= TILE_FIRST_ROW { 1 } else { 1 + (count - TILE_FIRST_ROW + TILE_OTHER_ROW - 1) / TILE_OTHER_ROW };
-            all_rect(self.width).bottom + gap + (rows as i32 - 1) * (tile_h + gap) + tile_h
-        };
-        last_bottom + sc(25)
+        let count = grid_views(self.ids.len(), self.height).len();
+        grid_last_bottom(count).map_or(sc(8), |b| b) + sc(27)
     }
 
     fn view(&self) -> View { self.preview.unwrap_or(self.selected) }
@@ -466,23 +471,24 @@ pub(super) unsafe fn paint(dc: HDC) {
         let colors = pal();
         let (font, glyph) = desk_fonts();
         let top = state.top();
+        let label = match state.view() {
+            View::Desk(index) => format!("Desktop {}", index + 1),
+            _ => "All windows".to_string(),
+        };
         for (view, rect) in state.tiles() {
             let hot = state.hover == Some(view) || state.focus == Some(view);
             let selected = state.selected == view;
             draw::round(dc, rect, if selected { colors.active } else { colors.hover }, sc(5));
-            if let View::Desk(index) = view {
-                draw::text(dc, "\u{E7F4}", rc(rect.left, rect.top + sc(3), rect.right, rect.top + sc(26)), colors.text, glyph, DT_CENTER);
-                draw::text(dc, &(index + 1).to_string(), rc(rect.left, rect.top + sc(24), rect.right, rect.bottom - sc(2)), colors.text, font, DT_CENTER);
-            } else {
-                draw::text(dc, if view == View::All { winrust_common::t!("Все столы", "All desktops") } else { "+" }, rect, colors.text, font, DT_CENTER);
+            match view {
+                View::Desk(index) => {
+                    draw::text(dc, "\u{E7F4}", rc(rect.left, rect.top + sc(3), rect.right, rect.top + sc(26)), colors.text, glyph, DT_CENTER);
+                    draw::text(dc, &(index + 1).to_string(), rc(rect.left, rect.top + sc(24), rect.right, rect.bottom - sc(2)), colors.text, font, DT_CENTER);
+                }
+                View::All => draw::text(dc, &label, rect, colors.text, font, DT_CENTER | DT_END_ELLIPSIS),
+                View::Add => draw::text(dc, "+", rect, colors.text, font, DT_CENTER),
             }
             if hot { draw::fill(dc, rc(rect.left + sc(5), rect.bottom - 2, rect.right - sc(5), rect.bottom), colors.text); }
         }
-        let label = match state.view() {
-            View::Desk(index) => format!("Desktop {}", index + 1),
-            _ => "All apps · all desktops".to_string(),
-        };
-        draw::text(dc, &label, rc(sc(11), top - sc(22), state.width - sc(11), top), colors.dim, font, DT_LEFT);
         let saved = SaveDC(dc);
         if saved != 0 {
             IntersectClipRect(dc, 0, top, state.width, state.height);
@@ -1180,8 +1186,8 @@ pub(super) unsafe fn close_highlighted(window: HWND) {
 pub(super) unsafe fn action_tick(window: HWND) { poll(window); }
 
 #[cfg(test)]
-pub(super) fn sample(width: i32, height: i32, all: bool) {
-    let ids = (1..=5).map(GUID::from_u128).collect::<Vec<_>>();
+pub(super) fn sample_mode(width: i32, height: i32, selected_desk: Option<usize>, desktop_count: usize) {
+    let ids = (1..=desktop_count.max(1)).map(|i| GUID::from_u128(i as u128)).collect::<Vec<_>>();
     let entries = [
         (1, "Rust Explorer", "Downloads"),
         (1, "Finestra", "Build log"),
@@ -1190,21 +1196,26 @@ pub(super) fn sample(width: i32, height: i32, all: bool) {
         (1, "Finestra", "Project shell"),
         (4, "Finestra", "Workspace"),
         (4, "WinRust Settings", "Appearance"),
-    ].into_iter().map(|(desktop, app, title)| Entry {
+    ].into_iter().filter(|(desktop, _, _)| *desktop <= desktop_count).map(|(desktop, app, title)| Entry {
         window: null_mut(), pid: 0, desk: Some(ids[desktop - 1]), app: app.into(),
         label: app.into(), title: title.into(), icon: null_mut(), thumb: None, thumb_visible: false,
     }).collect();
-    let mut state = Browser { current: Some(ids[0]), ids, entries,
-        selected: if all { View::All } else { View::Desk(3) }, hover: (!all).then_some(View::Desk(3)),
+    let selected = selected_desk.map(View::Desk).unwrap_or(View::All);
+    let mut state = Browser { current: Some(ids[0]), ids, entries, selected, hover: None,
         focus: None, preview: None, cards: Vec::new(), headings: Vec::new(),
         active: None, scroll: 0, scroll_target: 0, scrolling: false, loaded: true, alt_order: None,
         end: 0, width, height, press: None, modal: false };
     state.layout();
-    assert_eq!(state.cards.len(), if all { 7 } else { 2 });
-    assert_eq!(state.badge(&state.entries[0]), "D1");
-    assert_eq!(state.badge(&state.entries[5]), "D4");
     assert!(state.cards.iter().all(|(_, rect)| rect.top >= state.top()));
     BROWSER.set(Some(state));
+}
+
+#[cfg(test)]
+pub(super) fn sample(width: i32, height: i32, all: bool) {
+    sample_mode(width, height, if all { None } else { Some(3) }, 5);
+    let count = BROWSER.with_borrow(|state| state.as_ref().map_or(0, |s| s.cards.len()));
+    assert_eq!(count, if all { 7 } else { 2 });
+    assert_eq!(BROWSER.with_borrow(|s| s.as_ref().map(|s| s.badge(&s.entries[5]).to_string())), Some("D4".to_string()));
 }
 
 #[cfg(test)]
@@ -1246,42 +1257,49 @@ mod card_close_tests {
     }
 
     #[test]
-    fn desktop_buttons_are_two_in_first_row_and_three_below() {
-        let ids: Vec<GUID> = (1..=5).map(GUID::from_u128).collect();
-        assert_eq!(tile_views(ids.len()), vec![View::Desk(0), View::Desk(1), View::Desk(2), View::Desk(3), View::Desk(4)]);
-        let rects = tile_rects(6, sc(184));
-        assert_eq!(rects.len(), 6);
-        assert_eq!(rects[0].top, rects[1].top, "first row holds two desktop buttons");
-        assert_eq!(rects[1].bottom, rects[2].top - sc(6), "second row starts below first row");
-        assert_eq!(rects[2].top, rects[3].top, "row 1 holds three");
-        assert_eq!(rects[3].top, rects[4].top);
-        assert_ne!(rects[4].top, rects[5].top, "sixth item wraps to next row");
-        for pair in &rects[..6] {
-            assert!(pair.left >= sc(8) && pair.right <= sc(184) - sc(8), "tile stays inside strip width");
-            assert!(pair.right - pair.left >= sc(48), "tiles are finger-sized");
-            assert!(pair.bottom - pair.top >= sc(48));
-        }
-        assert!(rects[0].right - rects[0].left > rects[2].right - rects[2].left, "first row buttons are wider than 3-per-row");
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let a = rects[i];
-                let b = rects[j];
-                assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, "tiles never overlap");
+    fn desktop_buttons_start_in_one_row_and_wrap_only_when_more_are_added() {
+        // 1-3 desktops fit in ONE row of 3 square buttons; the 4th desktop adds row 2
+        let r3 = tile_rects(3, sc(184));
+        assert_eq!(r3.len(), 3);
+        assert!(r3.iter().all(|r| r.top == r3[0].top && r.top == sc(8)), "three desktops stay in one top row");
+        assert_eq!(grid_last_bottom(3), Some(r3[0].bottom));
+        let r5 = tile_rects(5, sc(184));
+        assert_eq!(r5[2].top, r5[0].top);
+        assert_eq!(r5[3].top, r5[4].top);
+        assert!(r5[3].top > r5[0].bottom, "fourth desktop wraps onto a second row");
+
+        for rects in [r3.clone(), r5.clone(), tile_rects(8, sc(184))] {
+            for pair in &rects {
+                assert!(pair.left >= sc(8) && pair.right <= sc(184) - sc(8));
+                assert!(pair.right - pair.left >= sc(48) && pair.bottom - pair.top >= sc(48));
+            }
+            for i in 0..rects.len() {
+                for j in i + 1..rects.len() {
+                    let (a, b) = (rects[i], rects[j]);
+                    assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, "tiles never overlap");
+                }
             }
         }
-        assert_eq!(tile_views(20).len(), 8);
 
-        sample(sc(184), sc(535), true);
-        let ok = BROWSER.with_borrow(|state| {
-            let state = state.as_ref().unwrap();
-            let tiles = state.tiles();
-            tiles.first().map(|(v, _)| *v) == Some(View::All)
-                && tiles.last().map(|(v, _)| *v) == Some(View::Add)
-                && tiles.iter().filter(|(v, _)| matches!(v, View::Desk(_))).count() == 5
-                && desktop_tile_at(state, (tiles[1].1.left + tiles[1].1.right) / 2, (tiles[1].1.top + tiles[1].1.bottom) / 2) == Some(0)
-        });
+        for count in [3usize, 5] {
+            sample_mode(sc(184), sc(535), None, count);
+            let ok = BROWSER.with_borrow(|state| {
+                let state = state.as_ref().unwrap();
+                let tiles = state.tiles();
+                let rows_top = state.top();
+                tiles.last().map(|(v, _)| *v) == Some(View::Add)
+                    && tiles.iter().any(|(v, _)| *v == View::All)
+                    && tiles.iter().filter(|(v, _)| matches!(v, View::Desk(_))).count() == count
+                    // All and + buttons live on the bar below every desktop button, inside the strip
+                    && tiles.iter().filter(|(v, _)| *v != View::All && *v != View::Add).all(|(_, r)| r.bottom <= rows_top)
+                    && tiles.iter().filter(|(v, _)| *v == View::All || *v == View::Add).all(|(_, r)| r.top >= rows_top - sc(26) && r.bottom < rows_top && r.right <= state.width - sc(8))
+            });
+            BROWSER.take();
+            assert!(ok, "bar buttons and grid consistent for {count} desktops");
+        }
+        sample_mode(sc(184), sc(535), None, 3);
+        assert!(BROWSER.with_borrow(|s| s.as_ref().unwrap().top() < sc(110)), "one row leaves high start for app cards");
         BROWSER.take();
-        assert!(ok);
     }
 
     #[test]

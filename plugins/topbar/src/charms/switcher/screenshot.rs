@@ -20,18 +20,7 @@ pub(super) unsafe fn sample_card(dc: HDC, index: usize, area: RECT) {
     }
 }
 
-unsafe fn capture(path: &Path, all: bool) {
-    let width = sc(STRIP_W);
-    let height = sc(535);
-    let instance = GetModuleHandleW(null());
-    draw::register(instance, CLS, Some(proc_));
-    let class: Vec<u16> = CLS.encode_utf16().chain([0]).collect();
-    let window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(),
-        WS_POPUP, -24000, -24000, width, height, null_mut(), null_mut(), instance, null());
-    assert!(!window.is_null());
-    with(|state| { state.rest = rc(-24000, -24000, -24000 + width, -24000 + height); state.fade = 255; });
-    desktops::sample(width, height, all);
-    ShowWindow(window, SW_SHOWNOACTIVATE);
+unsafe fn render_window(window: HWND, width: i32, height: i32, path: &Path) {
     let dc = CreateCompatibleDC(null_mut());
     assert!(!dc.is_null());
     let mut info = BITMAPINFO::default();
@@ -64,6 +53,21 @@ unsafe fn capture(path: &Path, all: bool) {
     SelectObject(dc, previous);
     DeleteObject(bitmap);
     DeleteDC(dc);
+}
+
+unsafe fn capture_sample(path: &Path, selected_desk: Option<usize>, count: usize) {
+    let width = sc(STRIP_W);
+    let height = sc(535);
+    let instance = GetModuleHandleW(null());
+    draw::register(instance, CLS, Some(proc_));
+    let class: Vec<u16> = CLS.encode_utf16().chain([0]).collect();
+    let window = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, class.as_ptr(), null(),
+        WS_POPUP, -24000, -24000, width, height, null_mut(), null_mut(), instance, null());
+    assert!(!window.is_null());
+    with(|state| { state.rest = rc(-24000, -24000, -24000 + width, -24000 + height); state.fade = 255; });
+    desktops::sample_mode(width, height, selected_desk, count);
+    ShowWindow(window, SW_SHOWNOACTIVATE);
+    render_window(window, width, height, path);
     desktops::reset(window);
     DestroyWindow(window);
 }
@@ -74,10 +78,9 @@ fn capture_switcher_offscreen() {
     crate::SCALE.set(1.5);
     let folder = Path::new(&folder);
     unsafe {
-        capture(&folder.join("kit57-all-apps.bmp"), true);
-        capture(&folder.join("kit57-desktop-hover.bmp"), false);
-        capture(&folder.join("kit-switcher-tiles-all.bmp"), true);
-        capture(&folder.join("kit-switcher-tiles-d4.bmp"), false);
+        capture_sample(&folder.join("final-d-5desks-all-windows.bmp"), None, 5);
+        capture_sample(&folder.join("final-d-3desks-all-windows.bmp"), None, 3);
+        capture_sample(&folder.join("final-d-desk4-filtered.bmp"), Some(3), 5);
         let menu = desktops::desktop_menu(0, true, true, false);
         winrust_common::menu::debug_snapshot(&menu, 1.5, None, &folder.join("kit-desktop-context-menu.bmp"));
         let menu_other = desktops::desktop_menu(1, true, false, true);
