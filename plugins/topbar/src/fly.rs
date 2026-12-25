@@ -624,6 +624,9 @@ static BRIGHT_MBOX: std::sync::OnceLock<std::sync::Arc<(std::sync::Mutex<Option<
 /// Enqueues brightness `v` on ONE persistent background worker (no per-frame thread spawn, no concurrent writes finishing
 /// out of order, no values dropped during first-run route probing). Only the latest pending value is applied next.
 fn set_brightness(v: i32) {
+    if crate::quick::safe_server_mode() {
+        return;
+    }
     let cell = BRIGHT_MBOX.get_or_init(|| {
         let pair = std::sync::Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
         let wp = std::sync::Arc::clone(&pair);
@@ -720,6 +723,9 @@ mod brightness_mbox_tests {
 
 /// Runs `f` for every Wi-Fi adapter with one open WLAN handle.
 unsafe fn for_each_wlan(mut f: impl FnMut(HANDLE, &windows_sys::core::GUID)) {
+    if !winrust_common::wlan_api() || crate::quick::safe_server_mode() {
+        return;
+    }
     let (mut h, mut ver) = (null_mut(), 0u32);
     if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
         return;
@@ -737,6 +743,9 @@ unsafe fn for_each_wlan(mut f: impl FnMut(HANDLE, &windows_sys::core::GUID)) {
 
 /// Runs `f` with an open WLAN handle for the adapter `g`.
 unsafe fn with_iface<T>(g: &windows_sys::core::GUID, f: impl FnOnce(HANDLE, &windows_sys::core::GUID) -> T) -> Option<T> {
+    if !winrust_common::wlan_api() || crate::quick::safe_server_mode() {
+        return None;
+    }
     let (mut h, mut ver) = (null_mut(), 0u32);
     if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
         return None;
@@ -884,6 +893,9 @@ unsafe fn forget(ssid: &str) {
 }
 
 unsafe fn wifi_connect(profile: &str, g: &windows_sys::core::GUID) {
+    if crate::quick::safe_server_mode() {
+        return;
+    }
     let p = wide(profile);
     with_iface(g, |h, g| {
         let params = WLAN_CONNECTION_PARAMETERS { wlanConnectionMode: wlan_connection_mode_profile, strProfile: p.as_ptr(), pDot11Ssid: null_mut(), pDesiredBssidList: null_mut(), dot11BssType: dot11_BSS_type_any, dwFlags: 0 };
@@ -1656,6 +1668,9 @@ unsafe fn wifi_radio(on: bool) {
 
 /// The adapter's own software radio switch (the fallback): it cannot undo what Windows' radio manager switched off.
 unsafe fn wifi_radio_wlan(on: bool) {
+    if crate::quick::safe_server_mode() {
+        return;
+    }
     for_each_wlan(|h, g| {
         let s = WLAN_PHY_RADIO_STATE { dwPhyIndex: 0, dot11SoftwareRadioState: if on { dot11_radio_state_on } else { dot11_radio_state_off }, dot11HardwareRadioState: dot11_radio_state_on };
         WlanSetInterface(h, g, wlan_intf_opcode_radio_state, size_of::<WLAN_PHY_RADIO_STATE>() as u32, &s as *const _ as *const _, null());

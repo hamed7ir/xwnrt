@@ -76,8 +76,17 @@ pub fn airplane() -> Option<bool> {
     }
 }
 
+/// True when launched with `WINRUST_SAFE_SERVER=1` (server polish testing): ALL radio/network/hotspot setters
+/// and brightness writes are no-ops so a test click can NEVER cut server connectivity or change display settings.
+pub fn safe_server_mode() -> bool {
+    std::env::var_os("WINRUST_SAFE_SERVER").is_some()
+}
+
 /// Switches Bluetooth, or airplane mode (everything off; back from it Wi-Fi and Bluetooth come on).
 pub fn set(air: bool, on: bool) {
+    if safe_server_mode() {
+        return;
+    }
     if air {
         AIR.store(on as i8, Relaxed); // the tile follows the click at once; refresh() corrects it
     } else {
@@ -99,6 +108,9 @@ pub fn set(air: bool, on: bool) {
 /// Switches Wi-Fi through Windows' radio manager, like Settings does: the WLAN API alone cannot turn on a radio that airplane
 /// mode or Settings switched off ("Wi-Fi is locked"). `fallback` runs when there is no Wi-Fi radio to ask or it refuses.
 pub fn set_wifi(on: bool, fallback: impl FnOnce() + Send + 'static) {
+    if safe_server_mode() {
+        return;
+    }
     WIFI_RADIO.store(on as i8, Relaxed); // optimistic: switch thumb follows the click at once
     WIFI_TOGGLE_BUSY.store(true, Relaxed);
     std::thread::spawn(move || {
@@ -254,6 +266,9 @@ pub fn hotspot() -> Option<bool> {
 
 /// Starts or stops sharing the internet connection over Wi-Fi (the network name and password are the ones set in Windows).
 pub fn set_hotspot(on: bool) {
+    if safe_server_mode() {
+        return;
+    }
     HOT.store(on as i8, Relaxed);
     std::thread::spawn(move || {
         if let Some(m) = tethering() {

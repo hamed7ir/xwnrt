@@ -1915,6 +1915,9 @@ pub(crate) fn set_power_shown(on: bool) {
 
 /// Restart or shut down after a confirmation, so a stray click does not end the session.
 unsafe fn power_click(key: i32) {
+    if crate::quick::safe_server_mode() {
+        return;
+    }
     let (q, arg) = if key == POW_R {
         (t!("Перезагрузить компьютер?", "Restart the computer?", ja: "コンピューターを再起動しますか?", pt: "Reiniciar o computador?", zh: "要重启计算机吗？"), "/r")
     } else {
@@ -1928,6 +1931,9 @@ unsafe fn power_click(key: i32) {
 /// Right click on Restart (#270): Windows' own startup options hold Safe Mode (three kinds) and "disable driver signature
 /// enforcement" for one boot, so nothing in the boot configuration has to be changed and put back.
 pub(crate) unsafe fn restart_menu(x: i32) {
+    if crate::quick::safe_server_mode() {
+        return;
+    }
     let items = vec![
         fly::MItem::new(t!("Особые варианты загрузки", "Advanced startup", ja: "起動オプション", pt: "Inicialização avançada", zh: "高级启动")),
         fly::MItem::new(t!("Настройки UEFI (BIOS)", "UEFI (BIOS) settings", ja: "UEFI (BIOS) 設定", pt: "Configurações UEFI (BIOS)", zh: "UEFI (BIOS) 设置")),
@@ -4566,6 +4572,20 @@ fn main() {
             screenshot();
             return;
         }
+        // Diagnostic: read Windows toasts through production notif code (and clean probe toasts with --clean-probes), no windows/hooks.
+        if std::env::args().any(|a| a == "--notif-check") {
+            let clean = std::env::args().any(|a| a == "--clean-probes");
+            match notif::probe_report(clean) {
+                Ok(rep) => {
+                    println!("{rep}");
+                    return;
+                }
+                Err(e) => {
+                    println!("NOTIF_CHECK_ERR {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
         // `topbar --preview quick|wifi`: one flyout on its own (no bar, no hooks), to look at a style change; the process is closed by hand
         if let Some(p) = std::env::args().skip_while(|a| a != "--preview").nth(1) {
             SetProcessDPIAware();
@@ -4594,7 +4614,7 @@ fn main() {
                     fly::start::PREVIEW_MODEL.store(i as u8, Relaxed);
                 }
             }
-            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else if p.starts_with("start") { fly::Kind::Start } else { fly::Kind::Quick });
+            fly::toggle(if p == "wifi" { fly::Kind::Wifi } else if p.starts_with("start") { fly::Kind::Start } else if p == "cal" { fly::Kind::Cal } else { fly::Kind::Quick });
             if p.starts_with("start") {
                 fly::preview_state(&std::env::args().collect::<Vec<_>>()); // winrust-rt: --view, --query, --power, --focus, --act
             }
@@ -4634,8 +4654,10 @@ fn main() {
         load_pins();
         fly::init(GetModuleHandleW(null()));
         thread::spawn(move || fly::load_apps(sc(30)));
-        thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
-        thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
+        if !crate::quick::safe_server_mode() {
+            thread::spawn(winrust_common::eco::auto_loop); // efficiency mode for background CPU hogs while the Game profile is on
+            thread::spawn(winrust_common::mem::auto_loop); // standby purge when memory runs short, switched on from the task manager's Speed page
+        }
         let hi = GetModuleHandleW(null());
         let class = wide("topbar");
         let wc = WNDCLASSW { lpfnWndProc: Some(wndproc), hInstance: hi, hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: class.as_ptr(), ..zeroed() };

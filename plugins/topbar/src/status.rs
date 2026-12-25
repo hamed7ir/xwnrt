@@ -62,7 +62,10 @@ thread_local! {
 pub(crate) unsafe fn read_wifi() {
     let mut h: HANDLE = WLAN.get() as HANDLE;
     let mut q = -1;
-    if h.is_null() {
+    if !winrust_common::wlan_api() || crate::quick::safe_server_mode() {
+        h = null_mut();
+        WLAN.set(0);
+    } else if h.is_null() {
         let mut ver = 0u32;
         if WlanOpenHandle(2, null(), &mut ver, &mut h) != 0 {
             h = null_mut();
