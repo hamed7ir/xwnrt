@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying winrust-next. The more details you give, the faster we can reproduce it.
+        Thanks for trying xwnrt. The more details you give, the faster we can reproduce it.
   - type: input
     id: device
     attributes:
