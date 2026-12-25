@@ -54,7 +54,9 @@ fn fetch(url: &str, dst: &Path) -> Result<(), String> {
 /// Leftovers of earlier swaps whose program has exited since.
 fn sweep() {
     let names = PAYLOAD.iter().map(|(n, _)| *n).chain(["WinRust.exe"]);
-    let dirs: Vec<PathBuf> = names.flat_map(targets).filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
+    let all: Vec<PathBuf> = names.flat_map(targets).collect();
+    for t in &all { swap::recover(t); } // put back a `.old` whose swap was cut before the new exe landed
+    let dirs: Vec<PathBuf> = all.iter().filter_map(|t| t.parent().map(Path::to_path_buf)).collect();
     for d in dirs {
         for e in fs::read_dir(&d).into_iter().flatten().flatten() {
             let n = e.file_name().to_string_lossy().to_lowercase();
@@ -67,11 +69,11 @@ fn sweep() {
 
 /// `autoupdate`: one check. Each file is on its own: a failed download leaves the others updated and itself as it was.
 pub(crate) fn autoupdate() -> Result<String, String> {
+    sweep(); // recover interrupted swaps / clear stale `.new` even on ARM where remote swaps are disabled
     if cfg!(target_arch = "arm") {
         // winrust-rt: see enable(): the official releases are x64; an ARM32 build never swaps its programs for them
         return Err("automatic updates are off in the ARM32 build (the official releases are x64)".into());
     }
-    sweep();
     // an older release left WinRust Disk in the real WizTree's folder (#410): move it to its own before anything else
     if wz_old_install() {
         match wz_install() {
@@ -103,6 +105,7 @@ pub(crate) fn autoupdate() -> Result<String, String> {
 /// (version.txt is this copy's own version), this copy replaces installed plugins that differ from the ones it carries,
 /// once per version (plugins.txt). A plugin updated by hand afterwards (`update`, a dev build) is left alone.
 fn from_self(work: &Path) -> Result<String, String> {
+    sweep();
     let own = format!("v{}", env!("CARGO_PKG_VERSION"));
     let read = |f: &str| fs::read_to_string(home().join(f)).map(|s| s.trim().to_string()).unwrap_or_default();
     let me = env::current_exe().ok().and_then(|p| p.canonicalize().ok());

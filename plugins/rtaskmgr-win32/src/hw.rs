@@ -4,7 +4,7 @@ use winapi::um::{
     fileapi::{CreateFileW, GetDiskFreeSpaceExW, OPEN_EXISTING},
     handleapi::{CloseHandle, INVALID_HANDLE_VALUE},
     ioapiset::DeviceIoControl,
-    libloaderapi::{GetProcAddress, LoadLibraryW},
+    libloaderapi::{FreeLibrary, GetProcAddress, LoadLibraryExW, LoadLibraryW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE},
 };
 
@@ -287,6 +287,17 @@ pub fn gpu_registry(name: &str) -> GpuReg {
 pub struct Nvml {
     device: usize,
     get_temp: unsafe extern "C" fn(usize, u32, *mut u32) -> i32,
+    lib: winapi::shared::minwindef::HMODULE,
+    shutdown: unsafe extern "C" fn() -> i32,
+}
+
+impl Drop for Nvml {
+    fn drop(&mut self) {
+        unsafe {
+            (self.shutdown)();
+            FreeLibrary(self.lib);
+        }
+    }
 }
 
 #[repr(C)]
@@ -299,7 +310,7 @@ struct NvmlMemory {
 impl Nvml {
     pub fn new() -> Option<Nvml> {
         unsafe {
-            let mut lib = LoadLibraryW(wide("nvml.dll").as_ptr());
+            let mut lib = LoadLibraryExW(wide("nvml.dll").as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
             if lib.is_null() {
                 lib = LoadLibraryW(wide(r"C:\Program Files\NVIDIA Corporation\NVSMI\nvml.dll").as_ptr());
             }
@@ -307,20 +318,25 @@ impl Nvml {
                 return None;
             }
             let sym = |n: &str| GetProcAddress(lib, format!("{n}\0").as_ptr() as *const i8);
-            let (init, by_index, temp) = (sym("nvmlInit_v2"), sym("nvmlDeviceGetHandleByIndex_v2"), sym("nvmlDeviceGetTemperature"));
-            if init.is_null() || by_index.is_null() || temp.is_null() {
+            let (init, by_index, temp, shutdown) = (sym("nvmlInit_v2"), sym("nvmlDeviceGetHandleByIndex_v2"), sym("nvmlDeviceGetTemperature"), sym("nvmlShutdown"));
+            if init.is_null() || by_index.is_null() || temp.is_null() || shutdown.is_null() {
+                FreeLibrary(lib);
                 return None;
             }
             let init: unsafe extern "C" fn() -> i32 = std::mem::transmute(init);
+            let shutdown: unsafe extern "C" fn() -> i32 = std::mem::transmute(shutdown);
             let by_index: unsafe extern "C" fn(u32, *mut usize) -> i32 = std::mem::transmute(by_index);
             if init() != 0 {
+                FreeLibrary(lib);
                 return None;
             }
             let mut device = 0usize;
             if by_index(0, &mut device) != 0 {
+                shutdown();
+                FreeLibrary(lib);
                 return None;
             }
-            Some(Nvml { device, get_temp: std::mem::transmute::<winapi::shared::minwindef::FARPROC, unsafe extern "C" fn(usize, u32, *mut u32) -> i32>(temp) })
+            Some(Nvml { device, get_temp: std::mem::transmute::<winapi::shared::minwindef::FARPROC, unsafe extern "C" fn(usize, u32, *mut u32) -> i32>(temp), lib, shutdown })
         }
     }
 

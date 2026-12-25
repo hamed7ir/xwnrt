@@ -65,10 +65,13 @@ pub(crate) unsafe extern "system" fn kb_hook(n: i32, w: WPARAM, l: LPARAM) -> LR
             // a lost release leaves Win held: typing G then opened the Game Bar (#308)
             let sys = (GetAsyncKeyState(VK_LWIN as i32) < 0) as u8 | ((GetAsyncKeyState(VK_RWIN as i32) < 0) as u8) << 1;
             let stuck = stuck_win(WIN_DOWN.load(Relaxed), sys);
-            for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
-                if stuck & bit != 0 {
-                    win_release(vk);
+            if stuck != 0 {
+                for (bit, vk) in [(1, VK_LWIN), (2, VK_RWIN)] {
+                    if stuck & bit != 0 {
+                        win_release(vk);
+                    }
                 }
+                return 1; // swallow the key that caught the stuck Win so it is not read as Win+E / Win+G while release lands (#1430)
             }
         }
         if k.flags & LLKHF_INJECTED == 0 {
