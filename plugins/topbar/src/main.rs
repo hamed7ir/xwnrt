@@ -817,7 +817,7 @@ unsafe fn alt_tab(back: bool) {
         if GetClipCursor(&mut c) != 0 && clipped(&c) {
             SW_CLIP.set(Some((c, fg)));
             ClipCursor(null());
-            SetTimer(sw, SW_CLIP_TIMER, 10, None);
+            SetTimer(sw, SW_CLIP_TIMER, 100, None); // re-clipping at 100 Hz burned a core on edge hover; 10 Hz still reasserts fast
         }
         sw_layout(sw);
         if SW_CLIP.get().is_some() {
@@ -1281,6 +1281,28 @@ fn expand_env(s: &str) -> String {
         }
     }
     out
+}
+
+thread_local! {
+    static LNK_TARGET_CACHE: std::cell::RefCell<std::collections::HashMap<String, (u128, String)>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Cached wrapper around `lnk_target` keyed by shortcut path and its last-modified timestamp (pin edits invalidate via mtime).
+unsafe fn cached_lnk_target(lnk: &[u16]) -> String {
+    let path = wstr_of(lnk);
+    if path.is_empty() { return String::new(); }
+    let stamp = std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+    if let Some(hit) = LNK_TARGET_CACHE.with(|c| c.borrow().get(&path).filter(|(s, _)| *s == stamp).map(|(_, t)| t.clone())) {
+        return hit;
+    }
+    let t = unsafe { lnk_target(lnk) };
+    LNK_TARGET_CACHE.with(|c| {
+        let mut m = c.borrow_mut();
+        if m.len() >= 128 { m.clear(); } // bounded cache
+        m.insert(path, (stamp, t.clone()));
+    });
+    t
 }
 
 /// Target exe of a shortcut (lower-case), "" if it has none (e.g. Store apps).
@@ -3618,14 +3640,15 @@ pub(crate) unsafe fn switcher_app_menu(owner: HWND, target: HWND, x: i32, y: i32
     }
     let exe = exe_of(target);
     let file_name = std::path::Path::new(&exe).file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    // Snapshot pins first and resolve shortcut targets outside PINS.with_borrow, cached by (path, mtime): opening a
+    // switcher card menu used to run CoCreateInstance+IPersistFile::Load for every pin on every open inside PINS borrow.
+    let pin_links: Vec<Vec<u16>> = PINS.with_borrow(|p| p.iter().map(|x| x.lnk.clone()).collect());
+    let pin_targets: Vec<String> = pin_links.iter().map(|lnk| cached_lnk_target(lnk)).collect();
     let pin_hit = if exe.is_empty() { None } else {
-        PINS.with_borrow(|p| p.iter().position(|pin| {
-            let t = lnk_target(&pin.lnk);
-            t == exe || (!t.is_empty() && !file_name.is_empty() && t.ends_with(&format!("\\{file_name}")))
-        }))
+        pin_targets.iter().position(|t| t == &exe || (!t.is_empty() && !file_name.is_empty() && t.ends_with(&format!("\\{file_name}"))))
     };
     let launch = match pin_hit {
-        Some(i) => PINS.with_borrow(|p| p.get(i).map(|x| wstr_of(&x.lnk)).unwrap_or_else(|| exe.clone())),
+        Some(i) => pin_links.get(i).map(|lnk| wstr_of(lnk)).unwrap_or_else(|| exe.clone()),
         None => exe.clone(),
     };
     let mut title: String = {
@@ -4130,7 +4153,7 @@ unsafe fn win_num(n: usize) {
     let w = i.map_or(wins[0], |i| wins[(i + 1) % wins.len()]);
     if wins.len() == 1 && i.is_some() {
         note_minimize(w);
-        ShowWindow(w, SW_MINIMIZE);
+        ShowWindowAsync(w, SW_MINIMIZE);
     } else {
         bring(w);
     }
@@ -4241,7 +4264,7 @@ unsafe fn click(h: i32, left: bool, mid: bool) {
                     let fg = GetForegroundWindow();
                     if wins.contains(&fg) && IsIconic(fg) == 0 {
                         note_minimize(fg);
-                        ShowWindow(fg, SW_MINIMIZE);
+                        ShowWindowAsync(fg, SW_MINIMIZE);
                     } else {
                         bring(w);
                     }

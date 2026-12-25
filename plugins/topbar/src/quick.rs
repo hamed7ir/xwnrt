@@ -434,31 +434,35 @@ pub fn media_supported() -> bool {
     MEDIA_API.load(Relaxed)
 }
 
-fn session() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+fn session_manager() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as M;
+    if !MEDIA_API.load(Relaxed) { return None; } // 15035 refused once: never re-run the blocking RequestAsync on polls
     unsafe { let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED); }
     let request = M::RequestAsync();
-    let manager = match request.and_then(|a| a.join()) {
+    match request.and_then(|a| a.join()) {
         Ok(m) => {
             MEDIA_API.store(true, Relaxed);
-            m
+            Some(m)
         }
         Err(_) => {
             MEDIA_API.store(false, Relaxed);
-            return None;
+            None
         }
-    };
-    manager.GetCurrentSession().ok()
+    }
 }
 
-fn read_media() {
+fn read_media_with(mgr: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager) {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as S;
-    let m = session().and_then(|s| {
+    let m = mgr.GetCurrentSession().ok().and_then(|s| {
         let p = s.TryGetMediaPropertiesAsync().ok()?.join().ok()?;
         let playing = s.GetPlaybackInfo().and_then(|i| i.PlaybackStatus()).is_ok_and(|st| st == S::Playing);
         Some(Media { title: p.Title().map(|t| t.to_string()).unwrap_or_default(), artist: p.Artist().map(|t| t.to_string()).unwrap_or_default(), playing })
     });
-    *MEDIA.lock().unwrap() = m;
+    *winrust_common::lock(&MEDIA) = m;
+}
+
+fn read_media() {
+    if let Some(mgr) = session_manager() { read_media_with(&mgr); }
 }
 
 /// 0 previous, 1 play / pause, 2 next.
@@ -467,7 +471,8 @@ pub fn media(cmd: u8) {
         m.playing = !m.playing; // the button follows the click at once
     }
     std::thread::spawn(move || {
-        if let Some(s) = session() {
+        let mgr = session_manager();
+        if let Some(s) = mgr.as_ref().and_then(|m| m.GetCurrentSession().ok()) {
             let _ = match cmd {
                 0 => s.TrySkipPreviousAsync().and_then(|a| a.join()),
                 2 => s.TrySkipNextAsync().and_then(|a| a.join()),
@@ -475,7 +480,8 @@ pub fn media(cmd: u8) {
             };
             std::thread::sleep(std::time::Duration::from_millis(300)); // the player needs a moment to report the new track
         }
-        read_media();
+        // reuse the manager we already opened on this thread instead of RequestAsync a second time
+        if let Some(mgr) = &mgr { read_media_with(mgr); }
     });
 }
 

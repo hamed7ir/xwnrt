@@ -349,6 +349,8 @@ thread_local! {
     static NET_ROWS: RefCell<Vec<NetRow>> = const { RefCell::new(Vec::new()) };
     static NET_DETAIL: RefCell<Option<NetDetail>> = const { RefCell::new(None) };
     static NET_PASS_FOCUS: Cell<bool> = const { Cell::new(false) };
+    static NETS_LAST_GEN: Cell<usize> = const { Cell::new(0) };
+    static NET_PREV_FG: Cell<isize> = const { Cell::new(0) };
     static QUICK_STATUS: RefCell<(String, i32, i32)> = const { RefCell::new((String::new(), 0, 50)) }; // (ssid, wifi_q, vol_pct)
 }
 
@@ -910,6 +912,7 @@ fn mkfont(scale: f32, px: i32, weight: i32) -> HFONT {
     unsafe { CreateFontW(-((px as f32 * scale).round() as i32).max(1), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET as u32, 0, 0, CLEARTYPE_QUALITY as u32, 0, draw::wide("Segoe UI").as_ptr()) }
 }
 
+#[derive(Clone, Copy)]
 struct Fonts {
     light: HFONT,
     title: HFONT,
@@ -920,9 +923,25 @@ struct Fonts {
     tiny: HFONT,
 }
 
+thread_local! {
+    // Per-thread cache of the 7 paint fonts by scale: creating and DeleteObject-ing 7 HFONTs on every paint frame churned
+    // the GDI heap; one cached set per thread is bounded memory and reused across frames.
+    static FONT_CACHE: RefCell<Option<(u32, Fonts)>> = const { RefCell::new(None) };
+}
+
 impl Fonts {
     unsafe fn new(scale: f32) -> Self {
-        Self { light: mkfont(scale, 22, 300), title: mkfont(scale, 20, 400), mid: mkfont(scale, 17, 300), label: mkfont(scale, 13, 600), body: mkfont(scale, 13, 400), small: mkfont(scale, 12, 400), tiny: mkfont(scale, 10, 400) }
+        let key = scale.to_bits();
+        if let Some(f) = FONT_CACHE.with(|c| c.borrow().as_ref().and_then(|(k, f)| if *k == key { Some(*f) } else { None })) {
+            return f;
+        }
+        let fresh = Self { light: mkfont(scale, 22, 300), title: mkfont(scale, 20, 400), mid: mkfont(scale, 17, 300), label: mkfont(scale, 13, 600), body: mkfont(scale, 13, 400), small: mkfont(scale, 12, 400), tiny: mkfont(scale, 10, 400) };
+        FONT_CACHE.with(|c| {
+            if let Some((_, old)) = c.borrow_mut().replace((key, fresh)) {
+                unsafe { old.free(); } // previous paint finished: safe to release the old scale's set
+            }
+        });
+        fresh
     }
     unsafe fn free(&self) {
         for f in [self.light, self.title, self.mid, self.label, self.body, self.small, self.tiny] {
@@ -1540,7 +1559,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         }
     }
 
-    fonts.free();
+    // fonts stay in FONT_CACHE for the next paint frame (freed on scale change or thread exit)
     for pen in [pen_ring, pen_line, pen_check, pen_halo, pen_sel, pen_sel_halo] {
         if !pen.is_null() {
             GdipDeletePen(pen);
@@ -1695,17 +1714,27 @@ unsafe fn net_pass_focus_set(h: HWND, on: bool) {
     }
     let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
     if on {
+        let prev = GetForegroundWindow();
+        if prev != h { NET_PREV_FG.with(|c| c.set(prev as isize)); }
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex & !(WS_EX_NOACTIVATE as isize));
         SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         SetForegroundWindow(h);
         let _ = SetFocus(h);
         winrust_common::touch::field_focus();
     } else {
-        if GetFocus() == h {
-            let _ = SetFocus(null_mut());
-        }
+        let was_focus = GetFocus() == h;
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
         SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        if was_focus {
+            // give keyboard focus back to the window the user was typing in before the Wi-Fi password box, not null
+            let prev = NET_PREV_FG.with(|c| { let v = c.get(); c.set(0); v }) as HWND;
+            if !prev.is_null() && prev != h && IsWindow(prev) != 0 {
+                SetForegroundWindow(prev);
+                let _ = SetFocus(prev);
+            } else {
+                let _ = SetFocus(null_mut());
+            }
+        }
     }
 }
 
@@ -1875,6 +1904,7 @@ unsafe fn open_impl(view: View, reset_scroll: bool) -> bool {
 }
 
 pub unsafe fn close() {
+    NETS_LAST_GEN.with(|g| g.set(0));
     let (open, wnd) = with(|s| (s.open, s.wnd));
     if !open {
         with(|s| s.modal = false);
@@ -2501,8 +2531,14 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         return 0;
     }
     if m == crate::fly::WM_CHARM_NETS {
-        if lp != 0 {
-            let list = *Box::from_raw(lp as *mut Vec<crate::fly::CharmNet>);
+        let list = if lp != 0 { Some(*Box::from_raw(lp as *mut Vec<crate::fly::CharmNet>)) } else { None }; // always free `lp`
+        let sgen = wp;
+        let last = NETS_LAST_GEN.with(|g| g.get());
+        if sgen != 0 && sgen < last {
+            return 0; // a slower older scan arrived after a newer one: keep the newest list
+        }
+        NETS_LAST_GEN.with(|g| g.set(sgen));
+        if let Some(list) = list {
             let wifi_on = crate::fly::charm_wifi_on();
             let detail_conn: Option<(String, bool)> = if wifi_on {
                 NET_DETAIL.with_borrow(|d| d.as_ref().map(|d| {

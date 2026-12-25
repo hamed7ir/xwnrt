@@ -21,7 +21,7 @@ thread_local! {
     static HOLD_CARD: std::cell::Cell<Option<(usize, i32, i32)>> = const { std::cell::Cell::new(None) };
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum View { All, Desk(usize), Add }
 
 struct Entry {
@@ -186,6 +186,42 @@ pub(super) unsafe fn begin(window: HWND, width: i32, height: i32) {
     SetTimer(window, LOAD, 30, None);
 }
 
+/// On the first load select the current desktop; on refresh keep the user's chosen desktop view by GUID (the list of
+/// desktop GUIDs may have grown or shrunk, so an index alone can point at the wrong desktop) and fall back to current.
+fn resolve_selected_view(loaded: bool, prev: View, prev_ids: &[GUID], new_ids: &[GUID], current: Option<GUID>) -> View {
+    if loaded {
+        match prev {
+            View::All => View::All,
+            View::Desk(i) => prev_ids.get(i)
+                .and_then(|g| new_ids.iter().position(|n| n == g))
+                .map(View::Desk)
+                .unwrap_or_else(|| new_ids.iter().position(|id| Some(*id) == current).map_or(View::All, View::Desk)),
+            View::Add => View::All,
+        }
+    } else {
+        new_ids.iter().position(|id| Some(*id) == current).map_or(View::All, View::Desk)
+    }
+}
+
+thread_local! {
+    // (sc12, sc14, face) -> (body font, glyph font); cached so each paint does not CreateFontW + DeleteObject twice
+    static DESK_FONTS: std::cell::RefCell<Option<((i32, i32, String), (HFONT, HFONT))>> = const { std::cell::RefCell::new(None) };
+}
+
+fn desk_fonts() -> (HFONT, HFONT) {
+    let face = style::ui_face().to_string();
+    let key = (draw::sc(12), draw::sc(14), face.clone());
+    let cached = DESK_FONTS.with(|c| c.borrow().as_ref().and_then(|(k, f)| if *k == key { Some(*f) } else { None }));
+    if let Some(f) = cached { return f; }
+    let pair = unsafe { (draw::font(12, 400, &face), draw::font(14, 400, "Segoe MDL2 Assets")) };
+    DESK_FONTS.with(|c| {
+        if let Some((_, old)) = c.borrow_mut().replace((key, pair)) {
+            unsafe { DeleteObject(old.0 as _); DeleteObject(old.1 as _); }
+        }
+    });
+    pair
+}
+
 unsafe fn load(window: HWND) {
     let manager = manager();
     let service = Desktops::open();
@@ -197,14 +233,16 @@ unsafe fn load(window: HWND) {
     let status = service.as_ref().map_or_else(|hr| format!("HRESULT {hr:#010x}"), |_| "connected".into());
     winrust_common::trace::log("switcher", &format!("desktop strip: {} desktops, {} windows, current known={}, service {status}", ids.len(), entries.len(), current.is_some()));
     BROWSER.with_borrow_mut(|state| if let Some(state) = state {
-        state.selected = ids.iter().position(|id| Some(*id) == current).map_or(View::All, View::Desk);
+        let prev_selected = state.selected;
+        let prev_ids = std::mem::take(&mut state.ids);
+        state.selected = resolve_selected_view(state.loaded, prev_selected, &prev_ids, &ids, current);
         state.ids = ids;
         state.current = current;
         for entry in std::mem::replace(&mut state.entries, entries) {
             if let Some((thumb, _)) = entry.thumb.filter(|(thumb, _)| *thumb != 0) { DwmUnregisterThumbnail(thumb); }
         }
         state.loaded = true;
-        state.alt_order = None;
+        // keep alt_order across timer refreshes; a finished Alt+Tab action clears it itself
         state.active = None;
         state.layout();
     });
@@ -363,8 +401,7 @@ pub(super) unsafe fn paint(dc: HDC) {
     BROWSER.with_borrow(|state| {
         let Some(state) = state else { return };
         let colors = pal();
-        let font = draw::font(12, 400, style::ui_face());
-        let glyph = draw::font(14, 400, "Segoe MDL2 Assets");
+        let (font, glyph) = desk_fonts();
         let top = state.top();
         for (view, rect) in state.tiles() {
             let hot = state.hover == Some(view) || state.focus == Some(view);
@@ -436,8 +473,7 @@ pub(super) unsafe fn paint(dc: HDC) {
             }
             RestoreDC(dc, saved);
         }
-        DeleteObject(font as _);
-        DeleteObject(glyph as _);
+        // fonts come from DESK_FONTS cache and are reused next paint
     });
 }
 
@@ -1002,6 +1038,19 @@ pub(super) fn sample(width: i32, height: i32, all: bool) {
 #[cfg(test)]
 mod card_close_tests {
     use super::*;
+
+    #[test]
+    fn selected_view_survives_refresh_by_guid_and_alt_order_kept() {
+        let old = vec![GUID::from_u128(10), GUID::from_u128(20), GUID::from_u128(30)];
+        let new = vec![GUID::from_u128(30), GUID::from_u128(10), GUID::from_u128(20)]; // reorder + resize
+        assert_eq!(resolve_selected_view(true, View::Desk(2), &old, &new, Some(GUID::from_u128(10))), View::Desk(0)); // desktop 30 moved to index 0
+        assert_eq!(resolve_selected_view(true, View::All, &old, &new, Some(GUID::from_u128(10))), View::All);
+        // selected desktop closed: fall back to current desktop's index
+        assert_eq!(resolve_selected_view(true, View::Desk(2), &old, &new[1..], Some(GUID::from_u128(10))), View::Desk(0));
+        // first load uses current desktop, not previous selection
+        assert_eq!(resolve_selected_view(false, View::All, &old, &new, Some(GUID::from_u128(20))), View::Desk(2));
+        assert_eq!(resolve_selected_view(false, View::All, &old, &new, None), View::All);
+    }
 
     #[test]
     fn app_cards_have_a_close_button_above_the_thumbnail() {

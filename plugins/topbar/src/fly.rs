@@ -1994,21 +1994,45 @@ pub(crate) fn charm_wifi_on() -> bool {
     !(WIFI.get() < 0 && NETS.with_borrow(|n| n.is_empty()))
 }
 
-/// Scans WLAN on a worker thread and posts `Box<Vec<CharmNet>>` (`lp`, `wp` = 1 on success) to `notify`. Runtime only.
+/// Monotonic id attached to every `WM_CHARM_NETS` (`wp`): a receiver drops any list older than the last one it applied.
+pub(crate) static CHARM_NET_GEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static NET_SCAN_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NET_PENDING: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None); // (gen, notify hwnd)
+
+fn net_scan_loop() {
+    unsafe {
+        loop {
+            let (sgen, target) = {
+                let mut p = winrust_common::lock(&NET_PENDING);
+                match p.take() { Some(v) => v, None => break }
+            };
+            for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+            let (nets, _) = read_nets_worker();
+            let list: Vec<CharmNet> = nets.into_iter().map(|x| (x.ssid, x.q, x.connected, x.secure)).collect();
+            let raw = Box::into_raw(Box::new(list));
+            if PostMessageW(target as HWND, WM_CHARM_NETS, sgen, raw as isize) == 0 {
+                drop(Box::from_raw(raw));
+            }
+        }
+    }
+    NET_SCAN_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    // a request that raced with the final `take` must not be stranded
+    if winrust_common::lock(&NET_PENDING).is_some() && !NET_SCAN_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        std::thread::spawn(net_scan_loop);
+    }
+}
+
+/// Scans WLAN single-flight (at most one scan loop per process; queued requests coalesce to the newest generation) and
+/// posts `Box<Vec<CharmNet>>` (`lp`, `wp` = monotonic generation) to `notify`. Runtime only.
 pub(crate) fn charm_nets_refresh(notify: HWND) {
-    if notify.is_null() {
+    if notify.is_null() || !winrust_common::wlan_api() {
         return;
     }
-    let target = notify as usize;
-    std::thread::spawn(move || unsafe {
-        for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-        let (nets, _) = read_nets_worker();
-        let list: Vec<CharmNet> = nets.into_iter().map(|x| (x.ssid, x.q, x.connected, x.secure)).collect();
-        let raw = Box::into_raw(Box::new(list));
-        if PostMessageW(target as HWND, WM_CHARM_NETS, 1, raw as isize) == 0 {
-            drop(Box::from_raw(raw));
-        }
-    });
+    let sgen = CHARM_NET_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    *winrust_common::lock(&NET_PENDING) = Some((sgen, notify as usize));
+    if !NET_SCAN_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        std::thread::spawn(net_scan_loop);
+    }
 }
 
 /// Flips the Wi-Fi radio via the existing radio-switch path. Runtime only.
@@ -2083,11 +2107,12 @@ unsafe fn post_net_detail(notify: HWND, detail: CharmNetDetail) {
 }
 
 unsafe fn post_nets_to(notify: HWND) {
-    for_each_wlan(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+    // called ~900 ms after a connect/disconnect/forget: read what the driver already has without a redundant WlanScan
+    let sgen = CHARM_NET_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let (nets, _) = read_nets_worker();
     let list: Vec<CharmNet> = nets.into_iter().map(|x| (x.ssid, x.q, x.connected, x.secure)).collect();
     let raw = Box::into_raw(Box::new(list));
-    if PostMessageW(notify, WM_CHARM_NETS, 1, raw as isize) == 0 {
+    if PostMessageW(notify, WM_CHARM_NETS, sgen, raw as isize) == 0 {
         drop(Box::from_raw(raw));
     }
 }
