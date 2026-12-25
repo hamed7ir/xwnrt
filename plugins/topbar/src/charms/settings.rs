@@ -646,40 +646,98 @@ fn stop_wheel_chase(h: HWND) {
 
 /// Pure layout: all item rects (`(rect, Hit)`) and viewport metrics in scaled pixels. Painter and hit testing both use
 /// these exact rects so draw and click never diverge. Scroll is applied to body items only; sub-page header stays fixed.
-/// Logical body Y layout of the Networks list, mirroring `fly::wifi_rows()`: connected rows 60px tall (74px pitch),
-/// other rows 46px tall, `Other networks` heading taking 26px above the first non-connected row.
-/// Returns `(row_tops, other_networks_label_y, settings_link_y, content_bottom)`.
-fn net_list_rows_y(conn_flags: &[bool]) -> (Vec<i32>, Option<i32>, i32, i32) {
+struct InlineRows {
+    auto_top: i32,
+    pass_top: Option<i32>,
+    btn_top: i32,
+    forget_top: Option<i32>,
+    height: i32,
+}
+
+/// Inline controls directly below a selected network row: checkbox above, then optional password field,
+/// then Connect and Disconnect side by side in one row, then optional Forget network button.
+fn net_inline_rows_l(needs_password: bool, can_forget: bool) -> InlineRows {
+    let auto_top = 4;
+    let mut y = auto_top + 32;
+    let pass_top = if needs_password {
+        let p = y + 6;
+        y = p + 44;
+        Some(p)
+    } else {
+        None
+    };
+    let btn_top = y + 8;
+    y = btn_top + 44;
+    let forget_top = if can_forget {
+        let f = y + 8;
+        y = f + 44;
+        Some(f)
+    } else {
+        None
+    };
+    InlineRows { auto_top, pass_top, btn_top, forget_top, height: y + 10 }
+}
+
+/// Pure helper: which row index is expanded and its layout flags (`selected, needs_password, can_forget`).
+fn net_expand_args(rows: &[NetRow], detail: &Option<NetDetail>, net_count: usize) -> Option<(usize, bool, bool)> {
+    let d = detail.as_ref()?;
+    let sel = rows.iter().position(|r| r.ssid == d.ssid)?;
+    if sel >= net_count { return None; }
+    Some((sel, d.secure && !d.has_profile && !d.connected, d.has_profile || d.connected))
+}
+
+struct NetListPlan {
+    tops: Vec<i32>,
+    heights: Vec<i32>,
+    label_y: Option<i32>,
+    // (top_l, bottom_l) relative to HEADER_L, un-scrolled; None when no network is expanded.
+    inline_auto: Option<(i32, i32)>,
+    inline_pass: Option<(i32, i32)>,
+    inline_conn: Option<(i32, i32)>,
+    inline_forget: Option<(i32, i32)>,
+    link_y: i32,
+    content_bottom: i32,
+}
+
+/// Pure list layout with the selected network's controls expanded inline right below its own row.
+/// `expand` = `(selected_index, needs_password, can_forget)`.
+fn net_list_plan(conn_flags: &[bool], expand: Option<(usize, bool, bool)>) -> NetListPlan {
     let mut y = 78i32;
     let mut tops = Vec::with_capacity(conn_flags.len());
+    let mut heights = Vec::with_capacity(conn_flags.len());
     let mut label = None;
-    for &conn in conn_flags {
-        if conn {
-            tops.push(y);
-            y += 74;
-        } else {
-            if label.is_none() {
-                label = Some(y);
-                y += 26;
+    let mut inline_auto = None;
+    let mut inline_pass = None;
+    let mut inline_conn = None;
+    let mut inline_forget = None;
+    for (i, &conn) in conn_flags.iter().enumerate() {
+        if !conn && label.is_none() {
+            label = Some(y);
+            y += 26;
+        }
+        let h = if conn { 60 } else { 46 };
+        let row_top = y;
+        tops.push(row_top);
+        heights.push(h);
+        y = row_top + h;
+        if let Some((_, needs_pass, can_forget)) = expand.filter(|(sel, _, _)| *sel == i) {
+            let lay = net_inline_rows_l(needs_pass, can_forget);
+            let base = y + 4;
+            inline_auto = Some((base + lay.auto_top, base + lay.auto_top + 32));
+            if let Some(pt) = lay.pass_top {
+                inline_pass = Some((base + pt, base + pt + 40));
             }
-            tops.push(y);
-            y += 46;
+            inline_conn = Some((base + lay.btn_top, base + lay.btn_top + 44));
+            if let Some(ft) = lay.forget_top {
+                inline_forget = Some((base + ft, base + ft + 44));
+            }
+            y = base + lay.height;
+        } else if conn {
+            y += 14;
         }
     }
     let link_y = y + if conn_flags.is_empty() { 64 } else { 12 };
-    (tops, label, link_y, link_y + 44)
-}
-
-/// Logical body Y layout of the network detail page:
-/// `(auto_row_y, password_row_y, connect_button_y, disconnect_button_y, forget_button_y, content_bottom)`.
-fn net_detail_rows_y(needs_password: bool, connected: bool, can_forget: bool) -> (i32, Option<i32>, Option<i32>, Option<i32>, Option<i32>, i32) {
-    let auto_y = 50;
-    let pass_y = if needs_password { Some(100) } else { None };
-    let primary_y = pass_y.map_or(100, |py| py + 62);
-    let (conn_y, disc_y) = if connected { (None, Some(primary_y)) } else { (Some(primary_y), None) };
-    let forget_y = if can_forget { Some(primary_y + 56) } else { None };
-    let content_bottom = forget_y.map_or(primary_y + 58, |fy| fy + 56);
-    (auto_y, pass_y, conn_y, disc_y, forget_y, content_bottom)
+    NetListPlan { tops, heights, label_y: label, inline_auto, inline_pass, inline_conn, inline_forget, link_y, content_bottom: link_y + 44 }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -717,36 +775,35 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             }
             body.push((rc(mx, by(232), mx + l(100), by(264)), Hit::ClearTiles));
             content_bottom_l = 280;
-        } else if let Some(detail) = NET_DETAIL.with_borrow(|d| d.clone()) {
-            // Detail page for one network: Connect automatically, password (new secured network), Connect / Disconnect, Forget.
-            let needs_pass = detail.secure && !detail.has_profile && !detail.connected;
-            let can_forget = detail.has_profile || detail.connected;
-            let (auto_y, pass_y, conn_y, disc_y, forget_y, bottom) = net_detail_rows_y(needs_pass, detail.connected, can_forget);
-            body.push((rc(mx, by(auto_y), right, by(auto_y + 40)), Hit::NetAuto));
-            if let Some(py) = pass_y {
-                body.push((rc(mx, by(py), right, by(py + 44)), Hit::NetPass));
-            }
-            if let Some(cy) = conn_y {
-                body.push((rc(mx, by(cy), right, by(cy + 44)), Hit::NetConn));
-            }
-            if let Some(dy) = disc_y {
-                body.push((rc(mx, by(dy), right, by(dy + 44)), Hit::NetDisc));
-            }
-            if let Some(fy) = forget_y {
-                body.push((rc(mx, by(fy), right, by(fy + 44)), Hit::NetForget));
-            }
-            content_bottom_l = bottom;
         } else {
-            // Flyout replica: Wi-Fi switch card at top, connected card + "Other networks" rows, Wi-Fi settings link below.
+            // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
-            let conn_flags: Vec<bool> = NET_ROWS.with_borrow(|n| (0..net_count).map(|i| n.get(i).is_some_and(|r| r.connected)).collect());
-            let (tops, _, link_y, bottom) = net_list_rows_y(&conn_flags);
-            for (i, &t) in tops.iter().enumerate() {
-                let h = if conn_flags.get(i).copied().unwrap_or(false) { 60 } else { 46 };
-                body.push((rc(mx, by(t), right, by(t + h)), Hit::NetRow(i)));
+            let detail = NET_DETAIL.with_borrow(|d| d.clone());
+            let plan = NET_ROWS.with_borrow(|rows| {
+                let nets_conn: Vec<bool> = (0..net_count).map(|i| rows.get(i).is_some_and(|r| r.connected)).collect();
+                net_list_plan(&nets_conn, net_expand_args(rows, &detail, net_count))
+            });
+            for (i, &t) in plan.tops.iter().enumerate() {
+                body.push((rc(mx, by(t), right, by(t + plan.heights[i])), Hit::NetRow(i)));
             }
-            body.push((rc(mx, by(link_y), right, by(link_y + 36)), Hit::ViewConnSettings));
-            content_bottom_l = bottom;
+            let full_w = right - mx;
+            let gap = l(10);
+            let half = (full_w - gap) / 2;
+            if let Some((t, b)) = plan.inline_auto {
+                body.push((rc(mx, by(t), right, by(b)), Hit::NetAuto));
+            }
+            if let Some((t, b)) = plan.inline_pass {
+                body.push((rc(mx, by(t), right, by(b)), Hit::NetPass));
+            }
+            if let Some((t, b)) = plan.inline_conn {
+                body.push((rc(mx, by(t), mx + half, by(b)), Hit::NetConn));
+                body.push((rc(mx + half + gap, by(t), right, by(b)), Hit::NetDisc));
+            }
+            if let Some((t, b)) = plan.inline_forget {
+                body.push((rc(mx, by(t), right, by(b)), Hit::NetForget));
+            }
+            body.push((rc(mx, by(plan.link_y), right, by(plan.link_y + 36)), Hit::ViewConnSettings));
+            content_bottom_l = plan.content_bottom;
         }
         let max_s = (l(HEADER_L + content_bottom_l) - h).max(0);
         let s = scroll.clamp(0, max_s);
@@ -1146,6 +1203,24 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         let nets = NET_ROWS.with_borrow(|n| n.clone());
         let detail = NET_DETAIL.with_borrow(|d| d.clone());
         let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
+        let inline_union: Option<RECT> = {
+            let mut acc: Option<RECT> = None;
+            for &(r, hit) in items.iter() {
+                if matches!(hit, Hit::NetAuto | Hit::NetPass | Hit::NetConn | Hit::NetDisc | Hit::NetForget) {
+                    acc = Some(match acc {
+                        None => r,
+                        Some(u) => rc(u.left.min(r.left), u.top.min(r.top), u.right.max(r.right), u.bottom.max(r.bottom)),
+                    });
+                }
+            }
+            acc.map(|u| rc(u.left, u.top - l(2), u.right, u.bottom + l(4)))
+        };
+        if let Some(u) = inline_union {
+            if in_view(&u) {
+                gicons::fill_alpha(g, u, WHITE, 18);
+                gicons::fill_alpha(g, rc(u.left, u.top, u.left + l(3).max(1), u.bottom), p.accent, 230);
+            }
+        }
         for &(r, hit) in items.iter() {
             if !in_view(&r) {
                 continue;
@@ -1157,8 +1232,6 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                         lbl("Turned off", t!("Выключен", "Turned off", ja: "オフ", pt: "Desligado", zh: "已关闭")).to_string()
                     } else if let Some(conn) = nets.iter().find(|n| n.connected) {
                         format!("{}: {}", lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")), conn.ssid)
-                    } else if nets.is_empty() {
-                        lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
                     } else {
                         lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
                     };
@@ -1176,15 +1249,23 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 }
                 Hit::NetRow(i) => {
                     if let Some(n) = nets.get(i) {
-                        if n.connected || hot == hit {
-                            gicons::fill_alpha(g, r, WHITE, if n.connected { 42 } else { 22 });
+                        let selected = detail.as_ref().is_some_and(|d| d.ssid == n.ssid);
+                        if n.connected || selected || hot == hit {
+                            gicons::fill_alpha(g, r, WHITE, if n.connected || selected { 42 } else { 22 });
+                        }
+                        if selected {
+                            gicons::fill_alpha(g, rc(r.left, r.top + l(4), r.left + l(3), r.bottom - l(4)), p.accent, 255);
                         }
                         let lit = gicons::wifi_lit_bars(n.q);
                         let cy = (r.top + r.bottom) / 2;
                         let ib = rc(r.left + l(14), cy - l(12), r.left + l(38), cy + l(12));
                         gicons::draw(g, gicons::Kind::Wifi, ib, WHITE, lit, scale);
                         let tx = r.left + l(48);
-                        if n.connected {
+                        let note = if selected { detail.as_ref().map(|d| d.note.clone()).filter(|s| !s.is_empty()) } else { None };
+                        if let Some(note) = note {
+                            draw::text(dc, &n.ssid, rc(tx, r.top + l(7), r.right - l(8), r.top + l(31)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                            draw::text(dc, &note, rc(tx, r.top + l(30), r.right - l(8), r.bottom - l(4)), SOFT_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
+                        } else if n.connected {
                             draw::text(dc, &n.ssid, rc(tx, r.top + l(7), r.right - l(8), r.top + l(31)), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                             draw::text(dc, lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")), rc(tx, r.top + l(30), r.right - l(8), r.bottom - l(4)), MUTED_TEXT, fonts.small, DT_LEFT | DT_END_ELLIPSIS);
                         } else if !n.secure {
@@ -1196,12 +1277,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     }
                 }
                 Hit::NetAuto => {
-                    if hot == hit {
-                        gicons::fill_alpha(g, r, WHITE, 18);
-                    }
                     let cy = (r.top + r.bottom) / 2;
                     let side = l(20);
-                    let bx = rc(r.left + l(4), cy - side / 2, r.left + l(4) + side, cy + side / 2);
+                    let bx = rc(r.left + l(6), cy - side / 2, r.left + l(6) + side, cy + side / 2);
                     if let Some(d) = &detail {
                         if d.auto_connect {
                             gicons::fill_alpha(g, bx, p.accent, 255);
@@ -1241,25 +1319,11 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 _ => {}
             }
         }
-        if let Some(d) = &detail {
-            // Status text above the buttons; shows transient action notes or current connection state.
-            let status_txt = if NET_PASS_FOCUS.get() {
-                lbl("Enter — connect · Esc — back", t!("Enter — подключиться · Esc — назад", "Enter — connect · Esc — back", ja: "Enter で接続 · Esc で戻る", pt: "Enter — ligar · Esc — voltar", zh: "Enter 连接 · Esc 返回")).to_string()
-            } else if !d.note.is_empty() {
-                d.note.clone()
-            } else if d.connected {
-                lbl("Connected", t!("Подключено", "Connected", ja: "接続済み", pt: "Ligado", zh: "已连接")).to_string()
-            } else {
-                lbl("Not connected", t!("Не подключено", "Not connected", ja: "未接続", pt: "Não ligado", zh: "未连接")).to_string()
-            };
-            let sr = rc(mx + l(2), by(6), right, by(44));
-            if in_view(&sr) {
-                draw::text(dc, &status_txt, sr, WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
-            }
-        } else {
-            // List-only static labels: "Other networks" heading and empty-state message like the flyout.
-            let conn_flags: Vec<bool> = nets.iter().map(|n| n.connected).collect();
-            let (_, label_y, _, _) = net_list_rows_y(&conn_flags);
+        {
+            let label_y = NET_ROWS.with_borrow(|rows| {
+                let conn_flags: Vec<bool> = (0..nets.len()).map(|i| rows.get(i).map(|r| r.connected).unwrap_or(nets[i].connected)).collect();
+                net_list_plan(&conn_flags, net_expand_args(rows, &detail, nets.len())).label_y
+            });
             if let Some(ly) = label_y {
                 if m.wifi_on {
                     let lr = rc(mx + l(6), by(ly), right, by(ly + 22));
@@ -1284,11 +1348,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         if let Some(br) = find_item(items, Hit::Back) {
             ring_arrow(g, pen_ring, pen_line, br, scale);
         }
-        if let Some(d) = &detail {
-            draw::text(dc, &d.ssid, rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.title, DT_LEFT | DT_END_ELLIPSIS);
-        } else {
-            draw::text(dc, lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
-        }
+        draw::text(dc, lbl("Networks", t!("Сети", "Networks", ja: "ネットワーク", pt: "Redes", zh: "网络")), rc(mx + l(48), 0, right, meta.header_h), WHITE, fonts.light, DT_LEFT);
     } else {
         let mut strip = 0isize;
         for &(r, hit) in items.iter() {
@@ -2146,14 +2206,7 @@ unsafe fn activate(h: HWND, hit: Hit) {
         Hit::None => {}
         Hit::Back => {
             qcards::close();
-            let in_detail = NET_DETAIL.with_borrow(|d| d.is_some()) && with(|s| s.model.view == View::Networks);
-            if in_detail {
-                net_leave_detail(h);
-                net_scroll_reset(h);
-                if with(|s| s.model.wifi_on) { crate::fly::charm_nets_refresh(h); }
-            } else {
-                switch_view_in_pane(h, View::Settings);
-            }
+            switch_view_in_pane(h, View::Settings);
             InvalidateRect(h, null(), 0);
         }
         Hit::PcSettings => {
@@ -2284,16 +2337,20 @@ unsafe fn activate(h: HWND, hit: Hit) {
             }
             let row = NET_ROWS.with_borrow(|n| n.get(i).map(|r| (r.ssid.clone(), r.secure, r.connected)));
             if let Some((ssid, secure, connected)) = row {
+                let already = NET_DETAIL.with_borrow(|d| d.as_ref().is_some_and(|d| d.ssid == ssid));
                 NET_PASS_FOCUS.set(false);
                 net_pass_focus_set(h, false);
-                NET_DETAIL.with_borrow_mut(|d| {
-                    *d = Some(NetDetail {
-                        ssid: ssid.clone(), connected, secure, has_profile: false, auto_connect: true, pass: String::new(),
-                        note: t!("Проверка…", "Checking…", ja: "確認中…", pt: "A verificar…", zh: "正在检查…").to_string(),
+                if already {
+                    NET_DETAIL.with_borrow_mut(|d| *d = None);
+                } else {
+                    NET_DETAIL.with_borrow_mut(|d| {
+                        *d = Some(NetDetail {
+                            ssid: ssid.clone(), connected, secure, has_profile: false, auto_connect: true, pass: String::new(),
+                            note: t!("Проверка…", "Checking…", ja: "確認中…", pt: "A verificar…", zh: "正在检查…").to_string(),
+                        });
                     });
-                });
-                net_scroll_reset(h);
-                crate::fly::charm_net_query(&ssid, h);
+                    crate::fly::charm_net_query(&ssid, h);
+                }
             }
             InvalidateRect(h, null(), 0);
         }
@@ -2729,23 +2786,17 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_KEYDOWN if wp as u16 == VK_ESCAPE => {
-            let in_detail = with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some());
-            if in_detail {
-                NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.pass.clear(); });
-                if NET_PASS_FOCUS.get() {
-                    NET_PASS_FOCUS.set(false);
-                    net_pass_focus_set(h, false);
-                    InvalidateRect(h, null(), 0);
-                } else {
-                    activate(h, Hit::Back);
-                }
+            if NET_PASS_FOCUS.get() {
+                NET_PASS_FOCUS.set(false);
+                net_pass_focus_set(h, false);
+                InvalidateRect(h, null(), 0);
             } else {
                 close();
             }
             0
         }
         WM_KEYDOWN if wp as u16 == VK_RETURN => {
-            if with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some()) {
+            if NET_PASS_FOCUS.get() {
                 net_detail_connect(h);
                 0
             } else {
@@ -2754,11 +2805,11 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         }
         WM_CHAR => {
             let c = wp as u32;
-            if with(|s| s.model.view == View::Networks) && NET_DETAIL.with_borrow(|d| d.is_some()) {
+            if NET_PASS_FOCUS.get() && with(|s| s.model.view == View::Networks) {
                 if c == 8 {
                     NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.pass.pop(); });
                     InvalidateRect(h, null(), 0);
-                } else if c >= 32 && NET_PASS_FOCUS.get() {
+                } else if c >= 32 {
                     if let Some(ch) = char::from_u32(c) {
                         NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() {
                             if d.pass.chars().count() < 63 {
@@ -3458,16 +3509,27 @@ mod phase4_tests {
             let nm = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut ni);
             assert_eq!(hit_at(&ni, &nm, w / 2, nm.body_top + (34.0 * scale).round() as i32), Hit::WifiToggle);
             NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
-                ssid: "Net 0".to_string(), connected: true, secure: true, has_profile: true, auto_connect: true, pass: String::new(), note: String::new(),
+                ssid: "Net 1".to_string(), connected: false, secure: true, has_profile: false, auto_connect: true, pass: String::new(), note: String::new(),
             }));
             let mut di = Vec::new();
             let _ = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut di);
             for (i, &(a, _)) in di.iter().enumerate() {
                 for &(b, _) in di.iter().skip(i + 1) {
-                    assert!(!overlaps(&a, &b), "Network detail items {i} overlap");
+                    assert!(!overlaps(&a, &b), "Inline Networks items {i} overlap");
                 }
             }
-            assert_eq!(find_item(&di, Hit::NetAuto).is_some() && find_item(&di, Hit::NetDisc).is_some() && find_item(&di, Hit::NetForget).is_some(), true);
+            let r1 = find_item(&di, Hit::NetRow(1)).unwrap();
+            let r2 = find_item(&di, Hit::NetRow(2)).unwrap();
+            let au = find_item(&di, Hit::NetAuto).unwrap();
+            let pw = find_item(&di, Hit::NetPass).unwrap();
+            let cr = find_item(&di, Hit::NetConn).unwrap();
+            let dr = find_item(&di, Hit::NetDisc).unwrap();
+            assert!(r1.bottom < au.top, "checkbox must sit directly below the selected row");
+            assert!(au.bottom <= pw.top && pw.bottom <= cr.top, "checkbox above password above buttons");
+            assert_eq!(cr.top, dr.top, "Connect and Disconnect must be in the same row");
+            assert_eq!(cr.bottom, dr.bottom);
+            assert!(cr.right < dr.left, "Connect left of Disconnect");
+            assert!(cr.bottom < r2.top, "inline controls must sit above the next network row");
             NET_DETAIL.with_borrow_mut(|d| *d = None);
             for (i, &(a, _)) in ni.iter().enumerate() {
                 for &(b, _) in ni.iter().skip(i + 1) {
@@ -3669,8 +3731,8 @@ mod phase4_tests {
                 write_bmp_w32(dir, "pane_settings_root_desktop_glass", pw, ph, &pane_root_desktop);
                 write_bmp_w32(dir, "pane_tiles_subpage_glass", pw, ph, &pane_tiles);
                 write_bmp_w32(dir, "pane_networks_subpage_glass", pw, ph, &pane_networks);
-                write_bmp_w32(dir, "pane_networks_detail_glass", pw, ph, &pane_net_detail);
-                write_bmp_w32(dir, "pane_networks_connect_glass", pw, ph, &pane_net_connect);
+                write_bmp_w32(dir, "pane_networks_inline_connected_glass", pw, ph, &pane_net_detail);
+                write_bmp_w32(dir, "pane_networks_inline_new_glass", pw, ph, &pane_net_connect);
             }
 
             // Compose popup cards using the exact production card_window_rect helper on a 1920x1080 pane.
@@ -3741,20 +3803,18 @@ mod net_pane_layout_tests {
     #[test]
     fn list_and_detail_rows_are_ordered_and_never_overlap() {
         let flags = [true, false, false, false];
-        let (tops, label, link_y, bottom) = net_list_rows_y(&flags);
-        assert_eq!(tops[0], 78);
-        assert!(label.is_some());
-        assert!(link_y > tops[3] + 46);
-        assert!(bottom > link_y + 36);
-        for i in 0..tops.len() - 1 {
-            let hi = if flags[i] { 60 } else { 46 };
-            assert!(tops[i] + hi <= tops[i + 1], "list rows overlap at {i}");
-        }
-        let (auto_y, pass_y, conn_y, disc_y, forget_y, db) = net_detail_rows_y(true, false, true);
-        assert!(conn_y.is_some() && disc_y.is_none());
-        assert!(pass_y.unwrap() > auto_y + 40);
-        assert!(conn_y.unwrap() > pass_y.unwrap() + 44);
-        assert!(forget_y.unwrap() > conn_y.unwrap() + 44);
-        assert!(db > forget_y.unwrap() + 44);
+        let plain = net_list_plan(&flags, None);
+        assert_eq!(plain.tops[0], 78);
+        assert!(plain.label_y.is_some());
+        let expanded = net_list_plan(&flags, Some((1, true, false)));
+        assert_eq!(expanded.tops[0], plain.tops[0]);
+        assert!(expanded.tops[1] == plain.tops[1], "row before selected stays put");
+        let au = expanded.inline_auto.unwrap();
+        let pw = expanded.inline_pass.unwrap();
+        let cr = expanded.inline_conn.unwrap();
+        assert!(au.0 >= expanded.tops[1] + expanded.heights[1], "inline controls start below row");
+        assert!(au.1 <= pw.0 && pw.1 <= cr.0);
+        assert!(cr.1 <= expanded.tops[2], "next row pushed below inline controls");
+        assert!(expanded.link_y > expanded.tops[3]);
     }
 }
