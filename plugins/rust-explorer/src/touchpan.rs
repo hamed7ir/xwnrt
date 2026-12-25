@@ -106,6 +106,11 @@ pub fn feed(
             }
             if !s.dragging {
                 if (x - s.start_x).abs().max((y - s.start_y).abs()) <= slop {
+                    // Stationary finger past HOLD_MS: WM_TIMER can be starved by continuous digitizer WM_POINTERUPDATE
+                    // input messages on Windows touch screens, so the pointer-update stream itself marks hold due.
+                    if now.saturating_sub(s.t_start) >= HOLD_MS {
+                        s.held = true;
+                    }
                     return Outcome { claim: true, ..Outcome::default() };
                 }
                 s.dragging = true;
@@ -143,7 +148,7 @@ pub fn feed(
                 return Outcome { claim: true, ..Outcome::default() };
             }
             let s = st.take().unwrap_or(TouchPan { id, start_x: x, start_y: y, last_x: x, last_y: y, vy: 0.0, t_last: now, t_start: now, rem: 0.0, dragging: false, held: false });
-            if s.held {
+            if s.held || (!s.dragging && now.saturating_sub(s.t_start) >= HOLD_MS) {
                 return Outcome { claim: true, held_menu: Some((x, y)), ..Outcome::default() }; // hold menu opens on finger lift
             }
             if !s.dragging {
@@ -400,6 +405,7 @@ pub fn touch_points_at(h: HWND, kind: Kind, msg: u32, id: u32, x: i32, y: i32, n
     let pixel_mode = kind == Kind::Nav;
     let reduce = winrust_common::style::reduce_motion();
     let key = h as usize;
+    let was_held = ACTIVE.with_borrow(|m| m.get(&key).is_some_and(|s| s.held));
     let out = ACTIVE.with_borrow_mut(|m| {
         let mut slot: Option<TouchPan> = m.remove(&key);
         let out = feed(&mut slot, msg, id, x, y, now, slop, unit_px, pixel_mode, reduce);
@@ -421,18 +427,27 @@ pub fn touch_points_at(h: HWND, kind: Kind, msg: u32, id: u32, x: i32, y: i32, n
             FLING.with_borrow_mut(|m| m.remove(&key));
             unsafe {
                 KillTimer(h, TOUCH_TIMER);
+                let mut timer_id = 0usize;
                 if st_is_active(h) {
-                    SetTimer(h, TOUCH_HOLD_TIMER, HOLD_MS as u32, None);
+                    timer_id = SetTimer(h, TOUCH_HOLD_TIMER, HOLD_MS as u32, None);
                     // Own capture for the whole touch so Windows cannot route mid-touch messages elsewhere before lift.
                     SetCapture(h);
                 }
-                trace_line(&format!("down kind={:?} id={} client=({},{}) hwnd={:?} cap_ours={}", kind, id, x, y, h, GetCapture() == h));
+                trace_line(&format!("down kind={:?} id={} client=({},{}) hwnd={:?} cap_ours={} timer_set={}", kind, id, x, y, h, GetCapture() == h, timer_id != 0));
             }
         }
         WM_POINTERUPDATE => {
-            let dragging = ACTIVE.with_borrow(|m| m.get(&key).is_some_and(|s| s.dragging));
+            let (dragging, now_held) = ACTIVE.with_borrow(|m| m.get(&key).map(|s| (s.dragging, s.held)).unwrap_or((false, false)));
             if out.v_lines != 0 || out.v_px != 0 || dragging {
                 unsafe { KillTimer(h, TOUCH_HOLD_TIMER) };
+            } else if now_held && !was_held {
+                trace_line(&format!("hold due (pointer-update stream, timer starved) kind={:?} id={} client=({},{}) - waiting for lift", kind, id, x, y));
+                if kind == Kind::List {
+                    unsafe {
+                        select_for_hold(h, x, y);
+                        InvalidateRect(h, ptr::null_mut(), 0);
+                    }
+                }
             }
         }
         WM_POINTERUP => {
@@ -474,6 +489,10 @@ fn st_is_active(h: HWND) -> bool {
     ACTIVE.with_borrow(|m| m.contains_key(&(h as usize)))
 }
 
+fn key_of(h: HWND) -> usize {
+    h as usize
+}
+
 /// Long-press timer fired: opens context menu once if the finger is still down and has not dragged. Pure decision
 /// split out for tests.
 pub fn hold_due(st: &mut Option<TouchPan>, now: u64) -> Option<(i32, i32)> {
@@ -492,8 +511,18 @@ pub fn on_timer(h: HWND, kind: Kind, wp: WPARAM) -> bool {
         return true;
     }
     if wp == TOUCH_HOLD_TIMER {
+        let now = now_ms();
+        let info = ACTIVE.with_borrow(|m| m.get(&key_of(h)).map(|s| (s.dragging, s.held, now.saturating_sub(s.t_start))));
+        trace_line(&format!("hold timer tick kind={:?} state={:?}", kind, info));
+        if let Some((false, false, dt)) = info {
+            if dt < HOLD_MS {
+                // Early/coalesced tick: re-arm for the remaining time instead of dropping the hold forever.
+                unsafe { SetTimer(h, TOUCH_HOLD_TIMER, (HOLD_MS - dt).max(20) as u32, None) };
+                return true;
+            }
+        }
         unsafe { KillTimer(h, TOUCH_HOLD_TIMER) };
-        let due = ACTIVE.with_borrow_mut(|m| m.get_mut(&(h as usize)).and_then(|s| { let mut slot = Some(*s); let d = hold_due(&mut slot, now_ms()); if let Some(u) = slot { *s = u; } d }));
+        let due = ACTIVE.with_borrow_mut(|m| m.get_mut(&key_of(h)).and_then(|s| { let mut slot = Some(*s); let d = hold_due(&mut slot, now); if let Some(u) = slot { *s = u; } d }));
         if let Some((x, y)) = due {
             trace_line(&format!("hold due (timer) kind={:?} client=({},{}) - waiting for finger lift to open menu", kind, x, y));
             if kind == Kind::List {
@@ -528,6 +557,9 @@ pub unsafe fn handle_msg(h: HWND, kind: Kind, m: u32, wp: WPARAM, _lp: LPARAM, s
             Some(0)
         }
         WM_CANCELMODE => {
+            if st_is_active(h) {
+                trace_line(&format!("WM_CANCELMODE cancelled active touch kind={:?}", kind));
+            }
             cancel_touch_only(h);
             None // let normal WM_CANCELMODE handling also run
         }
@@ -639,6 +671,133 @@ mod tests {
         feed(&mut st, WM_POINTERUPDATE, 2, 10, 270, 2030, 8, 20, false, false);
         let o = feed(&mut st, WM_POINTERUP, 2, 10, 260, 2100, 8, 20, false, false);
         assert_eq!(o.held_menu, None, "a pan drag that crossed the hold time still never opens a context menu");
+    }
+
+    #[test]
+    fn starved_timer_stationary_hold_still_opens_menu_on_release_and_never_taps() {
+        // Pure feed: no timer ticks at all, finger stationary for 1594 ms (matches Kit 85 device log holds).
+        let mut st = None;
+        feed(&mut st, WM_POINTERDOWN, 1180, 337, 764, 10_000, 8, 20, false, false);
+        for ms in (16..1594).step_by(16) {
+            let o = feed(&mut st, WM_POINTERUPDATE, 1180, 337, 764, 10_000 + ms, 8, 20, false, false);
+            assert_eq!(o.v_lines, 0);
+        }
+        assert!(st.as_ref().is_some_and(|s| s.held), "pointer-update stream marked stationary hold held without any WM_TIMER");
+        let up = feed(&mut st, WM_POINTERUP, 1180, 337, 764, 11_594, 8, 20, false, false);
+        assert_eq!(up.tap, None, "long-press release never falls through to tap");
+        assert_eq!(up.held_menu, Some((337, 764)), "starved timer still requests context menu on release");
+
+        // Pure release-only fallback: no WM_POINTERUPDATE at all and no timer tick, release at +1421 ms -> hold menu.
+        let mut st2 = None;
+        feed(&mut st2, WM_POINTERDOWN, 1, 40, 50, 20_000, 8, 20, false, false);
+        let up2 = feed(&mut st2, WM_POINTERUP, 1, 40, 50, 21_421, 8, 20, false, false);
+        assert_eq!(up2.tap, None);
+        assert_eq!(up2.held_menu, Some((40, 50)));
+
+        // A short stationary press (< 600 ms) is still a tap, never a hold menu.
+        let mut st3 = None;
+        feed(&mut st3, WM_POINTERDOWN, 2, 40, 50, 30_000, 8, 20, false, false);
+        let up3 = feed(&mut st3, WM_POINTERUP, 2, 40, 50, 30_590, 8, 20, false, false);
+        assert_eq!(up3.tap, Some((40, 50)));
+        assert_eq!(up3.held_menu, None);
+    }
+
+    #[test]
+    fn starved_timer_killed_on_down_stream_drives_full_release_menu_pipeline_once() {
+        // Reproduces the exact Kit 85 Surface condition: the 600 ms window timer NEVER delivers a single WM_TIMER
+        // (here we even KillTimer right after touch-down), and the digitizer only streams stationary WM_POINTERUPDATEs.
+        use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+        static MENU_COUNT: AtomicUsize = AtomicUsize::new(0);
+        static MENU_ITEM: AtomicI32 = AtomicI32::new(-99);
+        static MENU_LIST: AtomicIsize = AtomicIsize::new(0);
+
+        unsafe extern "system" fn parent_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if m == WM_TOUCH_MENU {
+                MENU_COUNT.fetch_add(1, Ordering::SeqCst);
+                MENU_LIST.store(wp as isize, Ordering::SeqCst);
+                MENU_ITEM.store(-1, Ordering::SeqCst);
+                let l = wp as HWND;
+                for i in 0..12i32 {
+                    if SendMessageW(l, LVM_GETITEMSTATE, i as usize, LVIS_SELECTED as isize) & LVIS_SELECTED as isize != 0 {
+                        MENU_ITEM.store(i, Ordering::SeqCst);
+                    }
+                }
+                return 0;
+            }
+            DefWindowProcW(h, m, wp, lp)
+        }
+        unsafe extern "system" fn lv_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+            if let Some(r) = handle_msg(h, Kind::List, m, wp, lp, 8) { return r; }
+            DefSubclassProc(h, m, wp, lp)
+        }
+
+        unsafe {
+            let hi = windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(ptr::null()) as windows_sys::Win32::Foundation::HINSTANCE;
+            let cls = wide("StarvedTimerHoldTestWnd");
+            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(parent_proc), hInstance: hi, lpszClassName: cls.as_ptr(), ..std::mem::zeroed() });
+            let parent = CreateWindowExW(0, cls.as_ptr(), ptr::null(), WS_POPUP, -32000, -32000, 800, 600, ptr::null_mut(), ptr::null_mut(), hi, ptr::null());
+            let lcls = wide("SysListView32");
+            let lv = CreateWindowExW(0, lcls.as_ptr(), ptr::null(), WS_CHILD | LVS_REPORT | 0x0008, 0, 0, 700, 400, parent, ptr::null_mut(), hi, ptr::null());
+            assert!(!parent.is_null() && !lv.is_null());
+            assert_ne!(SetWindowSubclass(lv, Some(lv_sub), 0x9902, 0), 0);
+            let mut col: LVCOLUMNW = std::mem::zeroed();
+            col.mask = LVCF_TEXT | LVCF_WIDTH;
+            let cname = wide("Name");
+            col.pszText = cname.as_ptr() as *mut u16;
+            col.cx = 240;
+            SendMessageW(lv, LVM_INSERTCOLUMNW, 0, &col as *const _ as isize);
+            for i in 0..12i32 {
+                let name = wide(&format!("file {i}"));
+                let mut it: LVITEMW = std::mem::zeroed();
+                it.mask = LVIF_TEXT;
+                it.iItem = i;
+                it.pszText = name.as_ptr() as *mut u16;
+                SendMessageW(lv, LVM_INSERTITEMW, 0, &it as *const _ as isize);
+            }
+            let mut r2: windows_sys::Win32::Foundation::RECT = std::mem::zeroed();
+            SendMessageW(lv, LVM_GETITEMRECT, 2, &mut r2 as *mut _ as isize);
+            let tx = r2.left + 30;
+            let ty = (r2.top + r2.bottom) / 2;
+            let t0 = now_ms();
+
+            touch_points_at(lv, Kind::List, WM_POINTERDOWN, 99, tx, ty, t0, 8, false);
+            KillTimer(lv, TOUCH_HOLD_TIMER); // timer can NEVER fire: every hold bit must come from pointer stream / release
+
+            for ms in (16..=1594u64).step_by(16) {
+                touch_points_at(lv, Kind::List, WM_POINTERUPDATE, 99, tx, ty, t0 + ms, 8, false);
+            }
+            assert!(ACTIVE.with_borrow(|m| m.get(&key_of(lv)).is_some_and(|s| s.held)), "stationary stream marked held despite dead timer");
+            assert_eq!(MENU_COUNT.load(Ordering::SeqCst), 0, "menu never opens while finger is still down");
+
+            touch_points_at(lv, Kind::List, WM_POINTERUP, 99, tx, ty, t0 + 1594, 8, false);
+            let until = now_ms() + 150;
+            let mut msg: MSG = std::mem::zeroed();
+            while now_ms() < until {
+                while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert_eq!(MENU_COUNT.load(Ordering::SeqCst), 1, "exactly one WM_TOUCH_MENU delivered on release");
+            assert_eq!(MENU_LIST.load(Ordering::SeqCst) as HWND, lv);
+            assert_eq!(MENU_ITEM.load(Ordering::SeqCst), 2, "held row 2 selected for context menu");
+
+            cancel(lv);
+            RemoveWindowSubclass(lv, Some(lv_sub), 0x9902);
+            DestroyWindow(parent);
+            UnregisterClassW(cls.as_ptr(), hi);
+        }
+
+        // Pure multi-touch interleave matching the exact Kit 85 log (down 1180, down 1181 421ms later, up 1180, up 1181):
+        let mut mst = None;
+        feed(&mut mst, WM_POINTERDOWN, 1180, 337, 764, 100_000, 8, 20, false, false);
+        feed(&mut mst, WM_POINTERDOWN, 1181, 346, 766, 100_421, 8, 20, false, false);
+        let u1 = feed(&mut mst, WM_POINTERUP, 1180, 337, 764, 101_546, 8, 20, false, false);
+        assert_eq!(u1.held_menu, Some((337, 764)), "primary finger release after 1.5s hold opens menu");
+        let u2 = feed(&mut mst, WM_POINTERUP, 1181, 346, 766, 101_593, 8, 20, false, false);
+        assert_eq!(u2.held_menu, None);
+        assert_eq!(u2.tap, None, "second finger trailing lift neither taps nor cancels hold request");
     }
 
     #[test]

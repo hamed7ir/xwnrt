@@ -947,7 +947,7 @@ thread_local! {
 /// the menu then lights its first row and underlines the access keys). A touch-hold override places it at the finger.
 pub(crate) fn menu_at() -> winrust_common::menu::At {
     use winrust_common::menu::{self as wm, At};
-    if let Some((x, y)) = TOUCH_MENU_PT.take() {
+    if let Some((x, y)) = TOUCH_MENU_PT.get() {
         return At::Point(x, y);
     }
     if !wm::from_keyboard() { return At::Cursor; }
