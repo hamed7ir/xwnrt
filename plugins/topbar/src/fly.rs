@@ -2354,6 +2354,10 @@ unsafe fn paint_fonts() -> [HFONT; 9] {
             font(&face, 13, 400), font(&face, 12, 400), font(&gface, 16, 400), font(&face, 15, 600), font(&face, 34, 600),
             font(&face, 13, 600), font(&face, 18, 700), font(&gface, 11, 400), font(&face, 12, 600),
         ];
+        if slot.len() >= 4 {
+            let (_, evicted) = slot.remove(0); // bound cached font sets across repeated DPI/scale changes
+            for f in evicted { DeleteObject(f); }
+        }
         slot.push((key, fonts));
         fonts
     })

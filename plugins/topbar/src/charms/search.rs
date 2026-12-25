@@ -506,7 +506,12 @@ unsafe fn query(h: HWND) {
     let hw = h as isize;
     std::thread::spawn(move || {
         let v = order(winrust_common::search::ask_all(&q));
-        unsafe { PostMessageW(hw as HWND, WM_RESULTS, seq, Box::into_raw(Box::new(v)) as isize) };
+        unsafe {
+            let raw = Box::into_raw(Box::new(v));
+            if PostMessageW(hw as HWND, WM_RESULTS, seq, raw as isize) == 0 {
+                drop(Box::from_raw(raw)); // pane closed before results arrived: free the box here instead of leaking it
+            }
+        }
     });
 }
 

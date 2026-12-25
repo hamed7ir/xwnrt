@@ -28,15 +28,29 @@ pub fn start(channel: &'static str) {
     }
 }
 
+const MAX_DIAG_LOG: u64 = 512 * 1024;
+
+fn diag_log_full(len: u64, max: u64) -> bool { len >= max }
+
+/// Appends one record, starting the file over once it has grown past `max` so long-running shell processes never
+/// fill the Surface eMMC with unbounded diag-*.log files.
+fn append_capped_to(path: &std::path::Path, bytes: &[u8], max: u64) -> std::io::Result<()> {
+    let full = std::fs::metadata(path).map(|m| diag_log_full(m.len(), max)).unwrap_or(false);
+    let mut f = if full {
+        std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path)?
+    } else {
+        std::fs::OpenOptions::new().create(true).append(true).open(path)?
+    };
+    f.write_all(bytes)
+}
+
 pub fn log(channel: &str, text: &str) {
     if !enabled(channel) { return; }
     let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     let line = format!("{ms} {text}\r\n");
     for d in dirs() {
         let _ = std::fs::create_dir_all(&d);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(d.join(format!("diag-{channel}.log"))) {
-            if f.write_all(line.as_bytes()).is_ok() { return; }
-        }
+        if append_capped_to(&d.join(format!("diag-{channel}.log")), line.as_bytes(), MAX_DIAG_LOG).is_ok() { return; }
     }
 }
 
@@ -56,4 +70,27 @@ pub fn message_name(msg: u32) -> String {
         _ => "message",
     };
     format!("{name}(0x{msg:04X})")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diag_logs_reset_at_the_size_cap() {
+        assert!(!diag_log_full(MAX_DIAG_LOG - 1, MAX_DIAG_LOG));
+        assert!(diag_log_full(MAX_DIAG_LOG, MAX_DIAG_LOG));
+        let dir = std::env::temp_dir().join(format!("winrust-diag-cap-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("diag-test.log");
+        let _ = std::fs::remove_file(&p);
+        append_capped_to(&p, b"abc", 10).unwrap();
+        append_capped_to(&p, b"defgh", 10).unwrap(); // 8 bytes: under the cap, appended
+        assert_eq!(std::fs::read(&p).unwrap(), b"abcdefgh");
+        append_capped_to(&p, b"ijkl", 10).unwrap(); // 12 bytes >= 10: still appended (checked before write)
+        assert_eq!(std::fs::read(&p).unwrap(), b"abcdefghijkl");
+        append_capped_to(&p, b"xy", 10).unwrap(); // now over the cap: file starts over with this line
+        assert_eq!(std::fs::read(&p).unwrap(), b"xy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

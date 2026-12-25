@@ -179,13 +179,40 @@ const BALANCED: GUID = GUID::from_u128(0);
 /// An export of powrprof.dll that its import library does not list, so it is looked up at run time.
 /// winrust-rt: the overlay ("power mode") exports exist on 15035, a pre-release of 1703 where the power mode did not ship
 /// yet; calling them there (GUID by value) crashed the bar when the energy saver tile was tapped. Used from 16299 on.
-fn powrprof(name: &[u8]) -> Option<usize> {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+fn powrprof_module() -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    static DLL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     if winrust_common::glass::build() < 16299 {
         return None;
     }
-    let dll: Vec<u16> = "powrprof.dll".encode_utf16().chain([0]).collect();
-    unsafe { GetProcAddress(LoadLibraryW(dll.as_ptr()), name.as_ptr()).map(|f| f as usize) }
+    // Loaded once from System32 and kept loaded because powrprof_cached keeps the export pointers for the process lifetime
+    // (the old code called LoadLibraryW on every read and never FreeLibrary'd, leaking a reference per poll).
+    let handle = *DLL.get_or_init(|| unsafe {
+        let dll: Vec<u16> = "powrprof.dll".encode_utf16().chain([0]).collect();
+        LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) as usize
+    });
+    (handle != 0).then_some(handle)
+}
+
+fn powrprof_cached(slot: &std::sync::OnceLock<Option<usize>>, name: &[u8]) -> Option<usize> {
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+    if winrust_common::glass::build() < 16299 {
+        return None;
+    }
+    *slot.get_or_init(|| {
+        let module = powrprof_module()?;
+        unsafe { GetProcAddress(module as _, name.as_ptr()).map(|f| f as usize) }
+    })
+}
+
+fn powrprof(name: &[u8]) -> Option<usize> {
+    static GET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    static SET: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    match name {
+        b"PowerGetActualOverlayScheme\0" => powrprof_cached(&GET, name),
+        b"PowerSetActiveOverlayScheme\0" => powrprof_cached(&SET, name),
+        _ => None,
+    }
 }
 
 /// The power mode in force (None where Windows has no such setting).
@@ -487,6 +514,14 @@ pub fn media(cmd: u8) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn powrprof_export_lookup_is_cached() {
+        use super::powrprof;
+        assert_eq!(powrprof(b"UnknownOverlayExport\0"), None);
+        assert_eq!(powrprof(b"PowerGetActualOverlayScheme\0"), powrprof(b"PowerGetActualOverlayScheme\0"));
+        assert_eq!(powrprof(b"PowerSetActiveOverlayScheme\0"), powrprof(b"PowerSetActiveOverlayScheme\0"));
+    }
+
     #[test]
     fn night_light_blob_round_trip() {
         let mut off = vec![0x43, 0x42, 0x01, 0x00, 0x0A, 0x02, 0x01, 0x00, 0x2A, 0x06, 0x10, 0x20, 0x30, 0x40, 0x50, 0x00, 0x2A, 0x2B, 0x0E, 0x10, 0x43, 0x42, 0x01, 0x00, 0xD0, 0x0A, 0x02, 0xC6, 0x14, 0x00, 0x00];

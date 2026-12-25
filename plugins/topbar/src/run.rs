@@ -14,11 +14,15 @@ fn stuck_win(seen: u8, system: u8) -> u8 {
 /// prompt, flags) and rundll32 passes other arguments. Its own thread: the box runs a modal loop until closed.
 pub(crate) fn run_dialog() {
     std::thread::spawn(|| unsafe {
-        let sh = LoadLibraryW(wide("shell32.dll").as_ptr());
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        use windows_sys::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
+        let sh = LoadLibraryExW(wide("shell32.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if sh.is_null() { return; }
         if let Some(f) = GetProcAddress(sh, 61 as *const u8) {
             type RunFileDlg = unsafe extern "system" fn(HWND, HICON, *const u16, *const u16, *const u16, u32);
             std::mem::transmute::<_, RunFileDlg>(f)(null_mut(), null_mut(), null(), null(), null(), 0);
         }
+        FreeLibrary(sh); // balanced once RunFileDlg's modal loop has returned
     });
 }
 

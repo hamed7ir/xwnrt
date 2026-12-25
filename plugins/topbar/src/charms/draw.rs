@@ -93,10 +93,26 @@ pub unsafe fn text(dc: HDC, s: &str, r: RECT, c: u32, f: HFONT, flags: u32) {
     SetBkMode(dc, TRANSPARENT as i32);
     SetTextColor(dc, c);
     let mut r = r;
-    let w: Vec<u16> = s.encode_utf16().collect();
+    // Stack buffer fast path: avoids a Vec heap allocation for every label drawn in every charm pane frame.
+    let mut buf = [0u16; 256];
     let flags = if flags & DT_WORDBREAK != 0 { flags } else { flags | DT_SINGLELINE | DT_VCENTER };
-    DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
+    if let Some(n) = utf16_in(s, &mut buf) {
+        DrawTextW(dc, buf.as_ptr(), n as i32, &mut r, flags | DT_NOPREFIX);
+    } else {
+        let w: Vec<u16> = s.encode_utf16().collect();
+        DrawTextW(dc, w.as_ptr(), w.len() as i32, &mut r, flags | DT_NOPREFIX);
+    }
     SelectObject(dc, old);
+}
+
+/// Encodes `s` as UTF-16 into caller-provided `buf` with no heap allocation; `None` when `buf` is too small.
+fn utf16_in(s: &str, buf: &mut [u16]) -> Option<usize> {
+    let mut n = 0;
+    for unit in s.encode_utf16() {
+        *buf.get_mut(n)? = unit;
+        n += 1;
+    }
+    Some(n)
 }
 
 /// The slide's ease: fast out, gently in place (cubic).
@@ -277,6 +293,27 @@ mod tests {
         assert!(ease_out(0.5) > 0.5, "fast out");
         let (x, fade, moving) = slide(std::time::Instant::now() - std::time::Duration::from_millis(1000), 100, 0, true);
         assert_eq!((x, fade, moving), (0, 255, false));
+    }
+
+    #[test]
+    fn stack_utf16_encoding_matches_vec_for_all_inputs_and_boundaries() {
+        for sample in ["", "Desktop 1", "All apps · all desktops", "a\u{1F600}b", "\u{4E2D}\u{6587}\u{1F680}"] {
+            let expected: Vec<u16> = sample.encode_utf16().collect();
+            let mut exact = vec![0u16; expected.len().max(1)];
+            if expected.is_empty() {
+                assert_eq!(utf16_in(sample, &mut []), Some(0));
+            } else {
+                assert_eq!(utf16_in(sample, &mut exact[..expected.len()]), Some(expected.len()));
+                assert_eq!(&exact[..expected.len()], &expected[..]);
+                assert_eq!(utf16_in(sample, &mut exact[..expected.len() - 1]), None);
+            }
+            assert_eq!(utf16_in(sample, &mut []), if expected.is_empty() { Some(0) } else { None });
+        }
+        let ascii = "x".repeat(300);
+        let mut small = [0u16; 256];
+        assert_eq!(utf16_in(&ascii, &mut small), None); // falls back to Vec path in text()
+        let fits = "x".repeat(256);
+        assert_eq!(utf16_in(&fits, &mut small), Some(256));
     }
 }
 

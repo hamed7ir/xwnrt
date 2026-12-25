@@ -865,8 +865,9 @@ unsafe fn extend_frame4(hwnd: HWND, m: [i32; 4]) {
         t: i32,
         b: i32,
     }
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    let dll = LoadLibraryW(wide("dwmapi.dll").as_ptr());
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+    let dll = LoadLibraryExW(wide("dwmapi.dll").as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
     if dll.is_null() {
         crate::trace::log("settings", "extend-frame dwmapi missing");
         return;
@@ -878,6 +879,7 @@ unsafe fn extend_frame4(hwnd: HWND, m: [i32; 4]) {
     } else {
         crate::trace::log("settings", "extend-frame export missing");
     }
+    FreeLibrary(dll); // balance LoadLibraryExW: extend_frame4 used to leak a dwmapi reference on every call
 }
 
 pub unsafe fn is_per_pixel(hwnd: HWND) -> bool {
