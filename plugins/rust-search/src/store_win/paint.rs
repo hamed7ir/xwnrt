@@ -16,19 +16,31 @@ pub(super) unsafe fn paint(h: HWND) {
     let dc0 = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
-    let dc = CreateCompatibleDC(dc0);
-    let bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
-    let old = SelectObject(dc, bmp);
-    draw(dc, rc.right, rc.bottom);
-    BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
-    SelectObject(dc, old);
-    DeleteObject(bmp);
-    DeleteDC(dc);
+    let mut canvas = if ss(|s| s.glass) { winrust_common::glass::Canvas::new(dc0, rc.right, rc.bottom) } else { None };
+    match canvas.as_mut() {
+        Some(c) => {
+            fill(c.dc, 0, 0, rc.right, rc.bottom, c_bg());
+            c.snapshot();
+            draw(c.dc, rc.right, rc.bottom, h);
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]);
+            winrust_common::glass::present(dc0, c, 255);
+        }
+        None => {
+            let dc = CreateCompatibleDC(dc0);
+            let bmp = CreateCompatibleBitmap(dc0, rc.right, rc.bottom);
+            let old = SelectObject(dc, bmp);
+            draw(dc, rc.right, rc.bottom, h);
+            BitBlt(dc0, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+            SelectObject(dc, old);
+            DeleteObject(bmp);
+            DeleteDC(dc);
+        }
+    }
     EndPaint(h, &ps);
 }
 
-unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
-    let (scale, fonts, hover, tab, filter, scroll, busy, local) = ss(|s| (s.scale, s.fonts.clone(), s.hover, s.tab, s.filter.clone(), s.scroll, s.busy.clone(), s.local.clone()));
+unsafe fn draw(dc: HDC, w: i32, hgt: i32, hwnd: HWND) {
+    let (scale, fonts, hover, tab, filter, scroll, busy, local, own) = ss(|s| (s.scale, s.fonts.clone(), s.hover, s.tab, s.filter.clone(), s.scroll, s.busy.clone(), s.local.clone(), s.own));
     if fonts.len() < 7 {
         return;
     }
@@ -36,8 +48,13 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     let rect = |(l, t, r, b): (i32, i32, i32, i32)| RECT { left: p(l), top: p(t), right: p(r), bottom: p(b) };
     let (bg, txt, dim, acc, line) = (c_bg(), c_text(), c_dim(), c_accent(), c_border());
     let card_bg = mix(bg, line, 0.38);
+    let ground = |l: i32, t: i32, r: i32, b: i32| {
+        if !(own && winrust_common::backdrop::paint(hwnd, dc, RECT { left: l, top: t, right: r, bottom: b }, l, t, pal().bg, style().light())) {
+            fill(dc, l, t, r, b, bg);
+        }
+    };
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, bg);
+    ground(0, 0, w, hgt);
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
@@ -154,8 +171,8 @@ unsafe fn draw(dc: HDC, w: i32, hgt: i32) {
     RestoreDC(dc, saved);
 
     // the header and the footer go over the grid on their own background: GDI text ignores the clip while GDI+ draws
-    fill(dc, 0, 0, w, p(GRID_TOP - 4), bg);
-    fill(dc, 0, p(SH - FOOT_H), w, hgt, bg);
+    ground(0, 0, w, p(GRID_TOP - 4));
+    ground(0, p(SH - FOOT_H), w, hgt);
     let mut g: *mut GpGraphics = null_mut();
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);

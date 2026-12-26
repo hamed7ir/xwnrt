@@ -32,20 +32,45 @@ pub(crate) unsafe fn paint(h: HWND) {
         purge: purge_view(s),
         run: s.run,
         recent: s.recent,
+        own: s.own,
+        rest: rest_rect(s),
+        glassed: false,
+        fade: (s.alpha.clamp(0.0, 1.0) * 255.0).round() as u8,
     });
     let mut ps: PAINTSTRUCT = zeroed();
     let dc = BeginPaint(h, &mut ps);
     let mut rc: RECT = zeroed();
     GetClientRect(h, &mut rc);
     let (w, hgt) = (rc.right, rc.bottom);
-    let mem = CreateCompatibleDC(dc);
-    let bmp = CreateCompatibleBitmap(dc, w, hgt);
-    let old = SelectObject(mem, bmp);
+    // Windows' transparent materials are drawn per pixel so text and icons stay solid.
+    let mut canvas = if winrust_common::glass::is_per_pixel(h) { winrust_common::glass::Canvas::new(dc, w, hgt) } else { None };
+    let (mem, bmp) = match &canvas {
+        Some(c) => (c.dc, null_mut()),
+        None => (CreateCompatibleDC(dc), CreateCompatibleBitmap(dc, w, hgt)),
+    };
+    let old = if bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
+    let glassed = match canvas.as_mut() {
+        Some(c) => {
+            fill(mem, 0, 0, w, hgt, c_bg());
+            c.snapshot();
+            true
+        }
+        None => v.own && winrust_common::backdrop::paint_at(h as isize, v.rest, mem, RECT { left: 0, top: 0, right: w, bottom: hgt }, 0, 0, pal().bg, style().light()),
+    };
+    let v = View { glassed, ..v };
     draw(mem, w, hgt, &v);
-    BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old);
-    DeleteObject(bmp);
-    DeleteDC(mem);
+    match canvas.as_mut() {
+        Some(c) => {
+            c.matte(winrust_common::glass::panel_glass_alpha());
+            winrust_common::glass::present(dc, c, v.fade);
+        }
+        None => {
+            BitBlt(dc, 0, 0, w, hgt, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+    }
     EndPaint(h, &ps);
 }
 
@@ -72,6 +97,26 @@ pub(crate) unsafe fn round_rect(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f
     GdipDeletePath(path);
 }
 
+/// Only the edge of a rounded rectangle, leaving the selected material visible inside it.
+pub(crate) unsafe fn round_ring(g: *mut GpGraphics, x: f32, y: f32, w: f32, h: f32, r: f32, t: f32, c: Rgb) {
+    let rr = |r: f32| if style().square() { 0.5 } else { r };
+    let mut path: *mut GpPath = null_mut();
+    GdipCreatePath(FillModeAlternate, &mut path);
+    for (x, y, w, h, r, close) in [(x, y, w, h, rr(r), true), (x + t, y + t, w - 2.0 * t, h - 2.0 * t, rr(r - t).max(0.5), false)] {
+        let d = r * 2.0;
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        if close { GdipClosePathFigure(path); }
+    }
+    let mut b: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb(c), &mut b);
+    GdipFillPath(g, b as *mut GpBrush, path);
+    GdipDeleteBrush(b as *mut GpBrush);
+    GdipDeletePath(path);
+}
+
 pub(crate) unsafe fn text(dc: HDC, font: isize, c: Rgb, mut r: RECT, s: &str, flags: u32) {
     let w: Vec<u16> = s.encode_utf16().collect();
     let old = SelectObject(dc, font as _);
@@ -84,7 +129,7 @@ pub(crate) unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     let s = v.scale;
     let p = |x: i32| (x as f32 * s).round() as i32;
     SetBkMode(dc, TRANSPARENT as i32);
-    fill(dc, 0, 0, w, hgt, c_bg());
+    if !v.glassed { fill(dc, 0, 0, w, hgt, c_bg()); }
 
     let top = if v.history.is_empty() { 0 } else { p(editor::HISTORY_H) };
     let (rows_top, row_h) = (top + p(INPUT_H + PAD), ROW_H as f32 * s);
@@ -95,8 +140,12 @@ pub(crate) unsafe fn draw(dc: HDC, w: i32, hgt: i32, v: &View) {
     GdipCreateFromHDC(dc, &mut g);
     GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
     let outline = cr(mixc(pal().bg, pal().text, if style().light() { 0.31 } else { 0.37 }));
-    round_rect(g, 0., 0., w as f32, hgt as f32, RADIUS as f32 * s, outline);
-    round_rect(g, 1., 1., (w - 2) as f32, (hgt - 2) as f32, (RADIUS as f32 * s - 1.).max(1.), c_bg());
+    if v.glassed {
+        round_ring(g, 0., 0., w as f32, hgt as f32, RADIUS as f32 * s, 1., outline);
+    } else {
+        round_rect(g, 0., 0., w as f32, hgt as f32, RADIUS as f32 * s, outline);
+        round_rect(g, 1., 1., (w - 2) as f32, (hgt - 2) as f32, (RADIUS as f32 * s - 1.).max(1.), c_bg());
+    }
     for i in 0..v.history.len() {
         let rc = chip(i, v.history.len(), s);
         round_rect(g, rc.left as f32, rc.top as f32, (rc.right - rc.left) as f32, (rc.bottom - rc.top) as f32, 12. * s, c_sel());

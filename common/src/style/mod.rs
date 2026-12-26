@@ -171,6 +171,7 @@ fn store(s: Style) {
 
 /// Re-read every cached value on the next call (invoked when another program broadcasts a look change).
 pub fn reload() {
+    crate::glass::reload();
     invalidate_bar();
     invalidate_glass();
     invalidate_colors();

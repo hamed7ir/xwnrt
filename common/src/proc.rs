@@ -11,7 +11,17 @@ use windows_sys::Win32::{
     },
 };
 
-// PEB / RTL_USER_PROCESS_PARAMETERS offsets differ between 64-bit and 32-bit (x86 / ARM32); selected below by pointer width.
+// PEB / RTL_USER_PROCESS_PARAMETERS offsets differ between 64-bit and 32-bit (x86 / ARM32).
+const PEB_PARAMS: usize = if size_of::<usize>() == 8 { 0x20 } else { 0x10 };
+const fn params_cmdline_offset(pointer_width: usize) -> usize {
+    if pointer_width == 8 { 0x70 } else { 0x3C }
+}
+const PARAMS_CMDLINE: usize = params_cmdline_offset(size_of::<usize>());
+
+fn command_line_len(length: u16, maximum: u16) -> Option<usize> {
+    let n = length as usize;
+    (n >= 2 && n <= maximum as usize && n == crate::utf16::whole_units(n)).then_some(n)
+}
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -93,14 +103,12 @@ unsafe fn cmdline_handle(h: *mut c_void) -> Option<String> {
     unsafe {
         let read = |addr: usize, buf: *mut c_void, n: usize| ReadProcessMemory(h, addr as *const c_void, buf, n, null_mut()) != 0;
         const PTR: usize = size_of::<usize>();
-        const PEB_PARAMS: usize = if PTR == 8 { 0x20 } else { 0x10 };
-        const PARAMS_CMDLINE: usize = if PTR == 8 { 0x70 } else { 0x40 };
         let mut pbi = [0usize; 6]; // PROCESS_BASIC_INFORMATION: [1] = PebBaseAddress
         if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), (6 * PTR) as u32, null_mut()) != 0 {
             return None;
         }
         let mut params = 0usize; // PEB.ProcessParameters
-        if !read(pbi[1] + PEB_PARAMS, (&mut params as *mut usize).cast(), PTR) {
+        if !read(pbi[1] + PEB_PARAMS, (&mut params as *mut usize).cast(), PTR) || params == 0 {
             return None;
         }
         // RTL_USER_PROCESS_PARAMETERS.CommandLine, a UNICODE_STRING: len u16, max u16 (+ pad on 64-bit), buffer ptr
@@ -109,8 +117,11 @@ unsafe fn cmdline_handle(h: *mut c_void) -> Option<String> {
             return None;
         }
         let lb = us[0].to_le_bytes();
-        let len = crate::utf16::whole_units(u16::from_le_bytes([lb[0], lb[1]]) as usize);
+        let len = command_line_len(u16::from_le_bytes([lb[0], lb[1]]), u16::from_le_bytes([lb[2], lb[3]]))?;
         let buf = us[1];
+        if buf == 0 {
+            return None;
+        }
         let mut w = vec![0u16; len / 2];
         if !read(buf, w.as_mut_ptr().cast(), len) {
             return None;
@@ -248,7 +259,19 @@ pub fn start_shell_explorer() -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_folder_host_cmdline, is_shell_cmdline};
+    use super::{command_line_len, is_folder_host_cmdline, is_shell_cmdline, params_cmdline_offset, PARAMS_CMDLINE};
+
+    #[test]
+    fn command_line_layout_and_lengths_are_safe_on_arm32() {
+        assert_eq!(params_cmdline_offset(4), 0x3C);
+        assert_eq!(params_cmdline_offset(8), 0x70);
+        assert_eq!(PARAMS_CMDLINE, params_cmdline_offset(size_of::<usize>()));
+        assert_eq!(command_line_len(2, 2), Some(2));
+        assert_eq!(command_line_len(40, 40), Some(40));
+        assert_eq!(command_line_len(0, 40), None);
+        assert_eq!(command_line_len(3, 40), None);
+        assert_eq!(command_line_len(42, 40), None);
+    }
 
     #[test]
     fn only_a_bare_explorer_is_the_shell() {

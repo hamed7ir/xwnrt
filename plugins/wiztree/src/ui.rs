@@ -1,7 +1,7 @@
 use crate::layout::{APP, App, OTHER, Tree, color, other, page, rgb, squarify};
 use crate::scan::{ScanReq, ScanResult, post_or_drop};
 use crate::wide;
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -69,9 +69,11 @@ unsafe fn paint(hwnd: HWND) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (w, h) = (rc.right, rc.bottom);
-        let mem = CreateCompatibleDC(dc);
-        let bmp = CreateCompatibleBitmap(dc, w, h);
-        let old = SelectObject(mem, bmp);
+        let material = crate::material::look();
+        let mut canvas = if material == winrust_common::glass::Look::Glass { winrust_common::glass::Canvas::new(dc, w, h) } else { None };
+        let mem = if let Some(c) = canvas.as_ref() { c.dc } else { CreateCompatibleDC(dc) };
+        let bmp = if canvas.is_some() { null_mut() } else { CreateCompatibleBitmap(dc, w, h) };
+        let old = if canvas.is_some() { null_mut() } else { SelectObject(mem, bmp) };
         APP.with_borrow_mut(|a| {
             let k = a.dpi as f64 / 96.0;
             let (top, bot) = a.bars();
@@ -81,7 +83,12 @@ unsafe fn paint(hwnd: HWND) {
                 DeleteObject(b as _);
             };
             let pal = winrust_common::style::pal();
-            fill(&rc, pal.bg);
+            if material != winrust_common::glass::Look::Own || !winrust_common::backdrop::paint(hwnd, mem, rc, 0, 0, pal.bg, winrust_common::style::style().light()) {
+                fill(&rc, pal.bg);
+            }
+            if let Some(c) = canvas.as_mut() {
+                c.snapshot(); // only the plain background is glass; map cells and labels stay solid
+            }
             SelectObject(mem, a.font as _);
             SetBkMode(mem, TRANSPARENT as _);
             let text = |s: &str, mut r: RECT, c: u32, fmt: u32| {
@@ -142,10 +149,15 @@ unsafe fn paint(hwnd: HWND) {
             text(&head, RECT { left: (12.0 * k) as i32, top: 0, right: w - 12, bottom: top }, pal.accent, one);
             text(&foot, RECT { left: (12.0 * k) as i32, top: h - bot, right: w - 12, bottom: h }, pal.dim, one);
         });
-        BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old);
-        DeleteObject(bmp as _);
-        DeleteDC(mem);
+        if let Some(c) = canvas.as_mut() {
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]);
+            winrust_common::glass::present(dc, c, 255);
+        } else {
+            BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp as _);
+            DeleteDC(mem);
+        }
         EndPaint(hwnd, &ps);
     }
 }
@@ -177,6 +189,7 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
     unsafe {
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style changed in the bar's menu
+            crate::material::reglass(hwnd);
             title_bar(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             InvalidateRect(hwnd, null(), 0);
@@ -194,6 +207,16 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
                 0
             }
             WM_ERASEBKGND => 1,
+            WM_MOVE => {
+                if crate::material::look() == winrust_common::glass::Look::Own && winrust_common::backdrop::repaint_on_move() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_SETTINGCHANGE | WM_EXITSIZEMOVE => {
+                crate::material::reglass(hwnd);
+                0
+            }
             WM_DONE => {
                 let r = *Box::from_raw(lp as *mut Result<(Tree, Vec<ScanIssue>), String>);
                 if wp != APP.with_borrow(|a| a.scan) {

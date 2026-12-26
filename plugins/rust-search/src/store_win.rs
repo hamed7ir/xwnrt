@@ -64,6 +64,8 @@ struct Store {
     scroll: i32,
     hover: Option<Hit>,
     busy: Option<String>, // the file being downloaded
+    own: bool,            // WinRust's own blur is painted under the window
+    glass: bool,          // Windows' transparent material is drawn per pixel; text and cards stay solid
 }
 thread_local!(static S: RefCell<Store> = RefCell::new(Store::default()));
 

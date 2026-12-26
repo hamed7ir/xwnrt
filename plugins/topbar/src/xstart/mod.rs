@@ -34,6 +34,7 @@ pub(crate) mod start7;
 pub(crate) mod start81;
 pub(crate) mod start81dll;
 pub(crate) mod start_profile;
+pub(crate) mod gpu;
 pub(crate) mod livetile;
 pub(crate) mod uwptile;
 pub(crate) mod start81_swatches;

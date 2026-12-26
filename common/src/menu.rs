@@ -43,7 +43,7 @@ use windows_sys::Win32::{
 mod shell;
 pub use shell::Shell;
 mod native;
-pub use native::native as native_popup;
+pub use native::{native as native_popup, track_with_icons};
 
 // ---------------------------------------------------------------- the builder
 
@@ -442,7 +442,10 @@ unsafe fn hmenu_rows(sh: Option<&Shell>, m: HMENU, f: &Filters) -> Vec<Row> {
         }
         let checked = mi.fState & MFS_CHECKED != 0;
         let owner = mi.fType & MFT_OWNERDRAW != 0;
-        let icon = if owner && sh.is_some() {
+        let supplied = if owner && sh.is_none() { native::owner_icon(mi.dwItemData) } else { Icon::None };
+        let icon = if !matches!(supplied, Icon::None) {
+            ricon(supplied)
+        } else if owner && sh.is_some() {
             let (w, h) = measure_item(sh.unwrap(), id, mi.dwItemData);
             RIcon::Owner { id, data: mi.dwItemData, menu: m, w, h }
         } else if mi.hbmpItem == HBMMENU_CALLBACK {
@@ -458,7 +461,9 @@ unsafe fn hmenu_rows(sh: Option<&Shell>, m: HMENU, f: &Filters) -> Vec<Row> {
         } else {
             RIcon::None
         };
-        let check = if checked && !matches!(icon, RIcon::Bitmap(_) | RIcon::Mono(_)) { if mi.fType & MFT_RADIOCHECK != 0 { 2 } else { 1 } } else { 0 };
+        // An owner-supplied bitmap is the row's icon, not a shell-provided checked bitmap: keep its check mark.
+        let owner_bitmap = matches!(supplied, Icon::Bitmap(_));
+        let check = if checked && (owner_bitmap || !matches!(icon, RIcon::Bitmap(_) | RIcon::Mono(_))) { if mi.fType & MFT_RADIOCHECK != 0 { 2 } else { 1 } } else { 0 };
         let act = if sub {
             Act::None
         } else if sh.is_some() {
@@ -2276,6 +2281,36 @@ mod tests {
             assert!(!handle(&pm_msg(319, 179)));
             assert!(S.with_borrow(|s| s.as_ref().is_some_and(|s| s.done.is_none())));
             S.set(None);
+        }
+    }
+
+    #[test]
+    fn owner_supplied_bitmaps_keep_their_native_check_marks() {
+        static BMP: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+        fn icon(_: usize) -> Icon { Icon::Bitmap(BMP.load(Relaxed) as HBITMAP) }
+        unsafe {
+            let pixel = [0x80u8, 0x80, 0x80, 0xff];
+            let bitmap = CreateBitmap(1, 1, 1, 32, pixel.as_ptr().cast());
+            assert!(!bitmap.is_null());
+            BMP.store(bitmap as isize, Relaxed);
+            let menu = CreatePopupMenu();
+            assert_ne!(AppendMenuW(menu, MF_OWNERDRAW | MF_CHECKED, 77, 55usize as *const u16), 0);
+
+            let previous = native::put_owner_icon(Some(icon));
+            let rows = hmenu_rows(None, menu, &Filters { verbs: vec![], labels: vec![] });
+            assert_eq!(rows.len(), 1);
+            assert!(matches!(rows[0].act, Act::Ours(77)));
+            assert_eq!(rows[0].check, 1);
+            assert!(matches!(rows[0].icon, RIcon::Bitmap(b) if b == bitmap));
+
+            // A bitmap already stored on an ordinary owner-drawn HMENU row is its checked image, as before.
+            native::put_owner_icon(previous);
+            let mi = MENUITEMINFOW { cbSize: size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bitmap, ..Default::default() };
+            assert_ne!(SetMenuItemInfoW(menu, 0, 1, &mi), 0);
+            let rows = hmenu_rows(None, menu, &Filters { verbs: vec![], labels: vec![] });
+            assert_eq!(rows[0].check, 0);
+            DestroyMenu(menu);
+            DeleteObject(bitmap);
         }
     }
 }

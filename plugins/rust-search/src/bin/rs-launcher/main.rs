@@ -73,6 +73,7 @@ mod ime;
 mod input;
 mod launch;
 mod lifecycle;
+mod material;
 mod menu;
 mod mods;
 mod purge;
@@ -86,6 +87,7 @@ use ime::*;
 use input::*;
 use launch::*;
 use lifecycle::*;
+use material::*;
 use menu::*;
 use mods::*;
 use purge::*;
@@ -127,6 +129,7 @@ fn search_host_guard() {
 }
 
 fn main() {
+    winrust_common::glass::set_app(winrust_common::glass::Part::Search); // the search card and mod store's material switch
     if winrust_common::extract::serve_filter() {
         return;
     }

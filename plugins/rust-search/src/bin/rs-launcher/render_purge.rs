@@ -23,6 +23,10 @@ pub(crate) struct View {
     pub(crate) purge: Option<PView>,
     pub(crate) run: bool,
     pub(crate) recent: bool, // rows are the search history (empty query)
+    pub(crate) own: bool,
+    pub(crate) rest: RECT,
+    pub(crate) glassed: bool,
+    pub(crate) fade: u8,
 }
 
 /// What the purge panel shows, snapshotted for one paint.
@@ -111,9 +115,13 @@ pub(crate) unsafe fn draw_purge(dc: HDC, w: i32, v: &View, pv: &PView) {
         let (rad, l, t, bw, bh) = (8.0 * s, *l as f32, *t as f32, (*r - *l) as f32, (*b - *t) as f32);
         if *danger {
             // the destructive button stays an outline until it is the chosen one
-            round_rect(g, l, t, bw, bh, rad, DANGER);
-            if !*hot {
-                round_rect(g, l + 1.5 * s, t + 1.5 * s, bw - 3.0 * s, bh - 3.0 * s, rad - 1.5 * s, c_bg());
+            if v.glassed && !*hot {
+                round_ring(g, l, t, bw, bh, rad, 1.5 * s, DANGER); // the selected material stays visible inside
+            } else {
+                round_rect(g, l, t, bw, bh, rad, DANGER);
+                if !*hot {
+                    round_rect(g, l + 1.5 * s, t + 1.5 * s, bw - 3.0 * s, bh - 3.0 * s, rad - 1.5 * s, c_bg());
+                }
             }
         } else {
             round_rect(g, l, t, bw, bh, rad, if *hot { c_menu_hot() } else { c_menu_bg() });

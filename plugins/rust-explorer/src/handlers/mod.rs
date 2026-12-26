@@ -54,6 +54,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         // desktop mode has no tab bar / address bar: the null handles are harmless to every SendMessage below
         let (mut tab, mut edit) = (0 as HWND, 0 as HWND);
         if !desk() {
+            crate::glassbg::reglass(h); // before the list is made: its background follows the chosen material
             ui::dark_title(h);
             // the chrome (tabs, toolbar, address pill) is one painted window; the address box is a real edit inside its pill
             tab = CreateWindowExW(0, w("RxChrome").as_ptr(), ptr::null(), WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, 0, 0, h, 0 as _, inst, ptr::null());
@@ -124,7 +125,7 @@ pub(super) unsafe fn on_create(h: HWND) -> LRESULT {
         }
         ST.with_borrow_mut(|st| { st.list = list; st.main_list = list; st.glist = glist; st.ghiml = ghiml; st.tab = tab; st.edit = edit; st.tabs = vec![Tab::new(PathBuf::new())]; });
         if !desk() { details::init(h); }
-        if !desk() { ui::place_edit(tab); }
+        if !desk() { ui::place_edit(tab); ui::glass_bands(h); }
         clipcue::listen(h); // cut / copied files wait with a cue (#681)
         let _ = sh::register_drop(list as _, h as isize);
         if !glist.is_null() { let _ = sh::register_drop(glist as _, h as isize); }

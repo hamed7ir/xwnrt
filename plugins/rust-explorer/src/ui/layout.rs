@@ -234,5 +234,6 @@ pub fn place_edit(chrome: HWND) {
         };
         MoveWindow(edit, p.left + sc(40), (p.top + p.bottom - eh) / 2, (p.right - p.left - sc(40) - right_pad).max(0), eh, 1);
         if GetFocus() != edit { ShowWindow(edit, SW_HIDE); } // the path parts are painted instead until the pill is clicked
+        super::glass_bands(GetParent(chrome)); // the material bands follow the pane, chrome and edit visibility
     }
 }

@@ -14,7 +14,10 @@ use windows_sys::{
 /// The message a WLAN event posts to the window: wParam = the ACM notification code.
 /// For `wlan_notification_acm_connection_complete` lParam is a `Box<(u32 reason, String profile)>` the window takes back.
 mod profile;
+mod access;
 pub use profile::{add_and_connect, add_eap_and_connect, saved};
+pub use access::{DENIED, WM_WIFI_ACCESS, request_access};
+use access::merge_denied;
 
 pub const WM_WIFI: u32 = 0x8000 + 1; // WM_APP + 1
 
@@ -154,13 +157,6 @@ pub fn scan() {
             }
         }
     });
-}
-
-/// Windows 11 24H2 hides the networks while location access is off for desktop apps (#279).
-pub static DENIED: AtomicBool = AtomicBool::new(false);
-
-fn merge_denied(prev: bool, err: u32) -> bool {
-    prev || err == ERROR_ACCESS_DENIED
 }
 
 /// Visible networks from the last scan. Empty without a Wi-Fi adapter or with the radio off.

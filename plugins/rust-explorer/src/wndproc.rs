@@ -41,6 +41,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 }
                 InvalidateRect(h, ptr::null(), 1);
             } else {
+                glassbg::reglass(h); ui::glass_bands(h);
                 ui::restyle(h);
                 winrust_common::icons::apply(h, 1);
             }
@@ -122,7 +123,7 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 } else {
                     static WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
                     ui::layout_children(cw, ch);
-                    InvalidateRect(h, ptr::null(), 0);
+                    if glassbg::own() && !winrust_common::backdrop::in_move_size() { glassbg::live_capture(h); } if glassbg::own() { glassbg::repaint(h); } else { InvalidateRect(h, ptr::null(), 0); }
                     if wp == SIZE_MINIMIZED as usize {
                         WAS_MINIMIZED.store(true, Relaxed);
                     } else if WAS_MINIMIZED.swap(false, Relaxed) && ST.with_borrow(|st| !st.dir.as_os_str().is_empty()) {
@@ -174,6 +175,8 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
             wm::WM_UI => on_ui(h, wp, lp),
             // WM_DEVICECHANGE: a drive came or went (device tree changed, arrival, removal): debounce so bus resets don't stall (#186)
             0x0219 if !desk() && matches!(wp, 0x0007 | 0x8000 | 0x8004) => { SetTimer(h, 9, 400, None); 1 }
+            // the native list asks its parent for its piece of WinRust's cached blurred background
+            WM_ERASEBKGND if !desk() && glassbg::own() => { let mut cr: RECT = std::mem::zeroed(); GetClientRect(h, &mut cr); if glassbg::paint(wp as _, cr, 0, 0) { 1 } else { DefWindowProcW(h, m, wp, lp) } }
             WM_ERASEBKGND if desk() && desk::erase(wp as _, h) => 1,
             WM_WINDOWPOSCHANGING if desk() => { // the desktop never rises above other windows
                 let wp = &mut *(lp as *mut WINDOWPOS);

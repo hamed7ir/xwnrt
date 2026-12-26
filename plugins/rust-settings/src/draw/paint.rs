@@ -86,26 +86,33 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             frame::set_animating(hwnd, 60, false);
             return;
         }
-        if nav_dirty && paint_sidebar(hwnd, dc, rc, ps.rcPaint) {
+        glass::sync_controls(hwnd);
+        let material = glass::look();
+        if nav_dirty && material == winrust_common::glass::Look::Solid && paint_sidebar(hwnd, dc, rc, ps.rcPaint) {
             EndPaint(hwnd, &ps);
             return;
         }
         forget_frame();
         refresh_fonts();
-        let mem = CreateCompatibleDC(dc);
-        let bmp = SURFACE.with(|c| match c.get() {
-            Some((bmp, w, h)) if !bmp.is_null() && (w, h) == (cw, ch) => bmp,
-            _ => {
-                if let Some((old, ..)) = c.get() {
-                    DeleteObject(old as _);
+        let mut canvas = if material == winrust_common::glass::Look::Glass { winrust_common::glass::Canvas::new(dc, cw, ch) } else { None };
+        let mem = canvas.as_ref().map_or_else(|| CreateCompatibleDC(dc), |c| c.dc);
+        let bmp = if canvas.is_some() {
+            null_mut()
+        } else {
+            SURFACE.with(|c| match c.get() {
+                Some((bmp, w, h)) if !bmp.is_null() && (w, h) == (cw, ch) => bmp,
+                _ => {
+                    if let Some((old, ..)) = c.get() {
+                        DeleteObject(old as _);
+                    }
+                    let bmp = glass::dib(dc, cw.max(1), ch.max(1)).map_or(null_mut(), |b| b.0);
+                    c.set(Some((bmp, cw, ch)));
+                    bmp
                 }
-                let bmp = glass::dib(dc, cw.max(1), ch.max(1)).map_or(null_mut(), |b| b.0);
-                c.set(Some((bmp, cw, ch)));
-                bmp
-            }
-        });
-        let old = if mem.is_null() || bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
-        if old.is_null() {
+            })
+        };
+        let old = if canvas.is_some() { null_mut() } else if mem.is_null() || bmp.is_null() { null_mut() } else { SelectObject(mem, bmp) };
+        if old.is_null() && canvas.is_none() {
             if !mem.is_null() { DeleteDC(mem); }
             shape(dc, rc, theme().bg, 0);
             EndPaint(hwnd, &ps);
@@ -119,7 +126,16 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         let (searching, app_search) = (has(sidebar::NAV_SEARCH), has(APP_SEARCH));
         APP.with_borrow(|a| {
             let p = |v: i32| v * a.dpi / 96;
-            glass::backdrop(mem, cw, ch, &t, a.dpi);
+            if material == winrust_common::glass::Look::Own {
+                if !winrust_common::backdrop::paint(hwnd, mem, rc, 0, 0, t.bg, t.light) {
+                    glass::backdrop(mem, cw, ch, &t, a.dpi);
+                }
+            } else {
+                glass::backdrop(mem, cw, ch, &t, a.dpi);
+            }
+            if let Some(c) = canvas.as_mut() {
+                c.snapshot(); // only this backdrop becomes glass; cards, text and controls stay solid
+            }
             let view = RECT { left: p(SIDE) + 1, top: p(HEAD), right: cw, bottom: ch };
             let target = a.scroll.min(view_max(a, cw, ch));
             let (scroll, come) = fx::FX.with_borrow_mut(|f| (f.scroll(p(target)), fx::ease_out(f.appear())));
@@ -153,9 +169,17 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             paint_bar(mem, a, &t, cw, ch);
             paint_pick(mem, a, &t, cw, ch);
         });
-        let copied = BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY) != 0;
-        SelectObject(mem, old);
-        DeleteDC(mem);
+        let copied = if let Some(c) = canvas.as_mut() {
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), glass::canvas_bands());
+            winrust_common::glass::present(dc, c, 255);
+            true
+        } else {
+            BitBlt(dc, 0, 0, cw, ch, mem, 0, 0, SRCCOPY) != 0
+        };
+        if canvas.is_none() {
+            SelectObject(mem, old);
+            DeleteDC(mem);
+        }
         EndPaint(hwnd, &ps);
         // the next frame, at the display's own rate, only while something moves
         let moving = fx::FX.with_borrow(|f| f.moving());

@@ -104,11 +104,15 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(|t| label(&t.dir)).collect::<Vec<_>>(), s.active, s.hist.pos > 0 || searching(), s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone(), s.tabs.iter().map(|t| labels::color(&t.dir)).collect::<Vec<_>>())));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir, colors)) = snap else { EndPaint(hwnd, &ps); return };
     thread_local!(static FRAME: winrust_common::backbuf::BackBuffer = const { winrust_common::backbuf::BackBuffer::new() });
-    let dc = FRAME.with(|f| f.get(wdc, cr.right, cr.bottom));
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, IsWindowVisible(edit) == 0);
+    let dc = if let Some(c) = &canvas { c.dc } else { FRAME.with(|f| f.get(wdc, cr.right, cr.bottom)) };
     if dc.is_null() { EndPaint(hwnd, &ps); return; }
     BUSY.set(false);
-    fill_rect_solid(dc, &cr, pal().bg);
+    if !crate::glassbg::paint(dc, crate::glassbg::rect_of(hwnd), 0, 0) {
+        fill_rect_solid(dc, &cr, pal().bg);
+    }
     winrust_common::style::backdrop(dc, cr, sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() { c.snapshot(); }
     SetBkMode(dc, TRANSPARENT as i32);
     let l = layout(cr.right, labels.len());
     let hot = HOT.get();
@@ -262,7 +266,7 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     CRUMBS.set(crumbs);
 
     fill(dc, rc(0, cr.bottom - 1, cr.right, cr.bottom), pal().line, 0); // hairline under the chrome
-    FRAME.with(|f| f.show(wdc, &cr));
+    if let Some(c) = canvas.as_mut() { crate::glassbg::finish(wdc, c, 0, 0); } else { FRAME.with(|f| f.show(wdc, &cr)); }
     SelectObject(dc, of);
     if BUSY.get() { winrust_common::frames::next(hwnd, 4); } else { KillTimer(hwnd, 4); }
     EndPaint(hwnd, &ps);

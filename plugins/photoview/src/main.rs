@@ -15,6 +15,7 @@ mod decode;
 mod frame;
 mod full;
 mod menu;
+mod material;
 mod render;
 mod wndproc;
 use std::{
@@ -217,6 +218,7 @@ pub(crate) fn title(hwnd: HWND) {
 
 
 fn main() {
+    winrust_common::glass::set_app(winrust_common::glass::Part::Photos);
     unsafe {
         decode::com_init();
         SetProcessDPIAware();
@@ -226,6 +228,7 @@ fn main() {
         let p = winrust_common::place::centered(1280, 800);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(winrust_common::t!("Просмотр фото", "Photo viewer", ar: "عارض الصور", ja: "フォト ビューアー", pt: "Visualizador de fotos", zh: "图片查看器", es: "Visor de fotos", de: "Fotoanzeige", fr: "Visionneuse de photos", tr: "Fotoğraf görüntüleyici", tw: "相片檢視器", uk: "Перегляд фото")).as_ptr(), WS_OVERLAPPEDWINDOW, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
         if hwnd.is_null() { return; }
+        material::reglass(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         frame::apply(hwnd);
         ShowWindow(hwnd, SW_SHOW);

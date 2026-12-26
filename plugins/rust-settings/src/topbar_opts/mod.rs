@@ -10,6 +10,8 @@ pub(crate) mod preview;
 mod preview_buttons;
 pub(crate) mod enhancements;
 pub(crate) mod tiler; pub(crate) mod ported;
+pub(crate) mod file_picker;
+pub(crate) mod windows_touch;
 pub(crate) mod sections;
 mod sections_more;
 
@@ -213,7 +215,7 @@ pub(super) fn flag_state(id: u8) -> Option<bool> {
         56 => clock_format().date_first,
         57 => clock_format().inline,
         70..=77 => return enhancements::flag(id),
-        97..=107 => ported::state(id),
+        97..=108 | 114..=125 => ported::state(id),
         60..=69 => return editors::extra_flag_state(id),
         START_POWER_FLAG_BASE..=96 => appdata_dir().is_none_or(|d| start_power_shown_in(&d, id - START_POWER_FLAG_BASE)),
         _ => {
@@ -259,7 +261,7 @@ pub(crate) fn toggle_flag(id: u8) {
             set_clock_format(f);
         }
         70..=77 => enhancements::toggle(id),
-        97..=107 => ported::toggle(id),
+        97..=108 | 114..=125 => ported::toggle(id),
         60..=69 => editors::extra_toggle_flag(id),
         START_POWER_FLAG_BASE..=96 => {
             if let Some(d) = appdata_dir() {
@@ -339,7 +341,7 @@ mod tests {
         assert_eq!(cards::grid_cols(460), 2);
         assert_eq!(cards::grid_cols(680), 2);
         assert_eq!(cards::grid_cols(860), 2);
-        assert_eq!(card_count(), 9);
+        assert_eq!(card_count(), 11);
     }
 
     #[test]

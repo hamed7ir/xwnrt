@@ -114,6 +114,21 @@ unsafe fn proc_at(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             return 0;
         }
         READS_READY => deliver_reads(hw, k),
+        WIFI_ACCESS_READY if k == Kind::Wifi => {
+            use winrust_common::radios::WifiAccess;
+            if wp == WifiAccess::Allowed as usize {
+                SCAN_SPIN.set(now_ms());
+                SCAN_NETWORKS.set(true);
+                NET_READ.with_borrow_mut(ReadSlot::request);
+                deliver_reads(hw, k); // consent changed: enumerate again, then rescan rather than keeping the denied list
+            } else if wp == WifiAccess::Denied as usize {
+                NO_ACCESS.set(true);
+                NET_READY.set(true);
+                InvalidateRect(hw, null(), 0);
+                open(&wide("ms-settings:privacy-location"));
+                close();
+            }
+        }
         WIFI_CHANGED if matches!(k, Kind::Quick | Kind::Wifi) => {
             crate::read_wifi();
             networks_changed();

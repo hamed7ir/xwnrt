@@ -5,7 +5,7 @@ use winapi::um::wingdi::*;
 mod canvas;
 mod contrast;
 mod run;
-pub use canvas::G;
+pub use canvas::{G, Under};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -267,7 +267,7 @@ mod tests {
             let dc = CreateCompatibleDC(null_mut());
             let bmp = CreateBitmap(200, 200, 1, 32, null_mut());
             let old = SelectObject(dc, bmp as HGDIOBJ);
-            let g = G { dc, seen: null_mut(), s: 1.0, th: theme(true), fonts: &fonts };
+            let g = G { dc, seen: null_mut(), s: 1.0, th: theme(true), fonts: &fonts, under: Under::Colour };
             let clip_box = || {
                 let mut rc = RECT { left: 0, top: 0, right: 0, bottom: 0 };
                 GetClipBox(dc, &mut rc);

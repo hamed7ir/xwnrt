@@ -10,7 +10,7 @@ use std::{
 };
 use windows_sys::Win32::{
     Devices::HumanInterfaceDevice::{HIDP_CAPS, HIDP_REPORT_TYPE, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HidP_Input, PHIDP_PREPARSED_DATA},
-    Foundation::{HANDLE, HWND, LPARAM, LRESULT, NTSTATUS, POINT, WPARAM},
+    Foundation::{HANDLE, HWND, LPARAM, LRESULT, NTSTATUS, POINT, RECT, WPARAM},
     Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW},
     UI::{Input::*, WindowsAndMessaging::*},
 };
@@ -491,14 +491,8 @@ unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
     CallNextHookEx(null_mut(), code, wp, lp)
 }
 
-/// 1 / 2 when `p` is in the right / left free corner of the main screen (its last two pixels).
-unsafe fn corner_at(p: POINT) -> u8 {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
-    let mut mi: MONITORINFO = std::mem::zeroed();
-    if m.is_null() || GetMonitorInfoW(m, &mut mi) == 0 { return 0; }
-    let r = mi.rcMonitor;
-    let edge_y = if TOP.load(Relaxed) { p.y >= r.top && p.y <= r.top + 1 } else { p.y >= r.bottom - 2 && p.y < r.bottom };
+fn corner_in_rect(p: POINT, r: RECT, top: bool) -> u8 {
+    let edge_y = if top { p.y >= r.top && p.y <= r.top + 1 } else { p.y >= r.bottom - 2 && p.y < r.bottom };
     if !edge_y {
         0
     } else if p.x >= r.right - 2 && p.x < r.right {
@@ -508,6 +502,15 @@ unsafe fn corner_at(p: POINT) -> u8 {
     } else {
         0
     }
+}
+
+/// 1 / 2 when `p` is in the right / left free corner of the monitor under the pointer (its last two pixels).
+unsafe fn corner_at(p: POINT) -> u8 {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+    let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
+    if m.is_null() || GetMonitorInfoW(m, &mut mi) == 0 { return 0; }
+    corner_in_rect(p, mi.rcMonitor, TOP.load(Relaxed))
 }
 
 unsafe fn corner_thread() {
@@ -550,6 +553,15 @@ mod tests {
         }
         assert_eq!(screen_uv(1.0, 0.5, 0), (1.0, 0.5)); // right edge stays right edge upright
         assert_eq!(screen_uv(0.0, 0.0, 2), (1.0, 1.0)); // 180 deg flips both
+    }
+
+    #[test]
+    fn corners_use_the_monitor_under_the_pointer() {
+        let second = RECT { left: -1920, top: -200, right: 0, bottom: 880 };
+        assert_eq!(corner_in_rect(POINT { x: -1, y: -200 }, second, true), 1);
+        assert_eq!(corner_in_rect(POINT { x: -1920, y: 879 }, second, false), 2);
+        assert_eq!(corner_in_rect(POINT { x: -960, y: -200 }, second, true), 0);
+        assert_eq!(corner_in_rect(POINT { x: -1, y: 300 }, second, true), 0);
     }
 
     #[test]

@@ -84,7 +84,7 @@ pub(crate) unsafe fn drop_gone(h: HWND) {
 }
 
 pub(crate) unsafe fn show(h: HWND, run: bool) {
-    load_mods(h);
+    reglass(h); load_mods(h);
     let (x, y) = {
         let mut pt: POINT = zeroed();
         GetCursorPos(&mut pt);
@@ -123,13 +123,14 @@ pub(crate) unsafe fn show(h: HWND, run: bool) {
             (s.height, s.alpha, s.ta, s.slide, s.x, s.y, s.last) = (s.th, 1.0, 1.0, 0.0, x, y, None);
         }
     });
-    let (w, hgt, slide, alpha) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32, s.alpha));
-    SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+    // Capture before showing the card, otherwise the card appears in its own blur.
+    if IsWindowVisible(h) == 0 && winrust_common::glass::effective() == winrust_common::glass::Glass::Live { winrust_common::backdrop::forget(h); winrust_common::glass::live_pin(h, st(|s| rest_rect(s))); }
+    let (w, hgt, slide) = st(|s| ((W as f32 * s.scale) as i32, s.height as i32, s.slide as i32));
+    if !winrust_common::glass::is_per_pixel(h) { SetLayeredWindowAttributes(h, 0, 0, LWA_ALPHA); }
     SetWindowPos(h, HWND_TOPMOST, x, y + slide, w, hgt, SWP_SHOWWINDOW);
     winrust_common::fg::force(h); // a plain SetForegroundWindow may be refused: the card shows, typing goes elsewhere (#72)
     place_ime(h); // before the first keystroke: an IME turned on inside the card must not fall back to (0, 0)
-    KillTimer(h, T_DEACTIVATE); // a re-check left over from an earlier open must not close this card
-    SetTimer(h, T_CARET, 530, None);
+    KillTimer(h, T_DEACTIVATE); SetTimer(h, T_CARET, 530, None); // no stale close; restart the caret
     start_anim(h);
     check_recent(h);
     if run { refresh_programs(h); } else if st(|s| !s.text.is_empty()) { refresh(h); }
@@ -159,7 +160,7 @@ pub(crate) fn ease(v: &mut f32, target: f32, k: f32, eps: f32, moving: &mut bool
 }
 
 pub(crate) unsafe fn step(h: HWND) {
-    let (alpha, x, y, w, hgt, moving, gone, region) = st(|s| {
+    let (alpha, peak, x, y, w, hgt, moving, gone, region) = st(|s| {
         let now = Instant::now();
         let dt = s.last.map_or(0.016, |l| (now - l).as_secs_f32()).min(0.05);
         s.last = Some(now);
@@ -176,9 +177,9 @@ pub(crate) unsafe fn step(h: HWND) {
             (s.alpha, s.height, s.slide, s.sel_f) = (s.ta, s.th, 0.0, want_row);
         }
         let gone = s.ta == 0.0 && s.alpha == 0.0;
-        (s.alpha, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
+        (s.alpha, s.peak, s.x, s.y + s.slide as i32, (W as f32 * s.scale) as i32, s.height.round() as i32, moving, gone, s.round_with_region)
     });
-    SetLayeredWindowAttributes(h, 0, (alpha * 255.0).round() as u8, LWA_ALPHA);
+    if !winrust_common::glass::is_per_pixel(h) { SetLayeredWindowAttributes(h, 0, (alpha * peak as f32).round() as u8, LWA_ALPHA); }
     // no z-order change: show() put the card on top, and raising it every frame covered the IME candidate list (#138)
     SetWindowPos(h, null_mut(), x, y, w, hgt, SWP_NOACTIVATE | SWP_NOZORDER);
     if region {

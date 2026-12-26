@@ -38,7 +38,7 @@ mod preview; // the picture next to the pointer over pictures and videos
 mod copy_conflicts;
 mod task_dialog; mod checksum; // "SHA-256 checksum" of a file, compared with the one on the clipboard
 mod power; // the desktop's Alt+F4: shut down, restart, sleep, sign out
-mod ui; // the look: palette, painted tabs / toolbar / address pill / status line, dark theme
+mod ui; mod glassbg; // window look; WinRust's own blur shared by every part of the file window
 mod pins; mod jump_list; mod labels; // jump_list: the pins in the taskbar's menu (#3238); labels: colour labels of folders, the "Favorites" of the left pane (#2191)
 mod explorer_pins; // Windows Explorer's pinned Quick access folders, imported on first run (#1109)
 mod recycle; // rust-explorer --bin: the Recycle Bin window (restore, delete, empty) without Explorer
@@ -145,7 +145,7 @@ fn main() {
         // DPI awareness is declared in the manifest. The screen DPI is just the startup default.
         ui::init_scale();
         ui::gdiplus_start(); ownstyle::load(); icons_only::reload();
-        ui::dark_mode();
+        winrust_common::glass::set_app(winrust_common::glass::Part::Explorer); ui::dark_mode();
         InitCommonControlsEx(&INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES });
         if bin { sh::init(); return recycle::run(); } // OLE: for dragging out
         let inst = GetModuleHandleW(ptr::null());

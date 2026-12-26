@@ -133,6 +133,7 @@ pub(super) unsafe fn run_act(a: Act, rect: RECT, x: i32) {
             }
         }
         Act::WifiScan => {
+            request_wifi_access();
             SCAN_SPIN.set(now_ms());
             SCAN_NETWORKS.set(true);
             NET_READ.with_borrow_mut(ReadSlot::request);

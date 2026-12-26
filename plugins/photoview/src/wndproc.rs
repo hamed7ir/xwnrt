@@ -26,6 +26,7 @@ pub(crate) fn run(hwnd: HWND, act: KeyAction) {
         KeyAction::Close => unsafe { DestroyWindow(hwnd); },
         KeyAction::FullScreen => {
             full::toggle(hwnd);
+            unsafe { crate::material::reglass(hwnd) };
             run(hwnd, KeyAction::Fit); // a zoom chosen for the other size would leave it small or cut
         }
         KeyAction::Next => go(hwnd, |i, n| (i + 1).min(n.saturating_sub(1))),
@@ -72,6 +73,8 @@ pub(crate) fn run(hwnd: HWND, act: KeyAction) {
 pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if msg == winrust_common::style::msg() {
+            winrust_common::style::reload();
+            crate::material::reglass(hwnd);
             frame::refresh(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             return 0;
@@ -94,8 +97,19 @@ pub(crate) unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: 
             }
             WM_THEMECHANGED | WM_SETTINGCHANGE => {
                 let result = DefWindowProcW(hwnd, msg, wp, lp);
+                crate::material::reglass(hwnd);
                 frame::refresh(hwnd);
                 result
+            }
+            WM_MOVE => {
+                if crate::material::look() == winrust_common::glass::Look::Own && winrust_common::backdrop::repaint_on_move() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                crate::material::reglass(hwnd); // refresh live blur at its final position
+                0
             }
             WM_PAINT => {
                 paint(hwnd);

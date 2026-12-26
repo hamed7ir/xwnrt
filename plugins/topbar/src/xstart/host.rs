@@ -42,9 +42,10 @@ thread_local! {
     static GFADE: Cell<u8> = const { Cell::new(255) };
     static GHOST: Cell<(HWND, u64, (i32, i32))> = const { Cell::new((null_mut(), 0, (0, 0))) };
     static GHOST_FULL: Cell<bool> = const { Cell::new(false) };
+    static GPU: RefCell<Option<gpu::Presenter>> = const { RefCell::new(None) };
     static ICON_REDRAW: Cell<bool> = const { Cell::new(false) };
     static KBTRIES: Cell<u32> = const { Cell::new(0) };
-    static MEM: RefCell<Option<(HWND, i32, i32, HDC, HBITMAP, HGDIOBJ)>> = const { RefCell::new(None) };
+    static MEM: RefCell<Option<(HWND, i32, i32, HDC, HBITMAP, HGDIOBJ, *mut u8)>> = const { RefCell::new(None) };
     static MENU_X: Cell<i32> = const { Cell::new(0) };
 static OPEN_SIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static MPAN: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
@@ -232,7 +233,7 @@ unsafe fn free_paint_cache() {
         DeleteObject(bmp as _);
         DeleteDC(dc);
     }
-    if let Some((_, _, _, dc, bmp, old)) = MEM.take() {
+    if let Some((_, _, _, dc, bmp, old, _)) = MEM.take() {
         SelectObject(dc, old);
         DeleteObject(bmp as _);
         DeleteDC(dc);
@@ -699,6 +700,10 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         raw_start_input(hw, msg, wp, lp, x, y);
     }
     match msg {
+        WM_NCDESTROY => {
+            GPU.set(None); // also clean up if Windows destroys Start outside our close() path
+            return DefWindowProcW(hw, msg, wp, lp);
+        }
         WM_PAINT => paint(hw, k),
         WM_ERASEBKGND => return 1,
         WM_ACTIVATE if wp & 0xffff == 0 && !PREVIEW.load(Relaxed) => {
@@ -1085,15 +1090,25 @@ unsafe fn paint(hw: HWND, k: Kind) {
         None => match MEM.with_borrow(|m| m.as_ref().filter(|m| m.0 == hw && m.1 == cr.right && m.2 == cr.bottom).map(|m| m.3)) {
             Some(d) => d,
             None => {
-                if let Some((_, _, _, d, b, o)) = MEM.take() {
+                if let Some((_, _, _, d, b, o, _)) = MEM.take() {
                     SelectObject(d, o);
                     DeleteObject(b as _);
                     DeleteDC(d);
                 }
                 let d = CreateCompatibleDC(wdc);
-                let b = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+                let dib = k == Kind::Start && GPU.with_borrow(|g| g.is_some());
+                let (mut b, mut bits) = if dib { crate::mac::dib(wdc, cr.right, cr.bottom) } else { (CreateCompatibleBitmap(wdc, cr.right, cr.bottom), null_mut()) };
+                if b.is_null() || (dib && bits.is_null()) {
+                    if !b.is_null() { DeleteObject(b as _); }
+                    if dib {
+                        GPU.set(None);
+                        start::open_trace("gpu-stage-unavailable fallback=gdi");
+                    }
+                    b = CreateCompatibleBitmap(wdc, cr.right, cr.bottom);
+                    bits = null_mut();
+                }
                 let o = SelectObject(d, b as _);
-                MEM.set(Some((hw, cr.right, cr.bottom, d, b, o)));
+                MEM.set(Some((hw, cr.right, cr.bottom, d, b, o, bits as *mut u8)));
                 d
             }
         },
@@ -1195,7 +1210,27 @@ unsafe fn paint(hw: HWND, k: Kind) {
         }
         None => {
             let out = if partial_dc { ps.rcPaint } else { cr };
-            BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, dc, out.left, out.top, SRCCOPY);
+            let bits = MEM.with_borrow(|m| m.as_ref().filter(|m| m.0 == hw && m.1 == cr.right && m.2 == cr.bottom).map(|m| m.6)).unwrap_or(null_mut());
+            let mut presented = false;
+            let len = (cr.right as usize).checked_mul(cr.bottom as usize).and_then(|n| n.checked_mul(4));
+            if k == Kind::Start && !bits.is_null() && cr.right > 0 && cr.bottom > 0 && len.is_some() {
+                GdiFlush(); // the D2D upload must see every finished GDI/GDI+ pixel
+                let pixels = std::slice::from_raw_parts(bits, len.unwrap_or(0));
+                let gpu_span = start_profile::span(start_profile::Phase::GpuPresent);
+                let result = GPU.with_borrow_mut(|slot| slot.as_mut().map(|p| p.present(pixels, cr.right as u32, cr.bottom as u32)));
+                drop(gpu_span);
+                match result {
+                    Some(std::result::Result::Ok(())) => presented = true,
+                    Some(std::result::Result::Err(hr)) => {
+                        start::open_trace(&format!("gpu-present-error hr=0x{:08x} fallback=gdi", hr.0 as u32));
+                        GPU.set(None); // retry initialization on the next open, not on every scrolling frame
+                    }
+                    None => {}
+                }
+            }
+            if !presented {
+                BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, dc, out.left, out.top, SRCCOPY);
+            }
         }
     }
     SelectObject(dc, of);
@@ -1206,9 +1241,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
         if let Some(t0) = OPEN_FIRST_T0.get().filter(|_| OPEN_FIRST_HW.get() == hw as isize) {
             OPEN_FIRST_T0.set(None);
             start::open_trace(&format!(
-                "open-first-presented total_ms={:.1} paint_ms={:.1}",
+                "open-first-presented total_ms={:.1} paint_ms={:.1} presenter={}",
                 t0.elapsed().as_secs_f64() * 1000.0,
-                fly_paint_t0.elapsed().as_secs_f64() * 1000.0
+                fly_paint_t0.elapsed().as_secs_f64() * 1000.0,
+                if GPU.with_borrow(|g| g.is_some()) { "gpu" } else { "gdi" }
             ));
         }
     }
@@ -1319,6 +1355,21 @@ pub(crate) unsafe fn open_start_window() {
         FH.set(hw);
         set_start_hwnd(hw);
         FLY.set(Some(k));
+        GPU.set(None);
+        if crate::opt(crate::Opt::StartGpu) != 0 {
+            if fullscreen_start && !pp {
+                let gpu_t0 = Instant::now();
+                match gpu::Presenter::new(hw as isize, w.max(1) as u32, h.max(1) as u32) {
+                    Some(p) => {
+                        start::open_trace(&format!("gpu-init-ok ms={:.1} feature=0x{:x}", gpu_t0.elapsed().as_secs_f64() * 1000.0, p.feature_level()));
+                        GPU.set(Some(p));
+                    }
+                    None => start::open_trace(&format!("gpu-init-unavailable ms={:.1} fallback=gdi", gpu_t0.elapsed().as_secs_f64() * 1000.0)),
+                }
+            } else {
+                start::open_trace(&format!("gpu-skip fullscreen={fullscreen_start} per_pixel={pp} fallback=gdi"));
+            }
+        }
         
         if k == Kind::Start {
             start::open_trace(&format!("open-pre-show ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
@@ -1367,6 +1418,7 @@ pub fn close() {
         return;
     }
     unsafe {
+        GPU.set(None); // D3D/D2D/DXGI objects leave on the UI thread, before layered ghost presentation resumes
         free_paint_cache(); // winrust-rt
         GHOST_FULL.set(was == Some(Kind::Start) && start::fullscreen());
         if was == Some(Kind::Start) {

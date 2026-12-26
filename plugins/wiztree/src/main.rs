@@ -7,6 +7,7 @@
 // inaccessible folders are skipped and reported in the status line, and on NTFS attribute lists are not followed
 // (extension records found in the MFT are merged; data outside the read MFT range can be missed).
 mod layout;
+mod material;
 mod scan;
 mod ui;
 
@@ -71,6 +72,7 @@ fn take_note() -> Option<Vec<String>> {
 }
 
 fn main() {
+    winrust_common::glass::set_app(winrust_common::glass::Part::DiskUsage);
     unsafe {
         let mut args: Vec<String> = winrust_common::launch::args().skip(1).collect();
         if args.is_empty() {
@@ -106,6 +108,7 @@ fn main() {
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1280, 800);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide("WinRust Disk").as_ptr(), WS_OVERLAPPEDWINDOW | WS_VISIBLE, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        material::reglass(hwnd);
         winrust_common::shortcuts::allow_broadcast(hwnd); // runs elevated, the settings program does not
         winrust_common::icons::apply(hwnd, 1);
         title_bar(hwnd);

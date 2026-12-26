@@ -76,6 +76,8 @@ pub(crate) struct St {
     pub(crate) height: f32,
     pub(crate) th: f32, // target height
     pub(crate) alpha: f32,
+    pub(crate) peak: u8, // the selected panel material's maximum opacity
+    pub(crate) own: bool, // WinRust's wallpaper/live blur is painted under the card
     pub(crate) ta: f32, // target alpha
     pub(crate) slide: f32,
     pub(crate) x: i32,

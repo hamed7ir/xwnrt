@@ -261,6 +261,29 @@ pub(crate) fn kept_font(px: i32, weight: i32, face: &'static str) -> isize {
     KEPT.with_borrow_mut(|k| *k.entry((height, weight, face)).or_insert_with(|| font_px(height, weight, face)))
 }
 
+/// The address box is a real control: the chrome and left pane stay solid while it is visible.
+pub(crate) unsafe fn typing() -> bool {
+    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+    !edit.is_null() && IsWindowVisible(edit) != 0
+}
+
+/// Under Windows glass, the navigation pane, chrome and status line are transparent bands; the list stays opaque.
+pub unsafe fn glass_bands(main: HWND) {
+    if !crate::glassbg::glass() { return; }
+    let nav = NAVWND.get() as HWND;
+    let mut nr: RECT = std::mem::zeroed();
+    let shown = !nav.is_null() && GetWindowLongW(nav, GWL_STYLE) as u32 & WS_VISIBLE != 0;
+    let nw = if shown && GetWindowRect(nav, &mut nr) != 0 { nr.right - nr.left } else { 0 };
+    let typing = typing();
+    crate::glassbg::set_bands(main, [if typing { 0 } else { nw }, if typing { 0 } else { chrome_height(main_width(main)) }, 0, sc(STATUS_H)]);
+}
+
+fn main_width(main: HWND) -> i32 {
+    let mut r = RECT::default();
+    unsafe { GetClientRect(main, &mut r); }
+    r.right
+}
+
 pub fn font(px: i32, weight: i32, face: &str) -> isize {
     font_px(sc(px), weight, face)
 }

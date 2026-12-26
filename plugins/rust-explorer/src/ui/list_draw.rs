@@ -216,7 +216,10 @@ pub unsafe fn list_draw(lp: LPARAM) -> LRESULT {
             let base = listbg();
             let row_bg = zebra::stripe_bg(base, winrust_common::style::style().light(), zebra::on(), i, hdr);
             let row_r = rc(0, r.top, cr.right, r.bottom);
-            fill_rect_solid(dc, &row_r, row_bg);
+            if !crate::glassbg::own() {
+                // With WinRust's blur the parent has already painted this row's background.
+                fill_rect_solid(dc, &row_r, row_bg);
+            }
             if hdr {
                 // a group heading: a chevron (folded / unfolded) and its name in the accent colour, never highlighted
                 let folded = ST.with_borrow(|st| st.collapsed.contains(&name[1..]));

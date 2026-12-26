@@ -3,6 +3,10 @@ use winapi::shared::windef::{HBRUSH, HDC, HGDIOBJ, POINT, RECT};
 use winapi::um::{wingdi::*, winuser::*};
 use super::{Font, Fonts, R, Rgb, Theme};
 
+/// What is already under the page: a plain colour, WinRust's own blur, or per-pixel Windows glass.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Under { Colour, Own, Glass }
+
 /// Контекст рисования: DC + масштаб + тема + шрифты.
 pub struct G<'a> {
     pub dc: HDC,
@@ -11,6 +15,7 @@ pub struct G<'a> {
     pub s: f64,
     pub th: Theme,
     pub fonts: &'a Fonts,
+    pub under: Under,
 }
 
 impl<'a> G<'a> {
@@ -24,6 +29,22 @@ impl<'a> G<'a> {
     }
 
     pub fn fill(&self, r: R, c: Rgb) {
+        match self.under {
+            Under::Colour => {}
+            _ if c == self.th.bg => return,
+            Under::Glass if c == self.th.nav => return,
+            Under::Own if c == self.th.nav => {
+                let rc = windows_sys::Win32::Foundation::RECT { left: r.l, top: r.t, right: r.r, bottom: r.b };
+                unsafe { winrust_common::glass::veil(self.dc as _, rc, c.c(), 110) };
+                return;
+            }
+            _ => {}
+        }
+        self.fill_always(r, c);
+    }
+
+    /// A background fill even where `fill` deliberately leaves the selected material visible.
+    pub fn fill_always(&self, r: R, c: Rgb) {
         unsafe {
             let prev = SetDCBrushColor(self.dc, c.c());
             FillRect(self.dc, &r.rc(), GetStockObject(DC_BRUSH as i32) as HBRUSH);

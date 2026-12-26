@@ -3,11 +3,11 @@ use std::{cell::RefCell, io::Write, path::PathBuf, time::{Duration, Instant}};
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(super) enum Phase {
-    Fly, Prepare, Present, Paint, Data, DataRebuild, Win10, Win81, Layout81, Background81, Rebuild81, Icon,
+    Fly, Prepare, Present, GpuPresent, Paint, Data, DataRebuild, Win10, Win81, Layout81, Background81, Rebuild81, Icon,
 }
 
-const LABELS: [&str; 12] = [
-    "fly", "prepare", "present", "paint", "data", "data-rebuild", "win10", "win81",
+const LABELS: [&str; 13] = [
+    "fly", "prepare", "present", "gpu-present", "paint", "data", "data-rebuild", "win10", "win81",
     "apps-layout-81", "background-81", "background-rebuild-81", "foreground-icon-load",
 ];
 

@@ -15,7 +15,7 @@ pub(crate) unsafe fn margin_dirty(list: HWND) {
 /// Item / selection counts and the sort order, along the bottom edge.
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
-    let dc = BeginPaint(h, &mut ps);
+    let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     // The window paints the left margin. The list and its header paint the right one, before the scrollbar.
@@ -32,29 +32,38 @@ pub unsafe fn paint_status(h: HWND) {
     }
     if bottom > top {
         let right = nw + sc(LIST_MARGIN);
-        fill(dc, rc(nw, top, right, bottom), listbg(), 0);
+        let margin = rc(nw, top, right, bottom);
+        if !crate::glassbg::paint(wdc, margin, margin.left, margin.top) { fill(wdc, margin, listbg(), 0); }
         let list = ST.with(|c| c.try_borrow().ok().map_or(ptr::null_mut(), |s| s.list));
         let hdr: HWND = if list.is_null() { ptr::null_mut() } else { SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND };
         let mut hr: RECT = std::mem::zeroed();
         if !hdr.is_null() && IsWindowVisible(hdr) != 0 && GetClientRect(hdr, &mut hr) != 0 && hr.bottom > 0 {
             let hg = rc(nw, top, right, (top + hr.bottom).min(bottom));
-            fill(dc, hg, pal().bg, 0);
-            winrust_common::style::backdrop(dc, hg, sc(100) as f32 / 100.0);
+            if !crate::glassbg::paint(wdc, hg, hg.left, hg.top) { fill(wdc, hg, pal().bg, 0); }
+            winrust_common::style::backdrop(wdc, hg, sc(100) as f32 / 100.0);
         }
         // the drag box of a margin drag also covers the margin strip between the pane and the list
         if let Some(mr) = marquee_rect_for(list) {
             let mut m = mr;
             MapWindowPoints(list, h, &mut m as *mut RECT as *mut POINT, 2);
-            draw_marquee(dc, rc(nw, top, right, bottom), m);
+            draw_marquee(wdc, rc(nw, top, right, bottom), m);
         }
     }
 
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
-    let bg = CreateSolidBrush(pal().bg);
-    FillRect(dc, &strip, bg);
-    DeleteObject(bg);
-    winrust_common::style::backdrop(dc, strip, sc(100) as f32 / 100.0);
-    fill(dc, rc(0, strip.top, cr.right, strip.top + 1), pal().line, 0); // hairline above the status line
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, strip.bottom - strip.top, true);
+    let (dc, s) = match &canvas {
+        Some(c) => (c.dc, rc(0, 0, strip.right, strip.bottom - strip.top)),
+        None => (wdc, strip),
+    };
+    if !crate::glassbg::paint(dc, strip, s.left, s.top) {
+        let bg = CreateSolidBrush(pal().bg);
+        FillRect(dc, &s, bg);
+        DeleteObject(bg);
+    }
+    winrust_common::style::backdrop(dc, s, sc(100) as f32 / 100.0);
+    if let Some(c) = canvas.as_mut() { c.snapshot(); }
+    fill(dc, rc(0, s.top, cr.right, s.top + 1), pal().line, 0); // hairline above the status line
     let snap = ST.with(|c| {
         c.try_borrow().ok().map(|s| {
             // selected count and the total size of the selected files
@@ -88,13 +97,14 @@ pub unsafe fn paint_status(h: HWND) {
         let f = font(12, 400, ui_face()) as HFONT;
         let of = SelectObject(dc, f);
         SetBkMode(dc, TRANSPARENT as i32);
-        text(dc, &left, rc(strip.left + sc(14), strip.top, strip.right / 2, strip.bottom), pal().dim, DT_LEFT);
+        text(dc, &left, rc(s.left + sc(14), s.top, s.right / 2, s.bottom), pal().dim, DT_LEFT);
         if !drives {
-            text(dc, &right, rc(strip.right / 2, strip.top, strip.right - sc(14), strip.bottom), pal().dim, DT_RIGHT);
+            text(dc, &right, rc(s.right / 2, s.top, s.right - sc(14), s.bottom), pal().dim, DT_RIGHT);
         }
         SelectObject(dc, of);
         DeleteObject(f);
     }
+    if let Some(c) = canvas.as_mut() { crate::glassbg::finish(wdc, c, 0, strip.top); }
     EndPaint(h, &ps);
 }
 

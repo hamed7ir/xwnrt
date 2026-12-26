@@ -39,6 +39,7 @@ pub unsafe fn open(main: HWND) {
     }
     ss(|s| *s = Store { hwnd: hw as isize, main: main as isize, scale, ..Default::default() });
     restyle(hw);
+    reglass(hw);
     ShowWindow(hw, SW_SHOW);
     winrust_common::fg::force(hw);
     load(hw);
@@ -79,10 +80,19 @@ unsafe fn restyle(h: HWND) {
     winrust_common::icons::apply(h, 1);
 }
 
+/// Applies the selected material: WinRust's own blur, or a per-pixel Windows-glass canvas.
+unsafe fn reglass(h: HWND) {
+    let look = winrust_common::glass::window_look(h, pal().bg, false); // no native controls: the whole client may be glass
+    if look == winrust_common::glass::Look::Glass { winrust_common::glass::bands(h, [-1; 4]); }
+    ss(|s| (s.own, s.glass) = (look == winrust_common::glass::Look::Own, look == winrust_common::glass::Look::Glass));
+    winrust_common::backdrop::live_capture(h);
+}
+
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == winrust_common::style::msg() {
         winrust_common::style::reload(); // style or language switched: whichever window gets it first must not paint stale
         restyle(h);
+        reglass(h);
         InvalidateRect(h, null(), 0);
         return 0;
     }
@@ -166,7 +176,23 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             paint(h);
             0
         }
+        // WinRust's own blur follows the window; a live capture is refreshed when the move ends.
+        WM_MOVE if ss(|s| s.own) && winrust_common::backdrop::repaint_on_move() => {
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_EXITSIZEMOVE if ss(|s| s.own) => {
+            winrust_common::backdrop::live_capture(h);
+            InvalidateRect(h, null(), 0);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            reglass(h); // transparency or the wallpaper changed
+            InvalidateRect(h, null(), 0);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_DESTROY => {
+            winrust_common::backdrop::forget(h);
             for f in ss(|s| std::mem::take(&mut s.fonts)) {
                 DeleteObject(f as _);
             }

@@ -1,5 +1,5 @@
 use crate::{
-    APP, App, BG, FULL_SCALE_MAX_PIXELS, HQ_DELAY_MS, SCALE_GEN, TIMER_HQ, WM_SCALED,
+    APP, App, FULL_SCALE_MAX_PIXELS, HQ_DELAY_MS, SCALE_GEN, TIMER_HQ, WM_SCALED,
     anim::MOVING, buttons, cache, decode, view, wide,
 };
 use std::{
@@ -218,15 +218,23 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let (cw, ch) = (rc.right, rc.bottom);
+        let material = crate::material::look();
+        let mut canvas = if material == winrust_common::glass::Look::Glass { winrust_common::glass::Canvas::new(dc, cw, ch) } else { None };
         thread_local!(static FRAME: winrust_common::backbuf::BackBuffer = const { winrust_common::backbuf::BackBuffer::new() });
-        let mem = FRAME.with(|f| f.get(dc, cw, ch));
+        let mem = if let Some(c) = canvas.as_ref() { c.dc } else { FRAME.with(|f| f.get(dc, cw, ch)) };
         if mem.is_null() {
             EndPaint(hwnd, &ps);
             return;
         }
-        let b = CreateSolidBrush(BG[2] as u32 | (BG[1] as u32) << 8 | (BG[0] as u32) << 16);
-        FillRect(mem, &rc, b);
-        DeleteObject(b as _);
+        let bg = crate::material::bg_colour();
+        if material != winrust_common::glass::Look::Own || !winrust_common::backdrop::paint(hwnd, mem, rc, 0, 0, bg, false) {
+            let b = CreateSolidBrush(bg);
+            FillRect(mem, &rc, b);
+            DeleteObject(b as _);
+        }
+        if let Some(c) = canvas.as_mut() {
+            c.snapshot(); // backdrop only: the picture, buttons and message stay solid
+        }
         let mut start_hq: Option<(Arc<decode::Img>, cache::ScaleKey)> = None;
         let mut arm_timer = false;
         APP.with_borrow_mut(|a| {
@@ -287,7 +295,12 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             SetTimer(hwnd, TIMER_HQ, HQ_DELAY_MS, None);
         }
         buttons::draw(mem, cw, ch);
-        FRAME.with(|f| f.show(dc, &rc));
+        if let Some(c) = canvas.as_mut() {
+            c.matte_bands(winrust_common::glass::window_glass_alpha(), [-1; 4]);
+            winrust_common::glass::present(dc, c, 255);
+        } else {
+            FRAME.with(|f| f.show(dc, &rc));
+        }
         EndPaint(hwnd, &ps);
     }
 }

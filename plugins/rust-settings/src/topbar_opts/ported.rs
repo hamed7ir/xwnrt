@@ -7,6 +7,8 @@ use winrust_common::style as st;
 /// `BarFlag` ids 97..=101 (0..=96 are taken by upstream bar flags and start power switches).
 /// 102..=104 are glass flags stored in `%ProgramData%\WinRust\glass.txt` rather than `%APPDATA%`.
 const BLUR_OPT_FILE: &str = "topbar-window-blur.txt";
+const EXPLORER_MENUS_FILE: &str = "topbar-explorer-menus.txt";
+const START_GPU_FILE: &str = "topbar-start-gpu.txt";
 const OPACITY_LEVELS: [u8; 5] = [100, 85, 70, 55, 40];
 
 pub(super) fn state(id: u8) -> bool {
@@ -22,6 +24,18 @@ pub(super) fn state(id: u8) -> bool {
         105 => st::charms().2,
         106 => st::charms().1,
         107 => g::part_on(g::Part::Taskbar),
+        114 => g::part_on(g::Part::Explorer),
+        115 => g::part_on(g::Part::Settings),
+        116 => g::part_on(g::Part::TaskManager),
+        117 => g::part_on(g::Part::Photos),
+        118 => g::part_on(g::Part::DiskUsage),
+        119 => g::part_on(g::Part::Search),
+        120 => g::part_on(g::Part::Picker),
+        121 => g::on_windows(),
+        122 => super::windows_touch::enabled(),
+        123 => super::file_picker::enabled(),
+        124 => read_opt(EXPLORER_MENUS_FILE) == 1,
+        125 => read_opt(START_GPU_FILE) != 0,
         _ => false,
     }
 }
@@ -51,6 +65,15 @@ pub(super) fn toggle(id: u8) {
         105 => { let (on, e, c) = st::charms(); st::set_charms(on, e, !c); }
         106 => { let (on, e, c) = st::charms(); st::set_charms(on, !e, c); }
         107 => { g::set_part_on(g::Part::Taskbar, !g::part_on(g::Part::Taskbar)); reload_topbar(0); }
+        114..=120 => {
+            let p = g::PARTS[(id - 111) as usize]; // 114 = Explorer (PARTS index 3) ... 120 = Picker (index 9)
+            g::set_part_on(p, !g::part_on(p));
+        }
+        121 => g::set_on_windows(!g::on_windows()),
+        122 => super::windows_touch::toggle(),
+        123 => super::file_picker::toggle(),
+        124 => write_opt(EXPLORER_MENUS_FILE, (read_opt(EXPLORER_MENUS_FILE) == 0) as u32, 0),
+        125 => write_opt(START_GPU_FILE, (read_opt(START_GPU_FILE) == 0) as u32, 0),
         _ => {}
     }
 }
@@ -124,6 +147,9 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::ch_h::<110>(
             t!("Вид меню «Пуск»", "Start menu style"),
             t!("Windows 8.1 (весь экран плиток), Windows 10, Windows 11 или Windows 7. Применяется к нашему меню «Пуск» при следующем открытии.", "Windows 8.1 (full-screen tiles), Windows 10, Windows 11 or Windows 7. Applies to our Start menu on next open.")),
+        super::sections::sw_h::<125>(
+            t!("Эксперимент: GPU-вывод полноэкранного «Пуска»", "Experiment: GPU presentation for fullscreen Start"),
+            t!("Только непрозрачный полноэкранный «Пуск» Windows 8.1 без попиксельного стекла: прежние GDI-рисовалки, вывод через D3D11/D2D. Выкл: обычный GDI-вывод. При любой ошибке GPU кадр сразу выводится через GDI; вид размытия не меняется. Применяется при следующем открытии.", "Opaque fullscreen Windows 8.1 Start only, without per-pixel glass: existing GDI painters presented through D3D11/D2D. Off: normal GDI presentation. Any GPU error falls back to GDI for that frame; blur kinds never change. Applies on next open.")),
         super::sections::sw_h::<98>(
             t!("Панель чудо-кнопок и чармы", "Charms bar and system charms"),
             t!("Win+C, поиск и значки трея открывают чармы в стиле 8.1. Жесты — ниже.", "Win+C, Search and tray icons open 8.1-style charms. Gestures are below.")),
@@ -131,14 +157,23 @@ pub(crate) fn rows() -> Vec<Row> {
             t!("Горячие углы экрана (чармы и переключатель)", "Hot corners (charms and switcher)"),
             t!("Открывать чармы или переключатель при наведении курсора в угол монитора. По умолчанию удобно выключить на нескольких мониторах.", "Open charms or switcher when the pointer enters a monitor corner. Turning this off avoids surprise popups on multi-monitor setups.")),
         super::sections::sw_h::<106>(
-            t!("Свайпы от краёв экрана (касание)", "Edge swipe gestures (touch)"),
-            t!("Свайп от правого края открывает чармы, от левого — список приложений.", "Swiping from the right screen edge opens charms; from the left opens the app list.")),
+            t!("Свайпы от краёв экрана WinRust (касание)", "WinRust edge swipe gestures (touch)"),
+            t!("Свайп от правого края открывает наши чармы, от левого — наш список приложений.", "Swiping from the right screen edge opens our charms; from the left opens our app list.")),
+        super::sections::sw_h::<122>(
+            t!("Системные свайпы Windows 11 (Виджеты и уведомления)", "Windows 11 edge swipes (Widgets and notifications)"),
+            t!("Вкл: свайп слева открывает Виджеты, справа — уведомления. Выкл: системная политика запрещает эти жесты. Нужен перезапуск Explorer или повторный вход.", "On: swiping from the left opens Widgets and from the right opens notifications. Off: Windows' Edge UI policy blocks these gestures. Restart Explorer or sign out and back in.")),
         super::sections::sw_h::<99>(
             t!("Переключатель приложений (Alt+Tab и «Просмотр задач»)", "App switcher (Alt+Tab and Task View)"),
             t!("Вкл: наш переключатель приложений. Выкл: штатные Alt+Tab и «Просмотр задач».", "On: our app switcher pane. Off: upstream Alt+Tab and Task View.")),
         super::sections::sw_h::<100>(
             t!("Контекстные меню xwnrt", "Shell context menus"),
             t!("Вкл: наши рисованные меню в «Пуске» и переключателе. Выкл: стандартные меню Windows.", "On: our custom menus in Start and the switcher. Off: standard Windows menus.")),
+        super::sections::sw_h::<124>(
+            t!("Меню Проводника и рабочего стола xwnrt", "xwnrt File Explorer and desktop context menus"),
+            t!("Вкл: полные меню WinRust для файлов, папок и рабочего стола в нашем рисованном окне: «Создать», вид, сортировка, операции с файлами и все остальные параметры. Выкл: прежние меню. «Дополнительные параметры» и Shift по-прежнему открывают полное меню Windows с расширениями приложений.", "On: complete WinRust file, folder and desktop menus in our custom popup: New, View, Sort, file operations and every existing option. Off: the previous menus. Show more options and Shift still open the full Windows menu with app extensions.")),
+        super::sections::sw_h::<123>(
+            t!("Выбор файлов xwnrt (открытие / сохранение / папка)", "xwnrt file picker (Open / Save / folder)"),
+            t!("Вкл: наш диалог выбора файлов; upstream-компаньон останавливается, но не удаляется. Выкл: диалоги Windows; upstream-компаньон доступен через picker-on.cmd. Может потребоваться разрешение администратора.", "On: our file picker; the upstream companion stops but is not deleted. Off: Windows dialogs; the upstream companion remains available with picker-on.cmd. Administrator approval may be requested.")),
         super::sections::sw_h::<101>(
             t!("Размытие Windows на панелях и меню", "Windows blur on panels and menus"),
             t!("Включает или выключает размытие на наших панелях «Пуска» и меню (применяется сразу).", "Turns blur on or off live on our Start panels and menus (all Glass & blur settings are on the Glass and blur card).")),
@@ -173,5 +208,15 @@ pub(crate) fn blur_rows() -> Vec<Row> {
         super::sections::sw_h::<104>(
             t!("Меню", "Menus"),
             t!("Стекло и размытие на наших контекстных меню.", "Glass and blur on our custom context menus.")),
+        super::sections::sw_h::<121>(
+            t!("Окна приложений WinRust", "WinRust app windows"),
+            t!("Общий переключатель стекла во всех приложениях WinRust. Отдельные приложения можно настроить ниже.", "Master glass switch for every WinRust app window. Individual apps can be changed below.")),
+        super::sections::sw_h::<114>(t!("Проводник", "File Explorer"), t!("Стекло в окнах Проводника WinRust.", "Glass in WinRust File Explorer windows.")),
+        super::sections::sw_h::<115>(t!("Параметры", "Settings"), t!("Стекло в этом окне параметров.", "Glass in this Settings window.")),
+        super::sections::sw_h::<116>(t!("Диспетчер задач", "Task Manager"), t!("Стекло в окне диспетчера задач.", "Glass in the Task Manager window.")),
+        super::sections::sw_h::<117>(t!("Просмотр фото", "Photo viewer"), t!("Стекло вокруг изображения; само изображение и подписи остаются чёткими.", "Glass around the picture; the picture and captions stay sharp.")),
+        super::sections::sw_h::<118>(t!("Занятое место", "Disk usage"), t!("Стекло в окне анализа занятого места.", "Glass in the disk usage window.")),
+        super::sections::sw_h::<119>(t!("Поиск и магазин", "Search and store"), t!("Стекло в окнах поиска и магазина WinRust.", "Glass in WinRust Search and store windows.")),
+        super::sections::sw_h::<120>(t!("Выбор файлов", "File picker"), t!("Стекло в диалогах открытия и сохранения файлов.", "Glass in file open and save dialogs.")),
     ]
 }

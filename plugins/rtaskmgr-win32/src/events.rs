@@ -76,6 +76,16 @@ pub(crate) fn run_loop(app: Rc<App>, show: bool) {
                 a.update_tray_meter();
                 None
             }
+            WM_MOVE => {
+                if material::look() == winrust_common::glass::Look::Own && winrust_common::backdrop::repaint_on_move() {
+                    a.invalidate();
+                }
+                None
+            }
+            WM_EXITSIZEMOVE => {
+                material::reglass(&a); // live blur belongs at the final window position
+                None
+            }
             WM_SIZE => {
                 if w == SIZE_RESTORED {
                     single::ensure_on_screen(hwnd);

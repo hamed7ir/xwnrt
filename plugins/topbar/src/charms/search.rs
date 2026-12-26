@@ -1399,7 +1399,12 @@ mod tests {
     fn the_search_button_opens_a_pane_that_answers_types_and_survives_the_keyboard() {
         unsafe {
             // ---- the machine as the harness needs it
-            assert_eq!(crate::opt(crate::Opt::SearchCharm), 1, "%APPDATA%\\topbar-search-charm.txt turns the new default off; the harness needs the default");
+            // This charm-specific harness opts in without writing the user's setting; restore it even after a panic.
+            struct RestoreCharms(u32);
+            impl Drop for RestoreCharms {
+                fn drop(&mut self) { crate::opt_vals()[crate::Opt::CharmsBar as usize].store(self.0, Relaxed); }
+            }
+            let _charms = RestoreCharms(crate::opt_vals()[crate::Opt::CharmsBar as usize].swap(1, Relaxed));
             assert!(!winrust_common::touch::field_busy(), "a keyboard invocation of this process is still settling");
             assert_ne!(winrust_common::glass::effective(), winrust_common::glass::Glass::Live, "the live glass captures the screen: the harness must not run with it");
             SetProcessDPIAware();

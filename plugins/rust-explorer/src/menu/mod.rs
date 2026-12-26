@@ -7,6 +7,8 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, Wind
 
 pub(crate) mod assets;
 mod chrome; // custom frame padding and rounded-region trim
+mod custom; // optional xwnrt popup presentation of these same HMENUs
+pub(crate) use custom::enabled as custom_enabled;
 
 mod draw;
 pub use draw::message;
@@ -108,6 +110,12 @@ pub unsafe fn track(h: HWND, m: HMENU) -> i32 {
 }
 
 pub unsafe fn track_at(h: HWND, m: HMENU, at: Option<POINT>) -> i32 {
+    let pt = at.unwrap_or_else(|| {
+        let mut pt = POINT::default();
+        GetCursorPos(&mut pt);
+        pt
+    });
+    if custom::enabled() { return custom::track(h, m, pt); }
     chrome::prepare(m);
     let bg = CreateSolidBrush(pal().bg);
     let mut info: MENUINFO = std::mem::zeroed();
@@ -115,11 +123,6 @@ pub unsafe fn track_at(h: HWND, m: HMENU, at: Option<POINT>) -> i32 {
     info.fMask = MIM_BACKGROUND | MIM_APPLYTOSUBMENUS;
     info.hbrBack = bg;
     SetMenuInfo(m, &info);
-    let pt = at.unwrap_or_else(|| {
-        let mut pt = POINT::default();
-        GetCursorPos(&mut pt);
-        pt
-    });
     use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
     let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
     let (mut dx, mut dy) = (0, 0);

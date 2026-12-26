@@ -84,6 +84,8 @@ impl App {
         drop(data);
         if changed {
             self.apply_theme();
+        } else {
+            material::reglass(self); // Windows' transparency switch can change without the app theme changing
         }
     }
 
@@ -113,6 +115,7 @@ impl App {
             }
         }
         set_menu_theme(th.dark);
+        material::reglass(self);
         self.invalidate();
         for h in [self.search.handle.hwnd(), self.run_input.handle.hwnd()].into_iter().flatten() {
             unsafe { InvalidateRect(h, null(), 1) };

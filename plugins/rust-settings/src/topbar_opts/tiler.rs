@@ -18,7 +18,7 @@ fn read() -> String {
 }
 
 /// The number of the switch in `toggle_flag`, behind those of Start's power buttons.
-pub(super) const FLAG: u8 = 97;
+pub(super) const FLAG: u8 = 109;
 
 fn state() -> Option<bool> {
     Some(is_on(&read()))

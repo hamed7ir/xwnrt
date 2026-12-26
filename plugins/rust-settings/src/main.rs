@@ -100,12 +100,21 @@ fn start_page(arg: Option<&str>) -> Option<usize> {
 
 fn main() {
     winrust_common::crash::log_panics("rust-settings");
+    winrust_common::glass::set_app(winrust_common::glass::Part::Settings);
     let args: Vec<String> = winrust_common::launch::args().collect();
     if args.get(1).map(String::as_str) == Some("--sec") {
         std::process::exit(security::run_cli(&args[2..])); // elevated helper for system security writes
     }
     if args.get(1).map(String::as_str) == Some("--set-dns") {
         std::process::exit(net::dns::run_cli(&args[2..])); // elevated helper for adapter DNS writes
+    }
+    if args.get(1).map(String::as_str) == Some("--edge-swipe") {
+        let Some(on) = args.get(2).and_then(|v| match v.as_str() { "0" => Some(false), "1" => Some(true), _ => None }) else { std::process::exit(2) };
+        std::process::exit(topbar_opts::windows_touch::run_cli(on)); // elevated helper for Windows' Edge UI policy
+    }
+    if args.get(1).map(String::as_str) == Some("--file-picker") {
+        let Some(on) = args.get(2).and_then(|v| match v.as_str() { "0" => Some(false), "1" => Some(true), _ => None }) else { std::process::exit(2) };
+        std::process::exit(topbar_opts::file_picker::run_cli(on)); // elevated helper for the optional xwnrt picker
     }
     if args.get(1).map(String::as_str) == Some("--restart-component") {
         let target = args.get(2).map(String::as_str).unwrap_or("all");
@@ -171,6 +180,7 @@ fn main() {
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1010 * dpi / 96, 740 * dpi / 96);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Параметри")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
+        glass::reglass(hwnd);
         frame(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);

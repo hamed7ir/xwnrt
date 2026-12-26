@@ -1,4 +1,4 @@
-use std::ptr::null;
+use std::ptr::{null, null_mut};
 use winapi::shared::windef::HWND;
 use super::*;
 
@@ -171,6 +171,7 @@ impl App {
 
     // ================= рисование =================
     pub fn paint(&self, hwnd: HWND) {
+        material::sync(self);
         let (Ok(d), Ok(mut ui)) = (self.data.try_borrow(), self.ui.try_borrow_mut()) else {
             // the state is in use further up the stack: left invalid, the window would get WM_PAINT again at once, in a loop
             unsafe {
@@ -186,10 +187,22 @@ impl App {
             GetClientRect(hwnd, &mut rc);
             let (w, h) = (rc.right, rc.bottom);
             if w > 0 && h > 0 {
-                let mem = winapi::um::wingdi::CreateCompatibleDC(hdc);
-                let bmp = winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h);
-                let old = winapi::um::wingdi::SelectObject(mem, bmp as *mut _);
-                let g = G { dc: mem, seen: hdc, s: self.scale, th: ui.th, fonts: &self.fonts };
+                use winrust_common::glass::{self, Look};
+                let mut canvas = if material::look() == Look::Glass { glass::Canvas::new(hdc as _, w, h) } else { None };
+                let (mem, bmp): (winapi::shared::windef::HDC, winapi::shared::windef::HBITMAP) = match &canvas {
+                    Some(c) => (c.dc as _, null_mut()),
+                    None => (winapi::um::wingdi::CreateCompatibleDC(hdc), winapi::um::wingdi::CreateCompatibleBitmap(hdc, w, h)),
+                };
+                let old = if bmp.is_null() { null_mut() } else { winapi::um::wingdi::SelectObject(mem, bmp as *mut _) };
+                let full = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: w, bottom: h };
+                let under = if canvas.is_some() {
+                    Under::Glass
+                } else if material::look() == Look::Own && winrust_common::backdrop::paint(hwnd as _, mem as _, full, 0, 0, ui.th.bg.c(), !ui.th.dark) {
+                    Under::Own
+                } else {
+                    Under::Colour
+                };
+                let g = G { dc: mem, seen: hdc, s: self.scale, th: ui.th, fonts: &self.fonts, under };
                 let lay = self.compute_layout(&g, &ui, &d, w, h);
                 // прокрутка не должна выходить за содержимое
                 let area_h = self.scroll_area_h(&ui, &lay);
@@ -202,6 +215,11 @@ impl App {
                 }
                 let ui = &*ui;
                 let Some(lay) = &ui.lay else { unreachable!() };
+                if let Some(c) = canvas.as_mut() {
+                    g.fill_always(lay.client, ui.th.bg);
+                    g.fill_always(lay.nav, ui.th.nav);
+                    c.snapshot(); // background and navigation stay glass where no content covers them
+                }
                 g.fill(R::new(ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom), ui.th.bg);
                 match ui.page {
                     Page::Performance => self.draw_performance(&g, ui, &d, lay),
@@ -214,10 +232,17 @@ impl App {
                 self.draw_overlay(&g, ui, lay.client);
                 self.draw_run_dialog(&g, ui, lay);
                 self.keep_looks(&g, ui, &d);
-                winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
-                winapi::um::wingdi::SelectObject(mem, old);
-                winapi::um::wingdi::DeleteObject(bmp as *mut _);
-                winapi::um::wingdi::DeleteDC(mem);
+                if let Some(c) = canvas.as_mut() {
+                    let m = material::bands(self, w, h);
+                    glass::bands(hwnd as _, m);
+                    c.matte_bands(glass::window_glass_alpha(), m);
+                    glass::present(hdc as _, c, 255);
+                } else {
+                    winapi::um::wingdi::BitBlt(hdc, 0, 0, w, h, mem, 0, 0, winapi::um::wingdi::SRCCOPY);
+                    winapi::um::wingdi::SelectObject(mem, old);
+                    winapi::um::wingdi::DeleteObject(bmp as *mut _);
+                    winapi::um::wingdi::DeleteDC(mem);
+                }
                 if let Some(path) = layout_log_path() {
                     // только для автотестов: где лежат кнопки, шапка и первая строка (физические пиксели клиентской области)
                     let mut t = format!("scale={}\nrow0={:?}\nheader={:?}\n", self.scale, (lay.rows_area.l, lay.rows_area.t, lay.rows_area.r, lay.rows_area.b), (lay.header.l, lay.header.t, lay.header.r, lay.header.b));

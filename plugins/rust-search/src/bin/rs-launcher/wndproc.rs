@@ -5,6 +5,8 @@ pub(crate) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
         winrust_common::style::reload();
         SetWindowTextW(h, wide(launcher_title()).as_ptr());
         apply_style(h);
+        reglass(h);
+        if IsWindowVisible(h) != 0 { start_anim(h); }
         InvalidateRect(h, null(), 0);
         return 0;
     }
@@ -253,7 +255,14 @@ pub(crate) unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LP
             paint(h);
             0
         }
+        WM_SETTINGCHANGE => {
+            reglass(h); // transparency or the wallpaper changed
+            if IsWindowVisible(h) != 0 { start_anim(h); }
+            InvalidateRect(h, null(), 0);
+            DefWindowProcW(h, m, wp, lp)
+        }
         WM_DESTROY => {
+            winrust_common::backdrop::forget(h);
             PostQuitMessage(0);
             0
         }

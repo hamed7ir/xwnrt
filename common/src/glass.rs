@@ -50,13 +50,14 @@ pub enum Glass {
     Clear,
     Blur,
     Acrylic,
+    Mica,
     Aero,
     Wallpaper,
     Frosted,
     Live,
 }
 
-const ALL: [Glass; 9] = [Glass::Auto, Glass::Solid, Glass::Clear, Glass::Blur, Glass::Acrylic, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live];
+const ALL: [Glass; 10] = [Glass::Auto, Glass::Solid, Glass::Clear, Glass::Blur, Glass::Acrylic, Glass::Mica, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live];
 
 impl Glass {
     pub fn name(self) -> &'static str {
@@ -66,6 +67,7 @@ impl Glass {
             Glass::Clear => "clear",
             Glass::Blur => "blur",
             Glass::Acrylic => "acrylic",
+            Glass::Mica => "mica",
             Glass::Aero => "aero",
             Glass::Wallpaper => "wallpaper",
             Glass::Frosted => "frosted",
@@ -77,7 +79,7 @@ impl Glass {
     }
     /// Windows' own blur (drawn by the window manager behind a see-through window).
     pub fn dwm(self) -> bool {
-        matches!(self, Glass::Blur | Glass::Acrylic | Glass::Aero)
+        matches!(self, Glass::Blur | Glass::Acrylic | Glass::Mica | Glass::Aero)
     }
     /// The window itself is made see-through (Windows' blur, or clear glass).
     pub fn see_through(self) -> bool {
@@ -95,6 +97,7 @@ impl Glass {
             Glass::Clear => crate::t!("Прозрачное, без размытия", "Clear, no blur", ja: "透明 (ぼかしなし)", pt: "Transparente, sem desfoque", zh: "透明，无模糊"),
             Glass::Blur => crate::t!("Размытие Windows", "Windows blur", ja: "Windows のぼかし", pt: "Desfoque do Windows", zh: "Windows 模糊"),
             Glass::Acrylic => crate::t!("Акрил Windows (10 1803+ и 11)", "Windows acrylic (10 1803+ and 11)", ja: "Windows のアクリル (10 1803 以降と 11)", pt: "Acrílico do Windows (10 1803+ e 11)", zh: "Windows 亚克力（10 1803+ 和 11）"),
+            Glass::Mica => crate::t!("Mica Windows 11", "Windows 11 Mica", ja: "Windows 11 Mica", pt: "Mica do Windows 11", zh: "Windows 11 Mica"),
             Glass::Aero => crate::t!("Стекло Aero (Windows 7)", "Aero glass (Windows 7)", ja: "Aero ガラス (Windows 7)", pt: "Vidro Aero (Windows 7)", zh: "Aero 玻璃（Windows 7）"),
             Glass::Wallpaper => crate::t!("Размытие WinRust (размытые обои)", "WinRust blur (blurred wallpaper)", ja: "WinRust のぼかし (壁紙をぼかす)", pt: "Desfoque WinRust (papel de parede desfocado)", zh: "WinRust 模糊（模糊壁纸）"),
             Glass::Frosted => crate::t!("Матовое стекло WinRust", "WinRust frosted glass", ja: "WinRust のすりガラス", pt: "Vidro fosco WinRust", zh: "WinRust 磨砂玻璃"),
@@ -275,6 +278,12 @@ pub fn config() -> Config {
     g.0.unwrap_or_default()
 }
 
+/// Re-read the shared material on the next call. The style broadcast uses this too, so a receiving process cannot
+/// apply a just-received switch with its previous one-second configuration cache.
+pub fn reload() {
+    *CFG.lock().unwrap_or_else(|e| e.into_inner()) = (None, 0);
+}
+
 /// Writes the choice and tells every WinRust window to take it.
 fn save(c: Config) {
     *CFG.lock().unwrap_or_else(|e| e.into_inner()) = (Some(c), now_ms());
@@ -407,6 +416,9 @@ pub fn options() -> Vec<Glass> {
     if b >= 17134 {
         v.push(Glass::Acrylic);
     }
+    if b >= 22621 {
+        v.push(Glass::Mica); // DWMWA_SYSTEMBACKDROP_TYPE is documented from Windows 11 22H2
+    }
     if (7600..9200).contains(&b) && composition_on() {
         v.push(Glass::Aero);
     }
@@ -424,8 +436,8 @@ pub fn windows_transparency() -> bool {
     rc != 0 || v != 0
 }
 
-/// What is used now: the choice, Auto resolved (our own blur when Windows' transparency is on), a Windows blur this
-/// Windows lacks turned into our own.
+/// What is used now: the choice, Auto resolved (our own blur when Windows' transparency is on). An unavailable saved
+/// choice is explicitly solid: never silently substitute wallpaper blur or another material.
 pub fn effective() -> Glass {
     if current_part().is_some_and(|p| !part_on(p)) {
         return Glass::Solid; // this part's glass is switched off
@@ -435,7 +447,7 @@ pub fn effective() -> Glass {
         Glass::Auto if !windows_transparency() => Glass::Solid,
         Glass::Auto => Glass::Wallpaper,
         g if opts.contains(&g) => g,
-        _ => Glass::Wallpaper,
+        _ => Glass::Solid,
     }
 }
 
@@ -518,6 +530,19 @@ pub unsafe fn apply(hwnd: HWND, tint: u32) {
 }
 
 unsafe fn apply_kind(hwnd: HWND, g: Glass, tint: u32) {
+    use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+    const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+    const DWMSBT_NONE: i32 = 1;
+    const DWMSBT_MAINWINDOW: i32 = 2;
+    let backdrop = if g == Glass::Mica { DWMSBT_MAINWINDOW } else { DWMSBT_NONE };
+    // Attribute 38 does not exist before Windows 11 22H2. Do not call it for every material on older Windows: the
+    // expected failure would otherwise append a diagnostic on every reglass. Mica itself is never offered there.
+    if build() >= 22621 {
+        let mica = DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, (&backdrop as *const i32).cast(), size_of::<i32>() as u32);
+        if g == Glass::Mica {
+            diag_note(&format!("mica hwnd=0x{:x} backdrop={backdrop} hresult=0x{:08x}", hwnd as isize, mica as u32));
+        }
+    }
     let tint = tint_color(tint, crate::style::pal().accent);
     let (state, flags, color) = match g {
         Glass::Blur => (3, 0, 0),
@@ -564,14 +589,15 @@ pub enum Look {
 /// `has_controls`: real controls (a list, an edit box) show in the window now. Under Windows' blur, acrylic or Aero the
 /// window is then solid: DWM blends those kinds over the whole window per pixel, so the controls would come out washed
 /// white with the windows behind showing through, whatever `bands` say (ui kit 15). No other kind instead (Hamed: "i
-/// prefer we dont mix blurs"). Under Clear, `Look::Glass` with `bands` keeping the controls' rect solid.
+/// prefer we dont mix blurs"). Clear uses `bands` around the controls; Mica is a system backdrop and keeps its opaque
+/// native controls, while the hand-painted surface controls the remaining pixels' alpha.
 /// Under `Look::Glass` no part is glass until `bands` (on this top-level window, right after this call and on every
 /// layout) says which parts are; a window without controls passes all -1.
 pub unsafe fn window_look(hwnd: HWND, tint: u32, has_controls: bool) -> Look {
     use windows_sys::Win32::Graphics::Gdi::{RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let g = effective();
-    let look = if g.dwm() && has_controls {
+    let look = if matches!(g, Glass::Blur | Glass::Acrylic | Glass::Aero) && has_controls {
         Look::Solid
     } else if g.see_through() {
         Look::Glass
@@ -601,8 +627,9 @@ pub unsafe fn window_look(hwnd: HWND, tint: u32, has_controls: bool) -> Look {
 }
 
 /// Which parts of a `Look::Glass` window are glass: [left, top, right, bottom] widths from the client edges, all -1 for
-/// the whole client area. The rect between them stays solid under Clear (real controls belong there, because GDI draws
-/// them without alpha); under the blur kinds a window with controls is solid anyway (`window_look`). Pass the same
+/// the whole client area. The rect between them stays opaque in the canvas (real controls belong there, because GDI
+/// draws them without alpha); under Blur/Acrylic/Aero a window with controls is solid anyway (`window_look`). Mica is
+/// not clipped by the DWM margins, so `Canvas::matte_bands` is what keeps its central rectangle opaque. Pass the same
 /// widths to `Canvas::matte_bands`. Cheap to call on every layout.
 /// `hwnd` must be the top-level window that `window_look` took (DWM extends only a top-level window's frame; on a child
 /// window this does nothing).
@@ -653,7 +680,16 @@ unsafe fn setup(hwnd: HWND, kind: Glass, tint: u32, alpha: u8) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let prop = wide("WinRustGlass"); // set when this module made the window layered
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-    if kind.see_through() {
+    if kind == Glass::Mica {
+        // A system backdrop is not a uniformly transparent window. Keep a caller's per-pixel layered surface intact;
+        // applying LWA_ALPHA here would fade its text too and can suppress the backdrop altogether. Remove only the
+        // uniform-alpha layering that an earlier material made here.
+        if ex & WS_EX_LAYERED != 0 && !GetPropW(hwnd, prop.as_ptr()).is_null() {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+            RemovePropW(hwnd, prop.as_ptr());
+            RedrawWindow(hwnd, null(), null_mut(), RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+        }
+    } else if kind.see_through() {
         if ex & WS_EX_LAYERED == 0 {
             SetWindowLongW(hwnd, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
             SetPropW(hwnd, prop.as_ptr(), 1usize as _);
@@ -670,6 +706,9 @@ unsafe fn setup(hwnd: HWND, kind: Glass, tint: u32, alpha: u8) -> bool {
         }
     }
     apply_kind(hwnd, kind, tint);
+    if kind == Glass::Mica {
+        extend_frame4(hwnd, [-1; 4]); // popup Mica has no separate bands() pass
+    }
     kind.own()
 }
 

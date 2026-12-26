@@ -6,6 +6,8 @@ use windows_sys::Win32::Graphics::GdiPlus::*;
 use winrust_common::style::{self, Style};
 
 mod back;
+mod material;
+pub(crate) use material::{canvas_bands, look, reglass, sync_controls};
 pub(super) use back::{aurora_enabled, backdrop, dib, fade, reload_aurora, set_aurora_enabled, solid_base_color, use_aurora};
 
 const WHITE: u32 = 0xFF_FFFF;

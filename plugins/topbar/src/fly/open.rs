@@ -220,6 +220,9 @@ fn show_panel(k: Kind, catalog: Option<std::thread::JoinHandle<()>>, activate: b
         if matches!(k, Kind::Quick | Kind::Wifi | Kind::Bt | Kind::Cal) {
             SetTimer(hw, 1, 1000, None);
         }
+        if k == Kind::Wifi {
+            request_wifi_access(); // the panel was opened by a click/key: Windows permits a consent request here
+        }
         if animate {
             winrust_common::frames::next(hw, 3);
         }

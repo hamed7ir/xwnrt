@@ -91,6 +91,7 @@ pub(crate) unsafe fn goto(hwnd: HWND, i: usize) {
             0 => bright::refresh(ping),
             NET_PAGE => {
                 wifi::scan();
+                wifi::request_access(); // opening the page is the user action that permits Windows' consent prompt
                 hotspot::refresh(ping);
             }
             BT_PAGE => bt::refresh(ping),

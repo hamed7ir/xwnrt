@@ -48,6 +48,7 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if msg == winrust_common::style::msg() {
             winrust_common::style::reload(); // the style or UI font changed: repaint in it
             glass::reload_aurora();
+            glass::reglass(hwnd);
             frame(hwnd);
             winrust_common::icons::apply(hwnd, 1);
             sync_ui_font_row(hwnd);
@@ -78,7 +79,19 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 InvalidateRect(hwnd, null(), 0);
                 0
             }
+            WM_MOVE => {
+                if glass::look() == winrust_common::glass::Look::Own && winrust_common::backdrop::repaint_on_move() {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                winrust_common::backdrop::live_capture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+                0
+            }
             WM_SIZE | WM_SETTINGCHANGE => {
+                if msg == WM_SETTINGCHANGE { glass::reglass(hwnd); }
                 APP.with_borrow_mut(|a| a.pick = None);
                 clamp_scroll(hwnd, 0);
                 let (ed, dpi) = APP.with_borrow(|a| (a.edit, a.dpi));
@@ -164,6 +177,18 @@ unsafe fn handle(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
             netdata::WM_NET => {
                 net_arrived(hwnd);
+                0
+            }
+            wifi::WM_WIFI_ACCESS => {
+                use winrust_common::radios::WifiAccess;
+                if wp == WifiAccess::Allowed as usize {
+                    wifi::scan();
+                    netdata::read(); // replace the access-denied list with what the adapter can now see
+                } else if wp == WifiAccess::Denied as usize {
+                    wifi::DENIED.store(true, std::sync::atomic::Ordering::Relaxed);
+                    netdata::read();
+                    winrust_common::settings::open_native("ms-settings:privacy-location");
+                }
                 0
             }
             // one page a tick: input and painting go on in between

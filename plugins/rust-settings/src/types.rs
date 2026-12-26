@@ -104,6 +104,7 @@ pub(crate) enum Op {
     Plan,
     PowerMode,
     Radio,  // Wi-Fi on/off
+    WifiAccess, // asks Windows for the location consent Wi-Fi enumeration needs
     Hidden, // asks for the name of a hidden network
     Nop, // a live value that does nothing when clicked
     OutDev, // playback device

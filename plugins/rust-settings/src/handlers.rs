@@ -127,6 +127,7 @@ pub(super) unsafe fn on_lbuttondown(hwnd: HWND, lp: LPARAM) -> LRESULT {
                 SetTimer(hwnd, 2, 1500, None);
             }
             Some(Act::Do(Op::Hidden)) => open_prompt(hwnd, Prompt::Ssid),
+            Some(Act::Do(Op::WifiAccess)) => wifi::request_access(),
             Some(Act::Do(op)) => display_or_mute(hwnd, op),
             Some(Act::Pick(op, row, at)) => open_pick(hwnd, op, row, at),
             Some(Act::Slide(dial, x)) => {

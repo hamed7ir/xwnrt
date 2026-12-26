@@ -129,7 +129,7 @@ pub fn run(out: Option<&str>) {
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let dir = std::path::PathBuf::from(appdata);
-        for f in ["topbar-tile-start.txt", "topbar-charms-bar.txt", "topbar-charm-switcher.txt", "topbar-shell-menus.txt", "topbar-window-blur.txt"] {
+        for f in ["topbar-tile-start.txt", "topbar-charms-bar.txt", "topbar-charm-switcher.txt", "topbar-shell-menus.txt", "topbar-explorer-menus.txt", "topbar-window-blur.txt"] {
             push_file(&mut lines, f, &dir.join(f));
         }
     }

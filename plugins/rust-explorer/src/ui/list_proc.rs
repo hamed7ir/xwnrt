@@ -55,6 +55,16 @@ unsafe fn empty_click(h: HWND, pt: POINT) {
 /// Column header, drawn by hand: bar colour, white / dim title, a sort arrow on the sorted column. The header reports its
 /// custom draw to its parent, the list, so the hook sits on the list.
 pub(crate) unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _id: usize, _data: usize) -> LRESULT {
+    if m == WM_ERASEBKGND && wp != 0 && !desk() {
+        let mut client = RECT::default();
+        GetClientRect(h, &mut client);
+        if !crate::glassbg::own() || !crate::glassbg::paint(wp as HDC, crate::glassbg::rect_of(h), 0, 0) {
+            let dc = wp as HDC;
+            SetDCBrushColor(dc, listbg());
+            FillRect(dc, &client, GetStockObject(DC_BRUSH));
+        }
+        return 1;
+    }
     if m == WM_PAINT && viewmode::small() { crate::listing::small_columns(h); } // a new size reset them some messages ago
     if matches!(m, LVM_SETITEMCOUNT | WM_NCHITTEST) && ST.with(|c| c.try_borrow().is_ok_and(|s| s.main_list == h || s.glist == h)) {
         if m == LVM_SETITEMCOUNT {
@@ -176,12 +186,20 @@ pub(crate) unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: L
         if nm.hdr.hwndFrom == hdr && nm.hdr.code == NM_CUSTOMDRAW {
             return match nm.dwDrawStage {
                 CDDS_PREPAINT => {
-                    fill_rect_solid(nm.hdc, &nm.rc, pal().bg); // the bar behind the columns too
+                    let hm = crate::glassbg::rect_of(hdr);
+                    let part = rc(hm.left + nm.rc.left, hm.top + nm.rc.top, hm.left + nm.rc.right, hm.top + nm.rc.bottom);
+                    if !crate::glassbg::paint(nm.hdc, part, nm.rc.left, nm.rc.top) {
+                        fill_rect_solid(nm.hdc, &nm.rc, pal().bg); // the bar behind the columns too
+                    }
                     CDRF_NOTIFYITEMDRAW as isize
                 }
                 CDDS_ITEMPREPAINT => {
                     let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);
-                    fill_rect_solid(dc, &r, pal().bg);
+                    let hm = crate::glassbg::rect_of(hdr);
+                    let part = rc(hm.left + r.left, hm.top + r.top, hm.left + r.right, hm.top + r.bottom);
+                    if !crate::glassbg::paint(dc, part, r.left, r.top) {
+                        fill_rect_solid(dc, &r, pal().bg);
+                    }
                     fill(dc, rc(r.right - 1, r.top + sc(8), r.right, r.bottom - sc(8)), pal().line, 0);
                     let mut buf = [0u16; 128];
                     let mut it: HDITEMW = std::mem::zeroed();
