@@ -105,6 +105,7 @@ thread_local! {
     static SCREEN: Cell<Option<RECT>> = const { Cell::new(None) }; // the monitor of a second bar's Start (fly::move_to_bar)
     static SEEN: Cell<(u32, usize, u64)> = const { Cell::new((0, 0, 0)) }; // tick(): app list generation, pins, status line
     static LOG_HANDLE: RefCell<Option<(std::path::PathBuf, std::fs::File)>> = const { RefCell::new(None) };
+    static TRACE_FLAG: Cell<(u64, bool)> = const { Cell::new((0, false)) }; // cached start-input-trace.flag check (2 s TTL)
     static DRAG_DIRTY: Cell<Option<RECT>> = const { Cell::new(None) }; // partial dirty rect for the last lifted-tile move only
 }
 
@@ -253,7 +254,28 @@ fn append_start_log(file_name: &str, line: &str) {
     });
 }
 
+/// Opt-in verbose input tracing. Off by default: tracing every wheel/pointer/down/up event issued 3-10 unbuffered
+/// WriteFile syscalls per message on the UI thread (measured 20-30 wheel events per frame in on-device start-input.log).
+pub(super) fn input_trace_enabled() -> bool {
+    let now = unsafe { now_ms() };
+    let (at, on) = TRACE_FLAG.get();
+    if now.saturating_sub(at) < 2000 {
+        return on;
+    }
+    let on = std::env::var_os("ProgramData")
+        .map(|p| std::path::PathBuf::from(p).join("WinRust").join("start-input-trace.flag").is_file())
+        .unwrap_or(false);
+    TRACE_FLAG.set((now, on));
+    on
+}
+
 pub(super) fn input_trace(event: &str) {
+    if !input_trace_enabled() { return; }
+    append_start_log("start-input.log", &format!("{} {:?} {event}", unsafe { now_ms() }, MODEL.get()));
+}
+
+/// Low-volume open timing milestones (a handful of lines per Start open, never per input event).
+pub(super) fn open_trace(event: &str) {
     append_start_log("start-input.log", &format!("{} {:?} {event}", unsafe { now_ms() }, MODEL.get()));
 }
 
@@ -320,7 +342,7 @@ pub(super) fn begin() {
     FOCUS.set(0);
     SHOWN.set(false);
     MOVED.set(false);
-    DATA.set(None);
+    // Keep DATA across opens/closes: Data::now() already keys its cache by (APPS_GEN, len, base, PINS_GEN, query).
     PAINTED.set(None);
     SCREEN.set(None);
     for icons in ICON2.lock().unwrap_or_else(|e| e.into_inner()).values_mut() {
@@ -330,13 +352,13 @@ pub(super) fn begin() {
     RECTS.with_borrow_mut(|r| r.clear());
     FOCUSABLE.set((Vec::new(), 1));
     tiles_load();
-    // each model's own state, and the live tiles start reading
-    super::start11::begin();
-    super::start10::begin();
+    // Each model's own state only for the model that actually opens (Win11 folders / Win10 size file reads are flash I/O).
+    if model() == StartMenu::Win11 { super::start11::begin(); }
+    if model() == StartMenu::Win10 { super::start10::begin(); }
     VSWIPE_OFF.set(0);
     VSWIPE_ANIM.set(None);
     if model() == StartMenu::Win81 { super::start81::begin(); }
-    super::start7::begin();
+    if model() == StartMenu::Win7 { super::start7::begin(); }
     if tile_model() {
         super::livetile::begin();
     }
@@ -974,8 +996,11 @@ fn tiles_load() {
         .filter_map(|l| l.split_once('\t'))
         .filter_map(|(s, p)| TILE_SIZES.into_iter().find(|t| t.name() == s).map(|t| (p.to_lowercase(), t)))
         .collect();
+    let changed = TILES.with_borrow(|cur| *cur != m);
     TILES.set(m);
-    TILES_VER.set(TILES_VER.get().wrapping_add(1));
+    if changed {
+        TILES_VER.set(TILES_VER.get().wrapping_add(1));
+    }
 }
 
 /// Moves on whenever a tile size may have changed (a key for the models' layout caches).
@@ -1702,7 +1727,7 @@ pub(super) fn end() {
     super::start81::end();
     super::livetile::end();
     super::uwptile::end();
-    DATA.set(None);
+    // Keep DATA across opens/closes: Data::now() already keys its cache by (APPS_GEN, len, base, PINS_GEN, query).
     PAINTED.set(None);
     let mut sizes = ICON2.lock().unwrap_or_else(|e| e.into_inner());
     if sizes.values().map(HashMap::len).sum::<usize>() > 300 {
@@ -2942,9 +2967,12 @@ fn groups_file() -> PathBuf {
 /// The named groups from disk ("title<TAB>path of the group's first tile" lines, in order). No file: the model groups
 /// the tiles itself.
 fn groups_load() {
-    let v = std::fs::read_to_string(groups_file()).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(t, p)| (t.to_string(), p.to_lowercase())).collect();
+    let v: Vec<(String, String)> = std::fs::read_to_string(groups_file()).unwrap_or_default().lines().filter_map(|l| l.split_once('\t')).map(|(t, p)| (t.to_string(), p.to_lowercase())).collect();
+    let changed = GROUPS.with_borrow(|cur| *cur != v);
     GROUPS.set(v);
-    GROUPS_VER.set(GROUPS_VER.get().wrapping_add(1));
+    if changed {
+        GROUPS_VER.set(GROUPS_VER.get().wrapping_add(1));
+    }
 }
 
 fn groups_save() {
@@ -2981,8 +3009,12 @@ fn parse_positions(text: &str) -> HashMap<String, (usize, i32, i32)> {
 
 fn positions_load() {
     let text = std::fs::read_to_string(positions_file()).unwrap_or_default();
-    POSITIONS.set(parse_positions(&text));
-    POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+    let next = parse_positions(&text);
+    let changed = POSITIONS.with_borrow(|cur| *cur != next);
+    POSITIONS.set(next);
+    if changed {
+        POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
+    }
 }
 
 fn positions_save() {

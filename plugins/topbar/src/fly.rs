@@ -351,9 +351,18 @@ fn pin_file() -> PathBuf {
     appdata_file("topbar-start.txt")
 }
 
+thread_local! {
+    static OPEN_FIRST_HW: Cell<isize> = const { Cell::new(0) };
+    static OPEN_FIRST_T0: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+}
+
 fn pinned_load() {
-    *PINNED.lock().unwrap() = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
-    PINS_GEN.fetch_add(1, Relaxed);
+    let next: Vec<String> = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
+    let mut cur = PINNED.lock().unwrap();
+    if *cur != next {
+        *cur = next;
+        PINS_GEN.fetch_add(1, Relaxed);
+    }
 }
 
 fn wstr(w: &[u16]) -> String {
@@ -1647,6 +1656,7 @@ pub fn toggle(k: Kind) {
     // WS_EX_NOACTIVATE, so the click that closes the panel never comes back as a second toggle of its own.
     close();
     unsafe {
+        let open_t0 = std::time::Instant::now();
         HV.with_borrow_mut(|m| m.retain(|k, _| *k < 1_000_000)); // flyout keys are >= 1_000_000: no stale glow from the last panel
         CTX.set(None);
         QUERY.set(String::new());
@@ -1673,12 +1683,14 @@ pub fn toggle(k: Kind) {
                 crate::charms::settings::load_tiles_flags_from_disk();
                 start::begin(); // winrust-rt: the chosen model, a fresh state (start.rs)
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
+                start::open_trace(&format!("open-begin-done ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
                 std::thread::spawn(move || load_apps(sc(30))); // apps installed since the last open show up; only changes repaint
             }
             _ => {}
         }
         // winrust-rt: the full-screen Start screen takes the monitor's exact size
-        let (w, h) = if k == Kind::Start && start::fullscreen() {
+        let fullscreen_start = k == Kind::Start && start::fullscreen();
+        let (w, h) = if fullscreen_start {
             let s = start::screen();
             (s.right - s.left, s.bottom - s.top)
         } else {
@@ -1697,7 +1709,9 @@ pub fn toggle(k: Kind) {
         let (x, fy) = if k == Kind::Start { start::place(w, h) } else { (x, fy) }; // winrust-rt: where the model opens
         // winrust-rt: a preview never takes the focus (a server test must not take the keys of the session it runs in)
         let preview = PREVIEW.load(Relaxed);
-        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED | if preview { WS_EX_NOACTIVATE } else { 0 };
+        // Opaque full-screen 8.1 Start shows its painted pixels directly on frame 1 (no invisible LWA_ALPHA=0 phase,
+        // no 100 ms alpha ramp competing with the first full-screen paint and icon worker).
+        let ex = WS_EX_TOOLWINDOW | WS_EX_TOPMOST | (if fullscreen_start { 0 } else { WS_EX_LAYERED }) | if preview { WS_EX_NOACTIVATE } else { 0 };
         let hw = CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, x + off_x(), fy + rise(k), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         // winrust-rt: see-through glass draws the panel per pixel (solid text over the blur, glass.rs); else one alpha
         let _part = i18n::glass::scope(if k == Kind::Menu { i18n::glass::Part::Menus } else { i18n::glass::Part::Panels });
@@ -1705,7 +1719,7 @@ pub fn toggle(k: Kind) {
         let pp = i18n::glass::per_pixel_now() && !(k == Kind::Start && start::fullscreen());
         i18n::glass::per_pixel(hw, pp);
         PFADE.set(0);
-        if !pp {
+        if !pp && !fullscreen_start {
             SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         }
         if !(k == Kind::Start && start::fullscreen()) {
@@ -1729,14 +1743,27 @@ pub fn toggle(k: Kind) {
         if matches!(k, Kind::Wifi | Kind::Quick) {
             read_nets(k == Kind::Wifi);
         }
+        if k == Kind::Start {
+            start::open_trace(&format!("open-pre-show ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
+        }
         if preview {
             ShowWindow(hw, SW_SHOWNOACTIVATE);
         } else {
             ShowWindow(hw, SW_SHOW);
+            if fullscreen_start {
+                UpdateWindow(hw); // draw the complete Start frame synchronously on first show
+            }
             force_fg(hw);
         }
+        if k == Kind::Start {
+            start::open_trace(&format!("open-shown ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
+            OPEN_FIRST_HW.set(hw as isize);
+            OPEN_FIRST_T0.set(Some(open_t0));
+        }
         SetTimer(hw, 1, 1000, None);
-        SetTimer(hw, 3, 16, None);
+        if !fullscreen_start {
+            SetTimer(hw, 3, 16, None);
+        }
         if k == Kind::Start {
             crate::charms::lift_open_panes_above_start();
         }
@@ -2452,6 +2479,7 @@ fn bg_key(hw: HWND, cr: RECT, prad: i32) -> u64 {
 }
 
 unsafe fn paint(hw: HWND, k: Kind) {
+    let fly_paint_t0 = std::time::Instant::now();
     let _profile = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Fly)).flatten();
     let prepare = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Prepare)).flatten();
     let _part = i18n::glass::scope(if k == Kind::Menu { i18n::glass::Part::Menus } else { i18n::glass::Part::Panels }); // winrust-rt
@@ -3026,6 +3054,16 @@ unsafe fn paint(hw: HWND, k: Kind) {
     drop(canvas); // (the memory DC without per-pixel glass is kept in MEM for the next paint)
     if present.is_some() { GdiFlush(); }
     drop(present);
+    if k == Kind::Start {
+        if let Some(t0) = OPEN_FIRST_T0.get().filter(|_| OPEN_FIRST_HW.get() == hw as isize) {
+            OPEN_FIRST_T0.set(None);
+            start::open_trace(&format!(
+                "open-first-presented total_ms={:.1} paint_ms={:.1}",
+                t0.elapsed().as_secs_f64() * 1000.0,
+                fly_paint_t0.elapsed().as_secs_f64() * 1000.0
+            ));
+        }
+    }
     if BUSY.get() || start::touch_frame_pending() {
         // next animation frame; while scrolling use 10 ms (shorter than a 16.7 ms refresh) + DwmFlush to lock to vsync
         let period = if start::scroll_motion_active() { 10 } else { 16 };

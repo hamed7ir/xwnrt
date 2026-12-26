@@ -461,12 +461,50 @@ fn clear_resource_bitmaps() {
     clear_art_thumbs();
 }
 
+static DESKTOP_CAP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DESKTOP_DONE: std::sync::Mutex<Option<(isize, i32, i32)>> = std::sync::Mutex::new(None);
+
+/// Swaps a background-captured desktop thumbnail into DESKTOP_BG on the UI thread (frees the old bitmap).
+fn drain_desktop_bg() {
+    if cfg!(test) { return; }
+    let next = DESKTOP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some((bmp, w, h)) = next {
+        if bmp == 0 { return; }
+        let old = DESKTOP_BG.replace((bmp, w, h));
+        if old.0 != 0 && old.0 != bmp {
+            unsafe { DeleteObject(old.0 as _) };
+        }
+    }
+}
+
+/// Refreshes the Desktop tile's tiny screen thumbnail OFF the UI thread: a full 1080p HALFTONE + CAPTUREBLT screen
+/// capture used to block fly::toggle before CreateWindowExW on every open. Cached DESKTOP_BG shows immediately.
+fn spawn_desktop_bg_capture() {
+    if cfg!(test) { return; }
+    if PREVIEW_SCREEN.load(Relaxed) != 0 { return; }
+    drain_desktop_bg();
+    if DESKTOP_CAP_BUSY.swap(true, std::sync::atomic::Ordering::AcqRel) { return; }
+    std::thread::spawn(move || {
+        let next = unsafe { capture_desktop() };
+        {
+            let mut slot = DESKTOP_DONE.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(old) = slot.replace(next) {
+                if old.0 != 0 && old.0 != next.0 {
+                    unsafe { DeleteObject(old.0 as _) };
+                }
+            }
+        }
+        DESKTOP_CAP_BUSY.store(false, std::sync::atomic::Ordering::Release);
+    });
+}
+
 /// Unloads the catalog module on Start close/open to keep RAM down, WITHOUT bumping DLL_GEN or dropping PATTERN_BG:
 /// if pattern / background / accent are unchanged, the cached bitmap key still matches and frame 1 blits it directly.
 fn unload_dll_keep_cache() {
     clear_art_thumbs();
     DLL.take();
-    DLL_ATTEMPT.take();
+    // Keep DLL_ATTEMPT: clearing it made sync_dll() treat the unchanged path as a path change on every open,
+    // bumping DLL_GEN via clear_resource_bitmaps() and invalidating cached bitmap keys.
     DLL_READY.set(false);
     DLL_ERROR.set(false);
 }
@@ -4400,6 +4438,7 @@ fn rc_overlaps(a: &RECT, b: &RECT) -> bool {
 
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
     let _profile = start_profile::span(start_profile::Phase::Win81);
+    drain_desktop_bg();
     let (w, h) = (cx.w, cx.h);
     let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
     let bgc = bg_color();
@@ -5102,17 +5141,10 @@ pub(super) fn begin() {
     PERSON.set(i18n::style::start81_personalization());
     clear_custom();
     unload_dll_keep_cache();
-    BG_KEY.set(None);
+    BG_KEY.set(None); // background() re-validates BG by (w, h, bgc, background_key) and keeps the 8 MB bitmap if unchanged
     drop_see_composed();
-    let e = BG.replace((0, 0, 0, 0, 0));
-    if e.4 > 0 {
-        unsafe { DeleteObject(e.4 as _) };
-    }
-    let desktop = DESKTOP_BG.get();
-    DESKTOP_BG.set(unsafe { capture_desktop() });
-    if desktop.0 != 0 {
-        unsafe { DeleteObject(desktop.0 as _) };
-    }
+    // Keep cached DESKTOP_BG on screen at once; refresh it on a worker thread.
+    spawn_desktop_bg_capture();
     let see = SEE_BMP.get();
     if see.2 > 0 {
         unsafe { DeleteObject(see.2 as _) };
@@ -5148,14 +5180,7 @@ pub(super) fn end() {
     COLOR_DRAG.set(None);
     BG_KEY.set(None);
     drop_see_composed();
-    let desktop = DESKTOP_BG.replace((0, 0, 0));
-    if desktop.0 != 0 {
-        unsafe { DeleteObject(desktop.0 as _) };
-    }
-    let e = BG.replace((0, 0, 0, 0, 0));
-    if e.4 > 0 {
-        unsafe { DeleteObject(e.4 as _) };
-    }
+    // Keep cached DESKTOP_BG and key-validated BG wallpaper bitmap across closes too.
     let see = SEE_BMP.get();
     if see.2 > 0 {
         unsafe { DeleteObject(see.2 as _) };
