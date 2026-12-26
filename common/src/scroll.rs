@@ -165,6 +165,78 @@ pub fn chase_step(cur: f32, target: f32, dt_ms: f32, tau_ms: f32) -> f32 {
     if diff > 0.0 { next.min(target) } else { next.max(target) }
 }
 
+/// Asymptotic rubber-band offset for finger pans: linear 1:1 inside `[min, max]`, and outside the bounds the visible
+/// offset keeps following the finger with easing resistance (initial slope 0.75, capped at 45% of `span`) instead of
+/// stopping dead at the edge. Monotonic and continuous at both edges.
+pub fn rubber_offset(raw: f32, min: f32, max: f32, span: f32) -> f32 {
+    let hi = max.max(min);
+    let span = span.abs().clamp(80.0, 2000.0);
+    let excess = |d: f32| (0.45 * span * d) / (d + 0.6 * span);
+    if raw < min {
+        min - excess(min - raw)
+    } else if raw > hi {
+        hi + excess(raw - hi)
+    } else {
+        raw
+    }
+}
+
+/// Pure touch-fling destination and duration after finger release. Uses the velocity measured on the last finger
+/// movement, decayed by how long ago that movement was (`sample_age_ms`), so a brief 30-100 ms pause before lifting
+/// still flings naturally while a finger that rested longer than 140 ms never fires a surprise fling. Clamped to
+/// `[min, max]`; returns `(target, duration_ms)` or `None` when there is no meaningful movement left.
+pub fn fling_destination(
+    from: i32,
+    v_px_per_ms: f32,
+    sample_age_ms: u64,
+    min: i32,
+    max: i32,
+    cap_px: f32,
+    min_dist_px: f32,
+) -> Option<(i32, u32)> {
+    if max <= min || sample_age_ms > 140 {
+        return None;
+    }
+    let decay = (1.0 - sample_age_ms as f32 / 170.0).max(0.0);
+    let dist = (v_px_per_ms * decay * 360.0).clamp(-cap_px.max(0.0), cap_px.max(0.0));
+    let to = ((from as f32 + dist).round() as i32).clamp(min, max);
+    let delta = to - from;
+    if delta == 0 || (delta as f32).abs() < min_dist_px.max(0.0) {
+        return None;
+    }
+    let dur = (250.0 + delta.abs() as f32 * 0.15).clamp(260.0, 480.0).round() as u32;
+    Some((to, dur))
+}
+
+/// Pure vertical pull offset while a finger drags Home down (`home = true`, `dy > 0`) or All Apps up (`home = false`,
+/// `dy < 0`): content follows the finger with rubber resistance, returning a signed offset in `-max_offset..=max_offset`
+/// in the direction of motion (0 in the opposite direction).
+pub fn view_swipe_drag_offset(home: bool, dy: i32, max_offset: i32) -> i32 {
+    if !home {
+        return -view_swipe_drag_offset(true, -dy, max_offset);
+    }
+    if dy <= 0 || max_offset <= 0 {
+        return 0;
+    }
+    let cap = max_offset as f32;
+    let off = rubber_offset(dy as f32, 0.0, cap * 0.45, cap).clamp(0.0, cap);
+    off.round() as i32
+}
+
+/// Pure 8.1 view-swipe commit with a flick assist: commits on travel past `min_dist` in the swipe direction, or on a
+/// shorter pull (at least 60% of `min_dist`) that is released with brisk directional velocity (`>= 0.45 px/ms`).
+pub fn view_swipe_flick_commit(home: bool, dy: i32, vy_px_per_ms: f32, min_dist: i32) -> bool {
+    if home != (dy > 0) {
+        return false;
+    }
+    let d = dy.abs() as f32;
+    if d >= min_dist.max(0) as f32 {
+        return true;
+    }
+    let dir_v = if home { vy_px_per_ms } else { -vy_px_per_ms };
+    d >= min_dist.max(0) as f32 * 0.6 && dir_v >= 0.45
+}
+
 #[cfg(test)]
 mod chase_tests {
     use super::*;
@@ -286,5 +358,66 @@ mod tests {
         assert_eq!(g.pos(), 20);
         assert_eq!(fling_target(50.0, 1.0, 0.0, 500.0, 200.0), 250.0);
         assert_eq!(fling_target(50.0, -10.0, 0.0, 500.0, 200.0), 0.0);
+    }
+}
+
+
+#[cfg(test)]
+mod touch_physics_tests {
+    use super::*;
+
+    #[test]
+    fn rubber_band_is_linear_inside_and_resists_and_bounds_outside() {
+        for x in [0.0, 50.0, 400.0, 900.0] {
+            assert!((rubber_offset(x, 0.0, 900.0, 800.0) - x).abs() < 1e-4);
+        }
+        // Just past left edge moves in the right direction, never faster than the finger right at the boundary.
+        let a = rubber_offset(-10.0, 0.0, 900.0, 800.0);
+        let b = rubber_offset(-20.0, 0.0, 900.0, 800.0);
+        assert!(a < 0.0 && a > -10.0, "edge starts soft but slower than 1:1: {a}");
+        assert!(b < a && b - a < 10.0, "resistance increases with pull distance");
+        // Monotonic and bounded far beyond the screen.
+        let far = rubber_offset(-100_000.0, 0.0, 900.0, 800.0);
+        assert!(far >= -800.0 * 0.45 - 1.0);
+        // Same on the far (max) side.
+        let hi = rubber_offset(950.0, 0.0, 900.0, 800.0);
+        assert!(hi > 900.0 && hi < 950.0);
+        // Degenerate non-scrollable area still bounces gently around min.
+        assert!(rubber_offset(-30.0, 0.0, 0.0, 400.0) < 0.0);
+    }
+
+    #[test]
+    fn fling_survives_short_lift_pause_but_rejects_rest_and_clamps_bounds() {
+        // Finger moving right (offset increasing at 1.2 px/ms), lifted 20 ms after last sample: positive fling.
+        let fresh = fling_destination(200, 1.2, 20, 0, 3000, 1100.0, 6.0).expect("brisk recent movement flings");
+        assert!(fresh.0 > 200 && fresh.0 <= 3000);
+        // Same movement lifted 90 ms after last sample (normal human finger-lift pause) still flings.
+        let paused = fling_destination(200, 1.2, 90, 0, 3000, 1100.0, 6.0).expect("90ms lift pause still flings");
+        assert!(paused.0 > 200 && paused.0 < fresh.0, "decayed distance is smaller: {paused:?} vs {fresh:?}");
+        // Resting 160 ms before lifting: no fling.
+        assert!(fling_destination(200, 1.2, 160, 0, 3000, 1100.0, 6.0).is_none());
+        // Clamps inside [min, max] and never returns a target equal to current position.
+        let near_end = fling_destination(2998, 5.0, 0, 0, 3000, 1100.0, 6.0);
+        assert!(near_end.is_none(), "only 2 px from end is below min_dist and must not fling");
+        let far = fling_destination(0, 50.0, 0, 0, 3000, 1100.0, 6.0).unwrap();
+        assert_eq!(far.0, 1100);
+        assert_eq!(fling_destination(0, 0.0, 0, 0, 0, 1100.0, 6.0), None, "unscrollable area never flings");
+        assert!(far.1 >= 260 && far.1 <= 480);
+    }
+
+    #[test]
+    fn view_swipe_drag_and_flick_commit_track_finger_direction() {
+        assert_eq!(view_swipe_drag_offset(true, -50, 400), 0, "up drag on Home is not a Home view pull");
+        assert_eq!(view_swipe_drag_offset(true, 0, 400), 0);
+        let pull = view_swipe_drag_offset(true, 120, 400);
+        assert!(pull > 0 && pull <= 120);
+        assert_eq!(view_swipe_drag_offset(false, -120, 400), -pull, "AllApps pull up mirrors Home pull down");
+        assert_eq!(view_swipe_drag_offset(false, 60, 400), 0);
+
+        assert!(view_swipe_flick_commit(true, 80, 0.0, 72), "long enough pull commits without flick");
+        assert!(!view_swipe_flick_commit(true, -90, -2.0, 72), "wrong direction never commits");
+        assert!(view_swipe_flick_commit(true, 50, 1.2, 72), "medium pull plus downward flick commits");
+        assert!(!view_swipe_flick_commit(true, 50, 0.1, 72), "medium slow pull without flick does not commit");
+        assert!(view_swipe_flick_commit(false, -50, -1.2, 72), "AllApps upward flick commits");
     }
 }

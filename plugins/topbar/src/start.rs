@@ -62,6 +62,10 @@ thread_local! {
     static POWER: Cell<bool> = const { Cell::new(false) }; // the power choices are open
     static SCROLLS: Cell<[i32; AREAS_MAX as usize]> = const { Cell::new([0; AREAS_MAX as usize]) }; // px per scrolling area
     static PANS: Cell<[Option<Pan>; AREAS_MAX as usize]> = const { Cell::new([None; AREAS_MAX as usize]) };
+    static VSWIPE_OFF: Cell<i32> = const { Cell::new(0) }; // live vertical offset of 8.1 content during view-swipe pull/settle
+    static VSWIPE_ANIM: Cell<Option<Pan>> = const { Cell::new(None) }; // release settle tween of VSWIPE_OFF back to 0
+    static FADE_KEEP: Cell<(u64, Option<RECT>)> = const { Cell::new((0, None)) }; // keeps hover-fade rects alive across partial paints
+    static TIME_1MS_HELD: Cell<bool> = const { Cell::new(false) }; // timeBeginPeriod(1) held while 8.1 Start is open
     static WHEEL_REM: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // fractional px per area
     static WHEEL_TO: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // wheel glide target px
     static WHEEL_CUR: Cell<[f32; AREAS_MAX as usize]> = const { Cell::new([0.0; AREAS_MAX as usize]) }; // unrounded glide position px
@@ -155,6 +159,51 @@ pub(super) unsafe fn personalize() {
     }
 }
 
+type TimePeriodFn = unsafe extern "system" fn(u32) -> u32;
+thread_local! {
+    static TIMEBP: Cell<Option<(TimePeriodFn, TimePeriodFn)>> = const { Cell::new(None) };
+}
+
+/// Holds the 1 ms multimedia timer period while 8.1 Start is open so 16 ms animation timers step evenly (~16 ms) instead
+/// of alternating on the default 15.6 ms tick. Loaded dynamically from winmm.dll; balanced release in `end()`.
+fn set_1ms_timer(on: bool) {
+    if on {
+        if TIME_1MS_HELD.get() {
+            return;
+        }
+        let pair = TIMEBP.get().or_else(|| unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+            let dll: Vec<u16> = "winmm.dll".encode_utf16().chain([0]).collect();
+            let h = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if h.is_null() {
+                return None;
+            }
+            macro_rules! tsym {
+                ($name:literal) => {{
+                    match GetProcAddress(h, concat!($name, "\0").as_ptr() as *const u8) {
+                        Some(f) => std::mem::transmute::<_, TimePeriodFn>(f),
+                        None => return None,
+                    }
+                }};
+            }
+            let fns = (tsym!("timeBeginPeriod"), tsym!("timeEndPeriod"));
+            TIMEBP.set(Some(fns));
+            Some(fns)
+        });
+        if let Some((b, _)) = pair {
+            unsafe {
+                if b(1) == 0 {
+                    TIME_1MS_HELD.set(true);
+                }
+            }
+        }
+    } else if TIME_1MS_HELD.replace(false) {
+        if let Some((_, e)) = TIMEBP.get() {
+            unsafe { e(1); }
+        }
+    }
+}
+
 pub(super) fn set_view(v: View) {
     VIEW.set(v);
     VIEW_AT.set(unsafe { now_ms() });
@@ -165,6 +214,8 @@ pub(super) fn set_view(v: View) {
     WHEEL_CUR.set([0.0; AREAS_MAX as usize]);
     WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
     WHEEL_VIEW_ACC.set((0, 0));
+    VSWIPE_OFF.set(0);
+    VSWIPE_ANIM.set(None);
     FOCUS.set(0);
 }
 
@@ -210,6 +261,7 @@ fn change_view(v: View) {
     let old = VIEW.get();
     if old == v { return; }
     set_view(v);
+    BUSY.set(true);
     if model() == StartMenu::Win81 {
         append_start_log("start81.log", &format!("view {old:?} -> {v:?}"));
     }
@@ -281,10 +333,17 @@ pub(super) fn begin() {
     // each model's own state, and the live tiles start reading
     super::start11::begin();
     super::start10::begin();
+    VSWIPE_OFF.set(0);
+    VSWIPE_ANIM.set(None);
     if model() == StartMenu::Win81 { super::start81::begin(); }
     super::start7::begin();
     if tile_model() {
         super::livetile::begin();
+    }
+    if model() == StartMenu::Win81 {
+        set_1ms_timer(true);
+    } else {
+        set_1ms_timer(false);
     }
 }
 
@@ -1351,7 +1410,14 @@ pub(super) unsafe fn paint(dc: HDC, cr: RECT, f: &Fonts) {
         StartMenu::Win81 => super::start81::paint(dc, &cx, &d, f),
         StartMenu::Win7 => super::start7::paint(dc, &cx, &d, f),
     };
-    FADE_DIRTY.set(super::end_fade_capture());
+    {
+        let nf = super::end_fade_capture();
+        let now = now_ms();
+        let (kt, keep) = FADE_KEEP.get();
+        let keep = if now.saturating_sub(kt) < 400 { keep } else { None };
+        FADE_DIRTY.set(merge_opt_rect(keep, nf));
+        FADE_KEEP.set((if nf.is_some() { now } else { kt }, FADE_DIRTY.get()));
+    }
     RECTS.set(rects);
     PAINTED.set(Some(d));
     AREAS.set(AREAS_NOW.take());
@@ -1495,6 +1561,31 @@ fn advance_pans(now: u64) {
     WHEEL_CUR.set(w_cur);
     WHEEL_ACTIVE.set(w_active);
     PANS.set(pans);
+    if let Some(anim) = VSWIPE_ANIM.get() {
+        let off = anim.offset(now);
+        if off == anim.to {
+            VSWIPE_OFF.set(anim.to);
+            VSWIPE_ANIM.set(None);
+        } else {
+            VSWIPE_OFF.set(off);
+            BUSY.set(true);
+        }
+    }
+}
+
+/// Current vertical content translation (px) for the 8.1 view-swipe finger pull and release settle.
+pub(super) fn view_slide_offset() -> i32 {
+    VSWIPE_OFF.get()
+}
+
+/// True while the 8.1 view-swipe is pulling or settling (used by start81 to suppress the Apps horizontal slide-in).
+pub(super) fn view_swipe_visual_active() -> bool {
+    VSWIPE_OFF.get() != 0 || VSWIPE_ANIM.get().is_some()
+}
+
+/// True while a vertical view swipe owns the finger (fly repaints on drag even though `drag()` keeps its bool contract).
+pub(super) fn vswiping() -> bool {
+    PRESS.get().is_some_and(|p| p.vswipe)
 }
 
 /// Declares scrolling area `id` at `rc` for this paint (sideways when `horizontal`, like the 8.1 screen) and returns how
@@ -1520,15 +1611,16 @@ pub(super) fn scroll_content(id: u8, len: i32) {
         if let Some(a) = v.iter_mut().find(|a| a.id == id) {
             let shown = if a.horizontal { a.rc.right - a.rc.left } else { a.rc.bottom - a.rc.top };
             a.max = (len - shown).max(0);
-            if SCROLLS.get()[id as usize] > a.max {
-                set_scroll(id, a.max);
-                BUSY.set(true);
-            }
             let mut pans = PANS.get();
             if let Some(pan) = pans[id as usize].as_mut() {
-                pan.to = pan.to.min(a.max);
-                pans[id as usize] = (pan.from <= a.max).then_some(*pan);
-                PANS.set(pans);
+                pan.to = pan.to.clamp(0, a.max);
+                pans[id as usize] = Some(*pan);
+            }
+            PANS.set(pans);
+            let finger_on = PRESS.get().is_some_and(|p| p.dragging && p.area == id);
+            if pans[id as usize].is_none() && !finger_on && SCROLLS.get()[id as usize] > a.max {
+                set_scroll(id, a.max);
+                BUSY.set(true);
             }
             let mut wto = WHEEL_TO.get();
             wto[id as usize] = wto[id as usize].min(a.max.max(0) as f32);
@@ -1546,6 +1638,9 @@ pub(super) fn scroll_to(id: u8, px: i32) {
 /// Start closed (fly::close): the models let their big caches go (the 8.1 screen's background bitmap), the live tiles
 /// their pictures; the icon cache is cleared once it holds more than 300 (sizes of several models, search finds).
 pub(super) fn end() {
+    set_1ms_timer(false);
+    VSWIPE_OFF.set(0);
+    VSWIPE_ANIM.set(None);
     ICON_WINDOW.store(0, Relaxed);
     start_profile::flush(true);
     close_alphabet();
@@ -1566,14 +1661,14 @@ pub(super) fn end() {
 
 /// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
 /// under the pointer, else the first one.
-pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
-    if delta == 0 || alphabet_open() { return; }
+pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) -> bool {
+    if delta == 0 || alphabet_open() || item_launching() { return false; }
     // The 8.1 legacy Personalize pane scrolls its own vertical area and nothing else.
     if personalizing() {
         if !horizontal && let Some(a) = AREAS.with_borrow(|v| v.iter().rev().find(|a| a.id == 1).copied()) {
-            wheel_area(&a, delta, false);
+            return wheel_area(&a, delta, false);
         }
-        return;
+        return false;
     }
     // Windows 8.1 gesture (pre-Kit-82 behaviour, lost in Kit 82): a vertical wheel notch / touchpad swipe DOWN on Home
     // opens All Apps, and swipe UP in All Apps returns Home. Touchpad micro-deltas accumulate to a 110-unit threshold
@@ -1583,11 +1678,9 @@ pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
         if !POWER.get() && !USERM.get() && !pressing() && !super::start81::appbar_open() && QUERY.with_borrow(|q| q.is_empty()) {
             let now = unsafe { now_ms() };
             if let Some(next_lock) = wheel_view_still_locked(WHEEL_VIEW_LOCK.get(), now, 200) {
-                // Touchpad inertia tail still arriving: keep extending the quiet window instead of letting it flip the
-                // view back (the Home <-> AllApps ping-pong seen in start81.log).
                 WHEEL_VIEW_LOCK.set(next_lock);
                 WHEEL_VIEW_ACC.set((0, now));
-                return;
+                return false; // only extends the invisible inertia lock: no repaint
             }
             let (mut acc, last_t) = WHEEL_VIEW_ACC.get();
             if now.saturating_sub(last_t) > 240 || (acc != 0 && acc.signum() != delta.signum()) {
@@ -1600,21 +1693,24 @@ pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) {
                 switch_view(next);
                 if VIEW.get() != before {
                     WHEEL_VIEW_LOCK.set(now + 450);
+                    return true;
                 }
             } else {
                 WHEEL_VIEW_ACC.set((acc, now));
             }
+            return false; // accumulator moved but view did not switch: nothing on screen changed yet
         }
-        return;
+        return false;
     }
     let a = AREAS.with_borrow(|v| {
         v.iter().rev().find(|a| inside(a.rc, x, y)).or_else(|| {
-            // Pointer above the area (header / caption row) on the 8.1 screen: scroll the screen's own sideways area 0.
             if MODEL.get() == StartMenu::Win81 { v.iter().find(|a| a.id == 0).or(v.first()) } else { v.first() }.or(None)
         }).copied()
     });
     if let Some(a) = a {
-        wheel_area(&a, delta, horizontal);
+        wheel_area(&a, delta, horizontal)
+    } else {
+        false
     }
 }
 
@@ -1652,26 +1748,36 @@ fn wheel_view_target(view: View, acc: i32, threshold: i32) -> Option<View> {
 
 /// One wheel step in area `a`: accumulates onto the glide's target (or current visual offset when idle) and chases it
 /// with `advance_pans`' smooth exponential integration. Never switches view; reduced motion steps directly.
-fn wheel_area(a: &Area, delta: i32, hwheel: bool) {
+fn wheel_area(a: &Area, delta: i32, hwheel: bool) -> bool {
     let id = a.id as usize;
     let step_px = sc(144) as f32;
     let mut rem = WHEEL_REM.get();
     let whole = wheel_frac_delta(&mut rem[id], delta, hwheel, step_px);
     WHEEL_REM.set(rem);
-    if whole == 0 { return; }
+    if whole == 0 { return false; }
     if i18n::style::reduce_motion() {
+        let before = SCROLLS.get()[id];
+        let to_px = (before + whole).clamp(0, a.max.max(0));
+        if to_px == before { return false; }
         WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
         let mut pans = PANS.get();
         pans[id] = None;
         PANS.set(pans);
-        set_scroll(a.id, (SCROLLS.get()[id] + whole).clamp(0, a.max.max(0)));
+        set_scroll(a.id, to_px);
         BUSY.set(true);
-        return;
+        return true;
     }
     let mut active = WHEEL_ACTIVE.get();
     let mut to = WHEEL_TO.get();
     let base = if active[id] { to[id] } else { SCROLLS.get()[id] as f32 };
-    to[id] = (base + whole as f32).clamp(0.0, a.max.max(0) as f32);
+    let new_to = (base + whole as f32).clamp(0.0, a.max.max(0) as f32);
+    if active[id] && (new_to - to[id]).abs() < 0.5 {
+        return false; // already gliding to this clamped edge: nothing new to animate
+    }
+    if !active[id] && (new_to - SCROLLS.get()[id] as f32).abs() < 0.5 {
+        return false; // already resting at the clamped target
+    }
+    to[id] = new_to;
     active[id] = true;
     WHEEL_TO.set(to);
     WHEEL_ACTIVE.set(active);
@@ -1679,6 +1785,7 @@ fn wheel_area(a: &Area, delta: i32, hwheel: bool) {
     pans[id] = None; // wheel glide owns this area now (a touch fling pan on it is superseded)
     PANS.set(pans);
     BUSY.set(true);
+    true
 }
 
 #[cfg(test)]
@@ -1900,6 +2007,7 @@ pub(super) fn escape() -> bool {
 
 /// Arrow keys move the focus through the model's focus list (left/right one step, up/down one row of `cols`).
 pub(super) fn key(vk: u32) -> bool {
+    if item_launching() { return false; }
     let (n, cols) = FOCUSABLE.with_borrow(|f| (f.0.len(), f.1));
     if n == 0 {
         return false;
@@ -1980,7 +2088,8 @@ struct Press {
     edge: u8,       // the Windows 10 panel's edge it resizes: 0 none, 1 its height, 2 its width
     size0: (i32, i32), // the panel's size at the press, logical px
     scr: (i32, i32),   // the pointer on the screen at the press (a resize moves the window under it)
-    sample: (u64, i32, f32), // last touch movement, offset, estimated pixels/ms
+    sample: (u64, i32, f32), // last touch pan movement: time, unbounded raw offset, estimated px/ms
+    vsample: (u64, i32, f32), // last view-swipe vertical movement: time, y, estimated px/ms
     t0: u64,       // when it went down: a release after the hold delay is a hold even when the timer never ran
 }
 
@@ -2073,24 +2182,76 @@ pub(crate) const fn fade_partial_ok(more: bool, personalizing: bool, pan_busy: b
     !(more || personalizing || pan_busy || wheel_busy || pressing || switching)
 }
 
-/// `Some(rect)` = timer 2 only needs to repaint this union of active hover-fade rects; `None` = full repaint.
-pub(super) fn take_fade_dirty_for_timer() -> Option<RECT> {
+fn rect_nonempty(r: &RECT) -> bool { r.right > r.left && r.bottom > r.top }
+
+fn union_rect(a: RECT, b: RECT) -> RECT {
+    RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+fn merge_opt_rect(a: Option<RECT>, b: Option<RECT>) -> Option<RECT> {
+    match (a.filter(rect_nonempty), b.filter(rect_nonempty)) {
+        (Some(a), Some(b)) => Some(union_rect(a, b)),
+        (Some(r), None) | (None, Some(r)) => Some(r),
+        (None, None) => None,
+    }
+}
+
+fn areas_union_rect() -> Option<RECT> {
+    let mut u: Option<RECT> = None;
+    AREAS.with_borrow(|v| {
+        for a in v.iter() {
+            u = merge_opt_rect(u, Some(a.rc));
+        }
+    });
+    u.map(|mut r| {
+        let (cw, ch) = CLIENT.get();
+        r.left = r.left.max(0);
+        r.top = r.top.max(0);
+        r.right = r.right.min(cw);
+        r.bottom = r.bottom.min(ch);
+        r
+    }).filter(rect_nonempty)
+}
+
+/// Dirty rect covering active scroll/fling/spring-back/wheel glide areas (`None` = full window, e.g. view pull beyond areas).
+pub(super) fn active_motion_dirty() -> Option<RECT> {
     let pans = PANS.get();
-    let pans_busy = pans.iter().any(Option::is_some);
-    let wheel_busy = WHEEL_ACTIVE.get().iter().any(|&w| w);
-    let ok = fade_partial_ok(
-        MORE.get(),
-        personalizing(),
-        pans_busy,
-        wheel_busy,
-        pressing(),
-        super::start81::switching(),
-    );
-    if !ok {
+    let wheel = WHEEL_ACTIVE.get();
+    let mut u: Option<RECT> = None;
+    AREAS.with_borrow(|v| {
+        for a in v.iter() {
+            let id = a.id as usize;
+            if pans.get(id).is_some_and(Option::is_some) || wheel.get(id).copied().unwrap_or(false) {
+                u = merge_opt_rect(u, Some(a.rc));
+            }
+        }
+    });
+    if view_swipe_visual_active() {
+        u = merge_opt_rect(u, areas_union_rect());
+    }
+    u.map(|mut r| {
+        let (cw, ch) = CLIENT.get();
+        r.left = r.left.max(0);
+        r.top = r.top.max(0);
+        r.right = r.right.min(cw);
+        r.bottom = r.bottom.min(ch);
+        r
+    }).filter(rect_nonempty)
+}
+
+/// `Some(rect)` = timer 2 only needs to repaint this union of active rects; `None` = full repaint.
+/// Partial for horizontal pans/wheel glides/flings, view-swipe settle and the Apps slide-in (all confined to the body
+/// `Area` rects), and for hover fades; full for launch animation, live tile turns, icon-budget fills, press and personalize.
+pub(super) fn take_fade_dirty_for_timer() -> Option<RECT> {
+    if item_launching() || super::livetile::turning_now() || !fade_partial_ok(MORE.get(), personalizing(), false, false, pressing(), false) {
         FADE_DIRTY.set(None);
         return None;
     }
-    FADE_DIRTY.take().filter(|r| r.right > r.left && r.bottom > r.top)
+    let fade = FADE_DIRTY.get();
+    if super::start81::switching() {
+        return merge_opt_rect(areas_union_rect(), fade);
+    }
+    merge_opt_rect(active_motion_dirty(), fade)
 }
 
 pub(super) fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
@@ -2207,6 +2368,11 @@ pub(super) fn lift_scroll(id: u8) {
 /// Mouse or touch down: a press that may become a drag of the scrolling area under it, a lifted tile, or (on the Windows
 /// 10 panel's free edges) a resize.
 pub(super) fn press(x: i32, y: i32, touch: bool) {
+    if item_launching() {
+        return;
+    }
+    VSWIPE_OFF.set(0);
+    VSWIPE_ANIM.set(None);
     PANS.set([None; AREAS_MAX as usize]);
     WHEEL_ACTIVE.set([false; AREAS_MAX as usize]); // pointer drag takes over cleanly from the current visual scroll
     // The topmost area wins: the 8.1 pane's own vertical area lies over the Start screen's sideways one.
@@ -2216,7 +2382,7 @@ pub(super) fn press(x: i32, y: i32, touch: bool) {
     let edge = edge_at(x, y);
     let now = unsafe { now_ms() };
     PRESS.set(Some(Press { x, y, s0, dragging: false, area: id, touch, strayed: false, held: false, held_bar: false, vswipe: false, edge, size0: size(),
-        scr: cursor(), sample: (now, s0, 0.0), t0: now }));
+        scr: cursor(), sample: (now, s0, 0.0), vsample: (now, y, 0.0), t0: now }));
     if MODEL.get() == StartMenu::Win81 {
         super::start81::color_press(x, y);
     }
@@ -2329,10 +2495,6 @@ fn empty_space_menu_ok() -> bool {
 }
 
 /// Pure touch-fling travel in px from sampled finger velocity (px/ms), clamped to a responsive 320 ms coast.
-fn fling_distance_px(v_px_per_ms: f32, cap_px: i32) -> i32 {
-    (v_px_per_ms * 320.0).clamp(-(cap_px as f32), cap_px as f32) as i32
-}
-
 /// Pure decision: a finger that already selected into the 8.1 bottom app bar via hold can lift and move a movable tile
 /// when it drags past the touch stray distance (without needing a second touch gesture).
 fn can_drag_lift_after_bar_hold(model: StartMenu, held_bar: bool, touch: bool, dx: i32, dy: i32, stray: i32) -> bool {
@@ -2447,7 +2609,25 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
         return false; // a held entry is a menu press: it neither scrolls nor stops being a hold
     }
     if p.vswipe {
-        return false; // locked vertical view swipe: never scroll tiles or lift a tile along the way
+        // Locked vertical view swipe: content follows the finger's vertical pull (damped by rubber resistance) and
+        // settles on release. `false` return preserves the pure drag contract; fly repaints via `vswiping()`.
+        let off = winrust_common::scroll::view_swipe_drag_offset(VIEW.get() == View::Home, y - p.y, sc(420));
+        let now = unsafe { now_ms() };
+        if off != VSWIPE_OFF.get() {
+            VSWIPE_OFF.set(off);
+            VSWIPE_ANIM.set(None);
+            let (tm, prev_y, vy) = p.vsample;
+            let dt = now.saturating_sub(tm);
+            if dt >= 8 {
+                let mv = (y - prev_y) as f32 / dt as f32;
+                p.vsample = (now, y, if dt <= 100 { vy * 0.3 + mv * 0.7 } else { mv });
+            }
+            PRESS.set(Some(p));
+            BUSY.set(true);
+        }
+        let arc = AREAS.with_borrow(|v| v.iter().find(|a| a.id == p.area).or_else(|| v.first()).map(|a| a.rc));
+        DRAG_DIRTY.set(arc);
+        return false;
     }
     if MODEL.get() == StartMenu::Win81 && !personalizing() && !alphabet_open() && LIFT.get().is_none() && !p.held_bar
         && matches!(VIEW.get(), View::Home | View::AllApps) && QUERY.with_borrow(|q| q.is_empty())
@@ -2477,20 +2657,25 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     if !p.dragging && d.abs() < stray {
         return false;
     }
-    let offset = (p.s0 - d).clamp(0, a.max);
+    let span = (if a.horizontal { a.rc.right - a.rc.left } else { a.rc.bottom - a.rc.top }).max(sc(300)) as f32;
+    let raw = p.s0 - d; // unbounded finger target: velocity is measured on real px, not rubber-stretched px
+    let offset = winrust_common::scroll::rubber_offset(raw as f32, 0.0, a.max.max(0) as f32, span).round() as i32;
     let before = SCROLLS.get()[a.id as usize];
     if p.touch && offset != before {
         let now = unsafe { now_ms() };
         let (time, previous, velocity) = p.sample;
         let elapsed = now.saturating_sub(time);
         if elapsed >= 8 {
-            let measured = (offset - previous) as f32 / elapsed as f32;
-            p.sample = (now, offset, if elapsed <= 80 { velocity * 0.25 + measured * 0.75 } else { 0.0 });
+            let measured = (raw - previous) as f32 / elapsed.max(4) as f32;
+            p.sample = (now, raw, if elapsed <= 100 { velocity * 0.3 + measured * 0.7 } else { measured });
         }
     }
     p.dragging = true;
     PRESS.set(Some(p));
-    set_scroll(p.area, offset);
+    if offset != before {
+        set_scroll(p.area, offset);
+        DRAG_DIRTY.set(Some(a.rc)); // repaint only the scrolling strip, not the whole 1280x720 screen
+    }
     offset != before
 }
 
@@ -2511,11 +2696,33 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         return None;
     }
     if p.vswipe {
-        if let Some(next) = view_swipe_commit(VIEW.get(), y - p.y, x - p.x, sc(48)) {
-            input_trace(&format!("view-swipe commit -> {next:?}"));
-            change_view(next);
+        let dy = y - p.y;
+        let dx = x - p.x;
+        let now = unsafe { now_ms() };
+        let from_off = VSWIPE_OFF.get();
+        let home = VIEW.get() == View::Home;
+        let next = if view_swipe_commit(VIEW.get(), dy, dx, sc(48)).is_some()
+            || winrust_common::scroll::view_swipe_flick_commit(home, dy, p.vsample.2, sc(48))
+        {
+            if home { Some(View::AllApps) } else { Some(View::Home) }
         } else {
-            input_trace("view-swipe too short or no longer vertical: cancelled");
+            None
+        };
+        input_trace(&format!("view-swipe release dy={dy} from={from_off} -> {next:?}"));
+        if let Some(v) = next {
+            change_view(v); // set_view resets VSWIPE_OFF to 0; restore the settle start below
+            if from_off != 0 && !i18n::style::reduce_motion() {
+                VSWIPE_OFF.set(from_off);
+                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 210.0 }));
+                BUSY.set(true);
+            }
+        } else if from_off != 0 {
+            if i18n::style::reduce_motion() {
+                VSWIPE_OFF.set(0);
+            } else {
+                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 190.0 }));
+                BUSY.set(true);
+            }
         }
         return None;
     }
@@ -2553,16 +2760,39 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
     // A press that left its place never clicks: it scrolled, moved a tile or was a hold that drifted.
     if p.dragging || p.strayed {
         let now = unsafe { now_ms() };
-        if p.touch && p.dragging && now.saturating_sub(p.sample.0) < 75 && !i18n::style::reduce_motion() {
+        if p.touch && p.dragging {
             if let Some(area) = AREAS.with_borrow(|areas| areas.iter().find(|area| area.id == p.area).copied()) {
                 let id = area.id as usize;
                 let from = SCROLLS.get()[id];
-                let glide = fling_distance_px(p.sample.2, sc(1000));
-                let to = (from + glide).clamp(0, area.max);
-                if (to - from).abs() >= sc(8) {
-                    let mut pans = PANS.get();
-                    pans[id] = Some(Pan { from, to, began: now, dur: 320.0 });
-                    PANS.set(pans);
+                let max_s = area.max.max(0);
+                let next = if from < 0 || from > max_s {
+                    // Overscroll rubber-band always springs back into bounds (instant under reduced motion).
+                    Some((from.clamp(0, max_s), 230u32))
+                } else if !i18n::style::reduce_motion() {
+                    winrust_common::scroll::fling_destination(
+                        from, p.sample.2, now.saturating_sub(p.sample.0), 0, max_s, sc(1100) as f32, sc(6) as f32,
+                    )
+                } else {
+                    None
+                };
+                if let Some((to, dur)) = next {
+                    if to != from {
+                        if i18n::style::reduce_motion() {
+                            set_scroll(area.id, to);
+                            BUSY.set(true);
+                        } else {
+                            let mut pans = PANS.get();
+                            pans[id] = Some(Pan { from, to, began: now, dur: dur as f32 });
+                            PANS.set(pans);
+                            let mut wa = WHEEL_ACTIVE.get();
+                            wa[id] = false;
+                            WHEEL_ACTIVE.set(wa);
+                            BUSY.set(true);
+                        }
+                    }
+                } else if from != 0 && (from < 0 || from > max_s) {
+                    set_scroll(area.id, from.clamp(0, max_s));
+                    BUSY.set(true);
                 }
             }
         }
@@ -2600,6 +2830,8 @@ pub(super) fn pressing() -> bool {
 /// stays where it is now.
 pub(super) fn cancel_press() {
     input_trace("cancel-press");
+    VSWIPE_OFF.set(0);
+    VSWIPE_ANIM.set(None);
     if MODEL.get() == StartMenu::Win81 {
         super::start81::color_release();
     }
@@ -3456,6 +3688,9 @@ pub(super) enum ItemOpen {
 /// Opens the app `i` of `list` as the last paint drew it. Only a home-screen tile in the 8.1 model can defer that same
 /// launch for its expand / vertical-turn animation; search results and Apps rows always open immediately.
 pub(super) unsafe fn request_item(list: u8, i: usize, rect: RECT) -> ItemOpen {
+    if item_launching() {
+        return ItemOpen::Missing; // a tap during the 8.1 launch transition never launches a second app
+    }
     if group_pick_active() {
         if list == LIST_PINNED {
             group_pick_toggle_index(i);
@@ -3713,14 +3948,20 @@ mod tests {
 
     #[test]
     fn wheel_scrolls_areas_never_view_and_flings_scale() {
+        use winrust_common::scroll::fling_destination;
         assert_eq!(pan_offset_at(0, 200, 0, 170.0), 0);
         assert_eq!(pan_offset_at(0, 200, 170, 170.0), 200);
         assert_eq!(pan_offset_at(0, 200, 999, 170.0), 200);
         assert_eq!(wheel_target(0, None, -120, false, 1000), wheel_step_px(120));
         assert_eq!(wheel_target(0, None, 120, false, 1000), 0, "clamped at start");
         assert_eq!(wheel_target(500, None, 120, true, 1000), 500 + wheel_step_px(120), "hwheel right increases offset");
-        assert_eq!(fling_distance_px(2.0, 1000), 640);
-        assert_eq!(fling_distance_px(-9.0, 1000), -1000);
+        // Fling: fresh brisk velocity glides 1.2*360 px; sample-age decay reduces it; >140 ms rest never flings.
+        let f = fling_destination(100, 1.2, 0, 0, 2000, 1000.0, 6.0).unwrap();
+        let a = fling_destination(100, 1.2, 100, 0, 2000, 1000.0, 6.0).unwrap();
+        assert!(f.0 - 100 > 0 && f.0 - 100 < 1000);
+        assert!(a.0 > 100 && a.0 < f.0);
+        assert!(fling_destination(100, 2.0, 200, 0, 2000, 1000.0, 6.0).is_none());
+        assert_eq!(fling_destination(50, -20.0, 0, 0, 2000, 1000.0, 6.0).unwrap().0, 0);
         assert!(can_drag_lift_after_bar_hold(StartMenu::Win81, true, true, 30, 0, 20));
         assert!(!can_drag_lift_after_bar_hold(StartMenu::Win81, true, true, 10, 0, 20));
         assert!(!can_drag_lift_after_bar_hold(StartMenu::Win10, true, true, 50, 0, 20));

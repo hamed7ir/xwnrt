@@ -10,11 +10,13 @@ use super::start::*;
 use super::*;
 use std::ffi::c_void;
 use windows_sys::Win32::Graphics::GdiPlus::{
-    BitmapData, CompositingQualityHighQuality, GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromHBITMAP,
-    GdipCreateBitmapFromScan0, GdipDisposeImage, GdipDrawImagePoints, GdipDrawImagePointsRectI, GdipDrawImageRectI,
+    BitmapData, CompositingQualityDefault, CompositingQualityHighQuality, CompositingQualityHighSpeed,
+    GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromHBITMAP,
+    GdipCreateBitmapFromScan0, GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImagePoints, GdipDrawImagePointsRectI, GdipDrawImageRectI,
     GdipDrawImageRectRectI, GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipLoadImageFromStream,
     GdipSetCompositingQuality, GdipSetInterpolationMode, GpBitmap, GpGraphics, GpImage,
-    InterpolationModeHighQualityBicubic, Point as GpPoint, PointF, Rect as GpRect, UnitPixel,
+    InterpolationModeBilinear, InterpolationModeDefault, InterpolationModeHighQualityBicubic,
+    Point as GpPoint, PointF, Rect as GpRect, UnitPixel,
 };
 
 const LM: i32 = 120; // left margin (8.1 has about this much)
@@ -206,6 +208,9 @@ struct ItemLaunch {
     size: TileSize,
     began: u64,
     bitmap: isize,
+    backdrop: isize, // pre-veiled full-screen Start backdrop HBITMAP: blitted once per frame instead of redrawing the screen
+    plain: isize,    // un-veiled full-screen Start backdrop HBITMAP: pairs with `backdrop` for the smooth fade-in veil
+    image: isize,    // cached *mut GpBitmap of `bitmap` (created once, never re-wrapped every frame)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -235,10 +240,8 @@ fn launch_geometry(rect: RECT, screen_w: i32, screen_h: i32, t: f32) -> LaunchGe
 }
 
 fn clear_item_launch() {
-    if let Some(launch) = LAUNCH.with_borrow_mut(|l| l.take())
-        && launch.bitmap > 0
-    {
-        unsafe { DeleteObject(launch.bitmap as _) };
+    if let Some(mut launch) = LAUNCH.with_borrow_mut(|l| l.take()) {
+        unsafe { free_launch_handles(&mut launch) };
     }
 }
 
@@ -252,20 +255,45 @@ pub(super) fn animate_item(app: &(String, Vec<u16>), action: Act, rect: RECT) ->
         return false;
     }
     let size = tile_size(&Data::path_of(app));
-    LAUNCH.with_borrow_mut(|l| *l = Some(ItemLaunch { app: app.clone(), action, rect, size, began: unsafe { now_ms() }, bitmap: 0 }));
+    LAUNCH.with_borrow_mut(|l| *l = Some(ItemLaunch { app: app.clone(), action, rect, size, began: unsafe { now_ms() }, bitmap: 0, backdrop: 0, image: 0, plain: 0 }));
     true
 }
 
 /// Takes the app only when its animation is over. The caller then closes Start after using the unchanged launch path.
+unsafe fn free_launch_handles(launch: &mut ItemLaunch) {
+    unsafe {
+        if launch.image > 0 {
+            GdipDisposeImage(launch.image as *mut GpImage);
+            launch.image = 0;
+        }
+        if launch.bitmap > 0 {
+            DeleteObject(launch.bitmap as _);
+            launch.bitmap = 0;
+        }
+        if launch.backdrop > 0 {
+            DeleteObject(launch.backdrop as _);
+            launch.backdrop = 0;
+        }
+        if launch.plain > 0 {
+            DeleteObject(launch.plain as _);
+            launch.plain = 0;
+        }
+    }
+}
+
+/// True once the first launch frame has captured and pre-veiled the Start backdrop bitmap: later frames blit only
+/// that backdrop and draw the flying tile (no Start body repaint, no full-screen alpha blend, no GDI+ allocations).
+pub(super) fn launch_backdrop_ready() -> bool {
+    LAUNCH.with_borrow(|l| l.as_ref().is_some_and(|l| l.backdrop > 0))
+}
+
 pub(super) fn take_finished_item() -> Option<(String, Vec<u16>)> {
     let done = LAUNCH.with_borrow(|l| l.as_ref().is_some_and(|launch| unsafe { now_ms() }.saturating_sub(launch.began) >= LAUNCH_MS));
     if !done {
         return None;
     }
-    let launch = LAUNCH.with_borrow_mut(|l| l.take())?;
-    if launch.bitmap > 0 {
-        unsafe { DeleteObject(launch.bitmap as _) };
-    }
+    let mut launch = LAUNCH.with_borrow_mut(|l| l.take())?;
+    unsafe { free_launch_handles(&mut launch) };
     Some(launch.app)
 }
 
@@ -1319,6 +1347,31 @@ fn push_clipped(v: &mut Vec<(RECT, Act)>, rc: RECT, area: RECT, a: Act) {
 
 /// The reference 8.1 transition: Start's surroundings fade into its background while the selected tile remains, grows
 /// towards the middle and turns around its vertical axis. Reduced motion never enters this path (start::request_item).
+/// Blits `plain` then alpha-blends the pre-veiled `veiled` bitmap over it with `alpha` (0..=255) onto `dc` using native
+/// `AlphaBlend` (clipped by `dc`'s clip). Returns false on API failure so the caller can fall back cleanly.
+unsafe fn blit_launch_veil(dc: HDC, plain: isize, veiled: isize, alpha: u8, w: i32, h: i32) -> bool {
+    unsafe {
+        use windows_sys::Win32::Graphics::Gdi::{AC_SRC_OVER, AlphaBlend, BLENDFUNCTION};
+        let sp = CreateCompatibleDC(dc);
+        let sv = CreateCompatibleDC(dc);
+        if sp.is_null() || sv.is_null() {
+            if !sp.is_null() { DeleteDC(sp); }
+            if !sv.is_null() { DeleteDC(sv); }
+            return false;
+        }
+        let op = SelectObject(sp, plain as _);
+        let ov = SelectObject(sv, veiled as _);
+        let ok1 = BitBlt(dc, 0, 0, w, h, sp, 0, 0, SRCCOPY) != 0;
+        let bf = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, BlendFlags: 0, SourceConstantAlpha: alpha, AlphaFormat: 0 };
+        let ok2 = AlphaBlend(dc, 0, 0, w, h, sv, 0, 0, w, h, bf) != 0;
+        SelectObject(sp, op);
+        SelectObject(sv, ov);
+        DeleteDC(sp);
+        DeleteDC(sv);
+        ok1 && ok2
+    }
+}
+
 unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
     LAUNCH.with_borrow_mut(|slot| {
         let Some(launch) = slot.as_mut() else { return };
@@ -1347,9 +1400,62 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
                 launch.bitmap = bmp as isize;
             }
         }
-        let veil = (1.0 - (1.0 - t).powi(2)) * 228.0;
-        fill_a(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), veil as u8, 0);
-        if launch.bitmap <= 0 {
+        if launch.image == 0 && launch.bitmap > 0 {
+            let mut image: *mut GpBitmap = null_mut();
+            if GdipCreateBitmapFromHBITMAP(launch.bitmap as _, null_mut(), &mut image) == 0 && !image.is_null() {
+                launch.image = image as isize;
+            }
+        }
+        if launch.backdrop == 0 && launch.plain == 0 {
+            // Compose once: capture the painted Start (its launching tile slot already empty) into `plain`, and a copy
+            // pre-veiled at 228 into `backdrop`. Later frames only blend/blit these two cached bitmaps + draw the tile.
+            let bmp_plain = CreateCompatibleBitmap(dc, cx.w, cx.h);
+            let bmp_veil = CreateCompatibleBitmap(dc, cx.w, cx.h);
+            let mem_p = CreateCompatibleDC(dc);
+            let mem_v = CreateCompatibleDC(dc);
+            if bmp_plain.is_null() || bmp_veil.is_null() || mem_p.is_null() || mem_v.is_null() {
+                for b in [bmp_plain, bmp_veil] { if !b.is_null() { DeleteObject(b as _); } }
+                for m in [mem_p, mem_v] { if !m.is_null() { DeleteDC(m); } }
+                launch.backdrop = -1;
+                launch.plain = -1;
+            } else {
+                let old_p = SelectObject(mem_p, bmp_plain);
+                let saved = SaveDC(dc);
+                SelectClipRgn(dc, null_mut());
+                GdiFlush();
+                BitBlt(mem_p, 0, 0, cx.w, cx.h, dc, 0, 0, SRCCOPY);
+                RestoreDC(dc, saved);
+                // build the pre-veiled copy from `plain` while bmp_plain is still selected in mem_p
+                let old_v = SelectObject(mem_v, bmp_veil);
+                BitBlt(mem_v, 0, 0, cx.w, cx.h, mem_p, 0, 0, SRCCOPY);
+                fill_a(mem_v, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), 228, 0);
+                GdiFlush();
+                SelectObject(mem_v, old_v);
+                SelectObject(mem_p, old_p);
+                DeleteDC(mem_v);
+                DeleteDC(mem_p);
+                launch.plain = bmp_plain as isize;
+                launch.backdrop = bmp_veil as isize;
+            }
+        }
+        let veil_t = 1.0 - (1.0 - t).powi(2);
+        let blend_a = (veil_t * 255.0).round() as u8;
+        if launch.backdrop > 0 && launch.plain > 0 {
+            // Blit veiled alone once the fade is >= ~98% there; early frames blend cached veiled over cached plain in GDI.
+            let done = blend_a < 248 && blit_launch_veil(dc, launch.plain, launch.backdrop, blend_a, cx.w, cx.h);
+            if !done {
+                let src = CreateCompatibleDC(dc);
+                if !src.is_null() {
+                    let old = SelectObject(src, if blend_a >= 248 { launch.backdrop as _ } else { launch.plain as _ });
+                    BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
+                    SelectObject(src, old);
+                    DeleteDC(src);
+                }
+            }
+        } else {
+            fill_a(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), ((veil_t * 228.0) as u8).max(1), 0);
+        }
+        if launch.image <= 0 {
             return;
         }
         let g = launch_geometry(launch.rect, cx.w, cx.h, t);
@@ -1358,17 +1464,25 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
             PointF { X: g.cx + g.half_w, Y: g.cy - g.half_h - g.shear },
             PointF { X: g.cx - g.half_w, Y: g.cy + g.half_h + g.shear },
         ];
-        let mut graphics: *mut GpGraphics = null_mut();
-        let mut image: *mut GpBitmap = null_mut();
-        if GdipCreateFromHDC(dc, &mut graphics) == 0 && !graphics.is_null()
-            && GdipCreateBitmapFromHBITMAP(launch.bitmap as _, null_mut(), &mut image) == 0 && !image.is_null()
-        {
-            GdipSetInterpolationMode(graphics, InterpolationModeHighQualityBicubic);
-            GdipSetCompositingQuality(graphics, CompositingQualityHighQuality);
-            GdipDrawImagePoints(graphics, image as _, points.as_ptr(), 3);
+        let shared = paint_g_for(dc);
+        let mut own: *mut GpGraphics = null_mut();
+        let graphics = if !shared.is_null() {
+            shared
+        } else if GdipCreateFromHDC(dc, &mut own) == 0 && !own.is_null() {
+            own
+        } else {
+            return;
+        };
+        // Bilinear on a cached GpBitmap is visually clean for this 460 ms scale/turn and far cheaper on Cortex-A9 than
+        // per-frame HighQualityBicubic with a fresh GpGraphics + GpBitmap wrapper each frame.
+        GdipSetInterpolationMode(graphics, InterpolationModeBilinear);
+        GdipSetCompositingQuality(graphics, CompositingQualityHighSpeed);
+        GdipDrawImagePoints(graphics, launch.image as *mut GpImage, points.as_ptr(), 3);
+        GdipSetInterpolationMode(graphics, InterpolationModeDefault);
+        GdipSetCompositingQuality(graphics, CompositingQualityDefault);
+        if !own.is_null() {
+            GdipDeleteGraphics(graphics);
         }
-        if !image.is_null() { GdipDisposeImage(image as _); }
-        if !graphics.is_null() { GdipDeleteGraphics(graphics); }
     });
 }
 
@@ -4263,6 +4377,14 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         paint_clip = RECT { left: 0, top: 0, right: w, bottom: h };
     }
     let in_dirty = |r: &RECT| r.right > paint_clip.left && r.left < paint_clip.right && r.bottom > paint_clip.top && r.top < paint_clip.bottom;
+    if item_launching() && launch_backdrop_ready() {
+        // Frames 2..N of tile launch: the cached veiled backdrop covers the whole screen, so no Start body/header/footer
+        // painting is needed at all. Hit list stays empty so taps mid-launch cannot trigger underlying tiles.
+        paint_item_launch(dc, cx, f);
+        return (Vec::new(), Vec::new(), 4);
+    }
+    let voff = view_slide_offset();
+    let vswipe_vis = view_swipe_visual_active();
     let searching = !d.query.is_empty();
     let apps_view = !searching && cx.view == View::AllApps;
     let apps_mode = searching || apps_view;
@@ -4273,10 +4395,10 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     }
     let mut v: Vec<(RECT, Act)> = Vec::with_capacity(512);
     let mut focus: Vec<Act> = Vec::with_capacity(512);
-    if APPS_MODE.replace(apps_mode) != apps_mode && !i18n::style::reduce_motion() {
+    if APPS_MODE.replace(apps_mode) != apps_mode && !i18n::style::reduce_motion() && !vswipe_vis {
         SWITCH.set(Some(std::time::Instant::now()));
     }
-    let slide = if apps_mode {
+    let slide = if apps_mode && !vswipe_vis {
         SWITCH.get().map_or(0, |t| {
             let k = (t.elapsed().as_secs_f32() / 0.16).min(1.0);
             if k >= 1.0 {
@@ -4324,8 +4446,11 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         let ipx = sc(26); // ~39 physical px icons (spec: 40x40-ish)
         let rc_of = |col: i32, row: i32| {
             let x = lm + col * colw - scroll + slide;
-            RECT { left: x, top: top + row * rowh, right: x + colw - sc(12), bottom: top + (row + 1) * rowh - sc(2) }
+            RECT { left: x, top: top + row * rowh + voff, right: x + colw - sc(12), bottom: top + (row + 1) * rowh + voff - sc(2) }
         };
+        let hit_clip = if voff != 0 { area } else { screen_rc };
+        let body_clip = SaveDC(dc);
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
         // only the columns that show are looked at (the layout above is cached)
         let lo = ((scroll - lm) / colw - 1).max(0);
         let hi = (scroll + w - lm) / colw + 1;
@@ -4343,7 +4468,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             // Hit box spans the full column pitch and row height (contiguous with neighbours, no overlap); drawing
             // still uses `rc` with its visual 12px right inset. Device clicks at x=1341 (the old 1332..1350 strip)
             // now activate the row instead of falling through to None.
-            push_clipped(&mut v, apps_row_hit_rect(rc), screen_rc, a);
+            push_clipped(&mut v, apps_row_hit_rect(rc), hit_clip, a);
             if !in_dirty(&rc) {
                 continue; // outside dirty clip: keep hit rect above, skip GDI+ hover / icon / text drawing
             }
@@ -4373,7 +4498,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         }
         if let Some(e) = lay.ents.get(cx.focus) {
             let rc = rc_of(e.0, e.1);
-            keep_in_view(cx, cx.focus, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
+            if voff == 0 {
+                keep_in_view(cx, cx.focus, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
+            }
         }
         if !lay.heads.is_empty() {
             let first = lay.heads.partition_point(|head| head.0 < lo);
@@ -4381,7 +4508,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 let rect = rc_of(col, row);
                 if rect.right <= 0 || rect.left >= w { continue; }
                 let action = Act::Model(A_HEAD + index as u16);
-                push_clipped(&mut v, rect, screen_rc, action);
+                push_clipped(&mut v, rect, hit_clip, action);
                 if !in_dirty(&rect) { continue; }
                 lit(dc, cx, action, HK + 200 + index as i32, rect, 0);
                 SelectObject(dc, f.get(20, 300, false));
@@ -4392,6 +4519,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             SelectObject(dc, f.get(16, 300, false));
             text(dc, t_none(), RECT { left: lm, top, right: w - rm, bottom: top + rowh }, dim, DT_LEFT);
         }
+        RestoreDC(dc, body_clip);
         scroll_content(0, content_w);
         focus.extend_from_slice(&lay.focus);
         LAY.set(lay);
@@ -4483,12 +4611,15 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 group_has_sel[p.group] = true;
             }
         }
+        let hit_clip = if voff != 0 { area } else { screen_rc };
+        let body_clip = SaveDC(dc);
+        IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
         for cap in &lay.caps {
             let l = cap.x - scroll;
             if l + cap.w <= 0 || l >= w {
                 continue;
             }
-            let rect = RECT { left: l, top: ty - sc(CAP), right: l + cap.w, bottom: ty - sc(4) };
+            let rect = RECT { left: l, top: ty - sc(CAP) + voff, right: l + cap.w, bottom: ty - sc(4) + voff };
             if let Some(gi) = cap.group {
                 if GROUP_BAR.get() == Some(GroupBar::Caption(gi)) {
                     stroke_a(dc, rect, WHITE, 235, sc(4), sc(2) as f32);
@@ -4497,13 +4628,13 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                     // Name group inline edit box above selected group (or all groups in Customize mode).
                     let box_rc = RECT { left: l, top: rect.top - sc(2), right: (l + cap.w.min(sc(267))).min(w), bottom: rect.bottom };
                     paint_name_group_box(dc, f, box_rc, gi, "", accent(), scale);
-                    push_clipped(&mut v, box_rc, screen_rc, Act::Model(M_GROUP + gi as u16));
+                    push_clipped(&mut v, box_rc, hit_clip, Act::Model(M_GROUP + gi as u16));
                     continue;
                 }
                 let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
                 SelectObject(dc, f.get(16, 300, false));
                 group_caption(dc, cx, f.get(16, 300, false), rect, gi, &cap.title, &default, dim);
-                push_clipped(&mut v, rect, screen_rc, Act::Model(M_GROUP + gi as u16));
+                push_clipped(&mut v, rect, hit_clip, Act::Model(M_GROUP + gi as u16));
             } else {
                 SelectObject(dc, f.get(16, 300, false));
                 text(dc, &cap.title, rect, dim, DT_LEFT);
@@ -4521,22 +4652,22 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             if hl + hint_w > 0 && hl < w {
                 SelectObject(dc, f.get(16, 300, false));
                 SetTextColor(dc, dim);
-                let mut r = RECT { left: hl, top: ty, right: hl + hint_w, bottom: ty + 3 * step };
+                let mut r = RECT { left: hl, top: ty + voff, right: hl + hint_w, bottom: ty + 3 * step + voff };
                 let wh = wide(hint);
                 DrawTextW(dc, wh.as_ptr(), -1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
             }
         }
         for (k, p) in lay.placed.iter().enumerate() {
-            let rc = RECT { left: p.x - scroll, top: p.y, right: p.x - scroll + p.w, bottom: p.y + p.h };
+            let rc = RECT { left: p.x - scroll, top: p.y + voff, right: p.x - scroll + p.w, bottom: p.y + p.h + voff };
             if is_launch_action(p.a) {
                 continue; // paint_item_launch retains and transforms this tile above the fading surroundings
             }
-            if cx.focus == k {
+            if cx.focus == k && voff == 0 {
                 keep_in_view(cx, k, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
             }
             if rc.right > 0 && rc.left < w {
                 if p.list == LIST_DESKTOP {
-                    push_clipped(&mut v, rc, screen_rc, Act::Desktop);
+                    push_clipped(&mut v, rc, hit_clip, Act::Desktop);
                     if in_dirty(&rc) {
                         let desktop_lifted = lifted().is_some() && super::pin_index(super::start::DESKTOP_PIN_PATH) == lifted();
                         if desktop_lifted {
@@ -4552,7 +4683,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                     continue;
                 }
                 if let Some(app) = d.item(p.list, p.i) {
-                    push_clipped(&mut v, rc, screen_rc, p.a);
+                    push_clipped(&mut v, rc, hit_clip, p.a);
                     if in_dirty(&rc) {
                         if lifted() == Some(p.i) && p.list == LIST_PINNED {
                             lift_slot(dc, rc);
@@ -4567,6 +4698,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 }
             }
         }
+        RestoreDC(dc, body_clip);
         focus.extend_from_slice(&lay.focus);
         lift_draw(dc, cx, f, d, step, gap);
         lift_scroll(0);

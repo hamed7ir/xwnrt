@@ -3325,8 +3325,9 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             ScreenToClient(hw, &mut pt);
-            start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y);
-            InvalidateRect(hw, null(), 0);
+            if start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y) {
+                InvalidateRect(hw, null(), 0);
+            }
             return 0;
         }
         WM_KEYDOWN => {
@@ -3583,10 +3584,13 @@ unsafe fn start_pointer_release_dispatch(hw: HWND, x: i32, y: i32, id: u32) {
             start_context(hw, a, x, y);
         }
         Some(start::Released::BarHoldDone) => {}
-        None => { start81::outside_tap_if_win81(); }
+        None => { if !start::item_launching() { start81::outside_tap_if_win81(); } }
     }
     if FLY.get().is_some() {
-        InvalidateRect(hw, null(), 0);
+        match start::active_motion_dirty() {
+            Some(r) => { InvalidateRect(hw, &r, 0); }
+            None => { InvalidateRect(hw, null(), 0); }
+        }
     }
 }
 
@@ -3768,9 +3772,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             match touch_pointer_step(msg, START_TOUCH_ID.get(), id, cancelled) {
                 TouchStep::Press => start_pointer_press(hw, pt.x, pt.y, id, pi.pointerFlags),
                 TouchStep::Drag => {
-                    if start::pressing() && start::drag(pt.x, pt.y) {
-                        start_fit(hw);
-                        invalidate_drag(hw);
+                    if start::pressing() {
+                        let moved = start::drag(pt.x, pt.y);
+                        if moved || start::vswiping() {
+                            if !start::vswiping() {
+                                start_fit(hw);
+                            }
+                            invalidate_drag(hw);
+                        }
                     }
                 }
                 TouchStep::Release => start_pointer_release_dispatch(hw, pt.x, pt.y, id),
@@ -4084,8 +4093,8 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                     let mut pt = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut pt);
                     ScreenToClient(hw, &mut pt);
-                    start::wheel_at((wp >> 16) as i16 as i32, false, pt.x, pt.y);
-                    true
+                    // Repaint only when the wheel actually moved a glide or switched view (not on locked/accumulating ticks).
+                    start::wheel_at((wp >> 16) as i16 as i32, false, pt.x, pt.y)
                 }
                 _ => false, // wheel over a flyout with no wheel target must not repaint the whole panel
             };
@@ -4097,8 +4106,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             let mut pt = POINT { x: 0, y: 0 };
             GetCursorPos(&mut pt);
             ScreenToClient(hw, &mut pt);
-            start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y);
-            InvalidateRect(hw, null(), 0);
+            if start::wheel_at((wp >> 16) as i16 as i32, true, pt.x, pt.y) {
+                InvalidateRect(hw, null(), 0);
+            }
         }
         WM_KEYDOWN if k == Kind::Start => {
             // winrust-rt: arrows, Home and End move the focus through the model's entries (start.rs)

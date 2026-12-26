@@ -38,6 +38,11 @@ pub(super) mod tiledata;
 use tiledata as td;
 
 const TURN_MS: u64 = 350; // the slide of a turn
+
+/// True during the short slide of a live-tile wave turn (timer 2 then repaints fully rather than partial hover rects).
+pub(super) fn turning_now() -> bool {
+    TURN_T0.get() != 0 && unsafe { now_ms() }.saturating_sub(TURN_T0.get()) < TURN_MS
+}
 const WAVES: usize = 3; // wave w turns every 6 + w seconds
 
 // ---------------------------------------------------------------- what was read
