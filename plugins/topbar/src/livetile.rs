@@ -41,6 +41,9 @@ const TURN_MS: u64 = 350; // the slide of a turn
 
 /// True during the short slide of a live-tile wave turn (timer 2 then repaints fully rather than partial hover rects).
 pub(super) fn turning_now() -> bool {
+    if super::start::scroll_motion_active() {
+        return false; // live faces hold still during finger pan / fling / wheel glide (Home keeps pixel reuse)
+    }
     TURN_T0.get() != 0 && unsafe { now_ms() }.saturating_sub(TURN_T0.get()) < TURN_MS
 }
 const WAVES: usize = 3; // wave w turns every 6 + w seconds
@@ -360,10 +363,13 @@ pub(super) fn tick() -> bool {
         ch = true;
     }
     let mask = MASK.get();
+    let paused = super::start::scroll_motion_active();
     for w in 0..WAVES {
         if mask >> w & 1 == 1 && turn_state(w, t).1 {
-            TURN_T0.set(unsafe { now_ms() });
-            ch = true;
+            if !paused {
+                TURN_T0.set(unsafe { now_ms() });
+                ch = true;
+            }
             break;
         }
     }
@@ -820,7 +826,7 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
     OVER.set(false);
     let ipx = ((16.0 * k).round() as i32).max(sc(16));
     let pad = ((10.0 * k).round() as i32).max(sc(5));
-    let moving = prog < 1.0 && n > 1;
+    let moving = prog < 1.0 && n > 1 && !super::start::scroll_motion_active();
     let image = faces[cur].image.is_some() || (moving && faces[(cur + n - 1) % n].image.is_some());
     let saved = SaveDC(dc);
     if moving || image {

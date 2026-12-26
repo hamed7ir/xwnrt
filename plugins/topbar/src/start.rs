@@ -407,6 +407,10 @@ pub(super) unsafe fn model_act(n: u16) -> bool {
     }
 }
 
+thread_local! {
+    static LIVE_TICK_DEFERRED: Cell<bool> = const { Cell::new(false) }; // live tile news arrived during scroll motion
+}
+
 /// Once a second while Start is open (fly's timer 1): true = paint it again. The app list arrived, the pins or the status
 /// line changed, a live tile turns. Hover, keys and clicks paint by themselves, icons still loading keep the frame timer
 /// going (BUSY); nothing else needs a full repaint every second (the 8.1 screen is the whole monitor).
@@ -420,7 +424,16 @@ pub(super) fn tick() -> bool {
     let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
     let now = (APPS_GEN.load(Relaxed), pins, note);
     let changed = SEEN.replace(now) != now;
-    let live_changed = tile_model() && super::livetile::tick();
+    let motion = scroll_motion_active();
+    let mut live_changed = tile_model() && super::livetile::tick();
+    if live_changed && motion {
+        // Mid finger pan / fling / wheel glide: don't clear the blit-reuse chain or full-screen invalidate.
+        LIVE_TICK_DEFERRED.set(true);
+        live_changed = false;
+    } else if !motion && LIVE_TICK_DEFERRED.get() {
+        LIVE_TICK_DEFERRED.set(false);
+        live_changed = true;
+    }
     if live_changed || changed {
         super::start81::invalidate_scroll_reuse();
     }
@@ -2434,7 +2447,7 @@ pub(super) fn take_drag_dirty() -> Option<RECT> {
 pub(super) unsafe fn lift_draw(dc: HDC, cx: &Ctx, f: &Fonts, d: &Data, step: i32, gap: i32) {
     let Some(l) = LIFT.get() else { return };
     let is_desktop = d.pinned.get(l.k).copied() == Some(DESKTOP_PIN_IDX);
-    let size = if is_desktop { tile_size("desktop") } else { d.item(LIST_PINNED, l.k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a))) };
+    let size = if is_desktop { tile_size_or("desktop", TileSize::Wide) } else { d.item(LIST_PINNED, l.k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a))) };
     let (cw, ch) = size.cells();
     let (w, h) = (cw * step - gap, ch * step - gap);
     let rc = lift_rect_at(l.x, l.y, l.gx, l.gy, w, h, cx.w, cx.h);

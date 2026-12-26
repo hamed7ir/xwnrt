@@ -355,6 +355,8 @@ thread_local! {
     static APPS_MODE: Cell<bool> = const { Cell::new(false) }; // the last paint showed the Apps view or results (key())
     static SWITCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // the Apps view's short slide-in
     static DESKTOP_BG: Cell<(isize, i32, i32)> = const { Cell::new((0, 0, 0)) }; // bitmap and its actual pixel size when Start opened
+    static DESKTOP_GEN: Cell<u32> = const { Cell::new(0) }; // bumped whenever DESKTOP_BG is replaced (handle reuse safe)
+    static DESKTOP_TILE_BG: Cell<(isize, i32, i32, isize, u32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // pre-scaled (bmp, w, h, src_bmp, gen)
     static DESKTOP_MIGRATED: Cell<bool> = const { Cell::new(false) }; // old file-based hide flag migrated to the pin list
     static SEE_THROUGH: Cell<Option<bool>> = const { Cell::new(None) }; // cached see-through setting
     static SEE_BMP: Cell<(i32, i32, isize, i32, i32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // screen_w, screen_h, bitmap, cap_w, cap_h
@@ -494,6 +496,7 @@ fn drain_desktop_bg() -> bool {
     if let Some((bmp, w, h)) = next {
         if bmp == 0 { return false; }
         let old = DESKTOP_BG.replace((bmp, w, h));
+        DESKTOP_GEN.set(DESKTOP_GEN.get().wrapping_add(1));
         if old.0 != 0 && old.0 != bmp {
             unsafe { DeleteObject(old.0 as _) };
         }
@@ -1371,15 +1374,51 @@ unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
     fill_a(dc, rc, accent(), 220, tile_rad());
     let (bmp, sw, sh) = DESKTOP_BG.get();
     if bmp != 0 && sw > 0 && sh > 0 {
-        let src = CreateCompatibleDC(dc);
-        let old = SelectObject(src, bmp as _);
-        SetStretchBltMode(dc, HALFTONE);
-        SetBrushOrgEx(dc, 0, 0, null_mut());
         let (dw, dh) = ((rc.right - rc.left - 2).max(1), (rc.bottom - rc.top - 2).max(1));
-        let (sx, sy, cw, ch) = cover_crop(sw, sh, dw, dh);
-        StretchBlt(dc, rc.left + 1, rc.top + 1, dw, dh, src, sx, sy, cw, ch, SRCCOPY);
-        SelectObject(src, old);
-        DeleteDC(src);
+        // HALFTONE from 960x540 on every paint (even when only a sliver of the tile is in the exposed scroll strip)
+        // costs tens of ms per frame on Tegra 4. Scale once into a tile-sized cache and blit it 1:1 from then on.
+        let mut c = DESKTOP_TILE_BG.get();
+        if c.0 == 0 || c.3 != bmp || c.1 != dw || c.2 != dh || c.4 != DESKTOP_GEN.get() {
+            let nb = CreateCompatibleBitmap(dc, dw, dh);
+            let src = CreateCompatibleDC(dc);
+            let dst = if !nb.is_null() { CreateCompatibleDC(dc) } else { null_mut() };
+            if !src.is_null() && !dst.is_null() {
+                let old_s = SelectObject(src, bmp as _);
+                let old_d = SelectObject(dst, nb);
+                SetStretchBltMode(dst, HALFTONE);
+                SetBrushOrgEx(dst, 0, 0, null_mut());
+                let (sx, sy, cw, ch) = cover_crop(sw, sh, dw, dh);
+                StretchBlt(dst, 0, 0, dw, dh, src, sx, sy, cw, ch, SRCCOPY);
+                SelectObject(src, old_s);
+                SelectObject(dst, old_d);
+                if c.0 != 0 { DeleteObject(c.0 as _); }
+                c = (nb as isize, dw, dh, bmp, DESKTOP_GEN.get());
+                DESKTOP_TILE_BG.set(c);
+            } else if !nb.is_null() {
+                DeleteObject(nb as _);
+            }
+            if !src.is_null() { DeleteDC(src); }
+            if !dst.is_null() { DeleteDC(dst); }
+        }
+        if c.0 != 0 {
+            let src = CreateCompatibleDC(dc);
+            if !src.is_null() {
+                let old = SelectObject(src, c.0 as _);
+                BitBlt(dc, rc.left + 1, rc.top + 1, dw, dh, src, 0, 0, SRCCOPY);
+                SelectObject(src, old);
+                DeleteDC(src);
+            }
+        } else {
+            // out-of-memory fallback: direct HALFTONE stretch
+            let src = CreateCompatibleDC(dc);
+            let old = SelectObject(src, bmp as _);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            let (sx, sy, cw, ch) = cover_crop(sw, sh, dw, dh);
+            StretchBlt(dc, rc.left + 1, rc.top + 1, dw, dh, src, sx, sy, cw, ch, SRCCOPY);
+            SelectObject(src, old);
+            DeleteDC(src);
+        }
     } else {
         SelectObject(dc, f.glyph);
         text(dc, "\u{E7F4}", rc, WHITE, DT_CENTER);
@@ -3788,7 +3827,8 @@ fn place_group(d: &Data, items: &[(u8, usize, TileSize)], group: usize, rows: i3
     let mut settled = vec![false; items.len()];
     for (k, item) in items.iter().enumerate() {
         let Some(app) = d.item(item.0, item.1) else { continue };
-        let Some((saved_group, col, row)) = tile_position(&Data::path_of(app)) else { continue };
+        let saved = if item.0 == LIST_DESKTOP { tile_position(DESKTOP_PIN_PATH).or_else(|| tile_position("desktop")) } else { tile_position(&Data::path_of(app)) };
+        let Some((saved_group, col, row)) = saved else { continue };
         let (w, h) = item.2.cells();
         if saved_group == group && col >= 0 && col <= 1024 && row >= 0 && row + h <= rows && free(&occupied, col, row, w, h) {
             out[k] = (col, row);
@@ -5164,7 +5204,7 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
     let Some(app) = d.item(LIST_PINNED, k) else { return false };
     let is_desktop = d.pinned.get(k).copied() == Some(DESKTOP_PIN_IDX);
     let path = if is_desktop { DESKTOP_PIN_PATH.to_string() } else { Data::path_of(app) };
-    let (cw, ch) = tile_size(&path).cells();
+    let (cw, ch) = if is_desktop { tile_size_or("desktop", TileSize::Wide) } else { tile_size(&path) }.cells();
     let desktop_k = super::pin_index(DESKTOP_PIN_PATH);
     let pin_k_now = super::pin_index(&path).unwrap_or(k);
     let candidate = HOME.with_borrow(|lay| {
@@ -5187,9 +5227,14 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
         let max_col = (region.w / step + 8).max(target_col + 2).clamp(1, 128).max(0);
         let mut occ = vec![0u32; (max_col + cw).max(1) as usize + 2];
         for placed in &lay.placed {
-            let self_tile = placed.a == Act::Item(LIST_PINNED, k)
-                || (placed.a == Act::Desktop && desktop_k == Some(k))
-                || (placed.a == Act::Item(LIST_PINNED, pin_k_now));
+            let self_tile = if is_desktop {
+                // Home places Desktop with placed.a = Act::Item(LIST_DESKTOP, 0) (p.list == LIST_DESKTOP), never Act::Desktop.
+                placed.list == LIST_DESKTOP || placed.a == Act::Desktop || (desktop_k == Some(k) && placed.a == Act::Item(LIST_PINNED, k))
+            } else {
+                placed.a == Act::Item(LIST_PINNED, k)
+                    || (placed.a == Act::Desktop && desktop_k == Some(k))
+                    || placed.a == Act::Item(LIST_PINNED, pin_k_now)
+            };
             if placed.group != group || self_tile {
                 continue;
             }
