@@ -37,6 +37,27 @@ pub fn force(h: HWND) {
     }
 }
 
+/// Like `force`, but never injects Alt keystrokes and only sets focus when `h` really became foreground. Used while an
+/// on-screen keyboard sits in front: `force`'s SendInput Alt fallback would deliver Alt into the keyboard window.
+pub fn soft(h: HWND) {
+    unsafe {
+        if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+            SetFocus(h);
+            return;
+        }
+        let me = GetCurrentThreadId();
+        let ft = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        let attach = ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
+        SetForegroundWindow(h);
+        if attach {
+            AttachThreadInput(me, ft, 0);
+        }
+        if GetForegroundWindow() == h {
+            SetFocus(h);
+        }
+    }
+}
+
 fn keys(k: &[(u16, bool)]) {
     for &(vk, up) in k {
         let mut i: INPUT = unsafe { std::mem::zeroed() };

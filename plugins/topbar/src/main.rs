@@ -2431,6 +2431,11 @@ pub(crate) fn end_fade_capture() -> Option<RECT> {
 }
 
 /// `hv` for a Start highlight: also records `r` when this element's fade is still moving.
+/// True when no hover highlight is non-zero or fading (so pixels outside a scroll strip cannot change under a shift).
+pub(crate) fn hv_idle() -> bool {
+    HV.with_borrow(|m| m.is_empty())
+}
+
 pub(crate) unsafe fn hv_tracked(key: i32, on: bool, r: RECT) -> f32 {
     HV_MOVING.set(false);
     let t = hv(key, on);

@@ -1470,6 +1470,56 @@ fn inside(rc: RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
+thread_local! {
+    /// True when finger pan/view-swipe moved pixels since the last timer-2 frame (coalesces raw touch report bursts).
+    static TOUCH_FRAME_DIRTY: Cell<bool> = const { Cell::new(false) };
+    static DWM_FLUSH_FN: Cell<Option<unsafe extern "system" fn() -> i32>> = const { Cell::new(None) };
+}
+
+/// True when a finger pan/view-swipe moved pixels since timer 2 last scheduled a touch frame.
+pub(super) fn touch_frame_pending() -> bool {
+    TOUCH_FRAME_DIRTY.get()
+}
+
+/// Clears the finger-motion paint flag when timer 2 schedules a paint for it.
+pub(super) fn clear_touch_frame_dirty() {
+    TOUCH_FRAME_DIRTY.set(false);
+}
+
+/// True while a finger pan, fling/spring-back, wheel glide or view-swipe motion is running (drives DwmFlush vsync lock).
+pub(super) fn scroll_motion_active() -> bool {
+    PRESS.get().is_some_and(|p| p.dragging)
+        || PANS.get().iter().any(Option::is_some)
+        || WHEEL_ACTIVE.get().iter().any(|&b| b)
+        || view_swipe_visual_active()
+}
+
+/// Waits for the next DWM composition frame (`dwmapi.dll!DwmFlush`, dynamically resolved like winmm's timer functions).
+/// Called from timer 2 before invalidating so frame presents lock to the display refresh instead of drifting.
+pub(super) fn dwm_flush() {
+    type FlushFn = unsafe extern "system" fn() -> i32;
+    let f = DWM_FLUSH_FN.with(|c| {
+        if let Some(f) = c.get() {
+            return Some(f);
+        }
+        let found: Option<FlushFn> = unsafe {
+            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
+            let dll: Vec<u16> = "dwmapi.dll".encode_utf16().chain([0]).collect();
+            let h = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
+            if h.is_null() {
+                None
+            } else {
+                GetProcAddress(h, b"DwmFlush\0".as_ptr()).map(|p| std::mem::transmute::<_, FlushFn>(p))
+            }
+        };
+        c.set(found);
+        found
+    });
+    if let Some(f) = f {
+        unsafe { f(); };
+    }
+}
+
 fn set_scroll(id: u8, v: i32) {
     let mut pans = PANS.get();
     pans[id as usize] = None;
@@ -1480,7 +1530,7 @@ fn set_scroll(id: u8, v: i32) {
 }
 
 #[derive(Clone, Copy)]
-struct Pan { from: i32, to: i32, began: u64, dur: f32 }
+struct Pan { from: i32, to: i32, began: u64, dur: f32, v0: f32 } // v0 != 0: velocity-matched fling (px/ms at lift)
 
 /// Pure cubic ease-out scroll pan offset at `elapsed_ms` within `dur_ms` (>= 1 ms); settles exactly on `to`.
 fn pan_offset_at(from: i32, to: i32, elapsed_ms: u64, dur_ms: f32) -> i32 {
@@ -1490,7 +1540,11 @@ fn pan_offset_at(from: i32, to: i32, elapsed_ms: u64, dur_ms: f32) -> i32 {
 
 impl Pan {
     fn offset(self, now: u64) -> i32 {
-        pan_offset_at(self.from, self.to, now.saturating_sub(self.began), self.dur)
+        if self.v0 != 0.0 {
+            winrust_common::scroll::fling_offset_at(self.from, self.to, now.saturating_sub(self.began), self.dur, self.v0)
+        } else {
+            pan_offset_at(self.from, self.to, now.saturating_sub(self.began), self.dur)
+        }
     }
 }
 
@@ -1501,7 +1555,7 @@ mod pan_tests {
     #[test]
     fn elapsed_time_scrolls_in_either_direction_and_settles() {
         for (from, to) in [(0, 160), (220, 50)] {
-            let pan = Pan { from, to, began: 100, dur: 150.0 };
+            let pan = Pan { from, to, began: 100, dur: 150.0, v0: 0.0 };
             assert_eq!(pan.offset(100), from);
             let next = pan.offset(116);
             assert!(next > from.min(to) && next < from.max(to));
@@ -1641,6 +1695,7 @@ pub(super) fn end() {
     set_1ms_timer(false);
     VSWIPE_OFF.set(0);
     VSWIPE_ANIM.set(None);
+    TOUCH_FRAME_DIRTY.set(false);
     ICON_WINDOW.store(0, Relaxed);
     start_profile::flush(true);
     close_alphabet();
@@ -2254,6 +2309,25 @@ pub(super) fn take_fade_dirty_for_timer() -> Option<RECT> {
     merge_opt_rect(active_motion_dirty(), fade)
 }
 
+/// Dirty rect for a timer-driven finger-drag frame: union of the scrolling areas, drag rect and fade rects (never
+/// full-screen while a finger is merely touching a scroll area). Consumes `DRAG_DIRTY` and `FADE_DIRTY` so neither goes stale.
+pub(super) fn touch_motion_dirty() -> Option<RECT> {
+    let u = merge_opt_rect(merge_opt_rect(areas_union_rect(), DRAG_DIRTY.take()), FADE_DIRTY.take());
+    u.map(|mut r| {
+        let (cw, ch) = CLIENT.get();
+        r.left = r.left.max(0);
+        r.top = r.top.max(0);
+        r.right = r.right.min(cw);
+        r.bottom = r.bottom.min(ch);
+        r
+    }).filter(rect_nonempty)
+}
+
+/// True while some visible icon still lacks its cached bitmap (`MORE` from the previous paint).
+pub(super) fn icons_pending() -> bool {
+    MORE.get()
+}
+
 pub(super) fn hit(x: i32, y: i32) -> Option<(RECT, Act)> {
     RECTS.with_borrow(|r| r.iter().rev().find(|(rc, _)| inside(*rc, x, y)).copied())
 }
@@ -2373,6 +2447,7 @@ pub(super) fn press(x: i32, y: i32, touch: bool) {
     }
     VSWIPE_OFF.set(0);
     VSWIPE_ANIM.set(None);
+    TOUCH_FRAME_DIRTY.set(false);
     PANS.set([None; AREAS_MAX as usize]);
     WHEEL_ACTIVE.set([false; AREAS_MAX as usize]); // pointer drag takes over cleanly from the current visual scroll
     // The topmost area wins: the 8.1 pane's own vertical area lies over the Start screen's sideways one.
@@ -2623,7 +2698,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
                 p.vsample = (now, y, if dt <= 100 { vy * 0.3 + mv * 0.7 } else { mv });
             }
             PRESS.set(Some(p));
-            BUSY.set(true);
+            TOUCH_FRAME_DIRTY.set(true);
         }
         let arc = AREAS.with_borrow(|v| v.iter().find(|a| a.id == p.area).or_else(|| v.first()).map(|a| a.rc));
         DRAG_DIRTY.set(arc);
@@ -2674,6 +2749,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     PRESS.set(Some(p));
     if offset != before {
         set_scroll(p.area, offset);
+        TOUCH_FRAME_DIRTY.set(true); // timer 2 renders at most one frame per vsync with the latest offset
         DRAG_DIRTY.set(Some(a.rc)); // repaint only the scrolling strip, not the whole 1280x720 screen
     }
     offset != before
@@ -2713,14 +2789,14 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
             change_view(v); // set_view resets VSWIPE_OFF to 0; restore the settle start below
             if from_off != 0 && !i18n::style::reduce_motion() {
                 VSWIPE_OFF.set(from_off);
-                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 210.0 }));
+                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 210.0, v0: 0.0 }));
                 BUSY.set(true);
             }
         } else if from_off != 0 {
             if i18n::style::reduce_motion() {
                 VSWIPE_OFF.set(0);
             } else {
-                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 190.0 }));
+                VSWIPE_ANIM.set(Some(Pan { from: from_off, to: 0, began: now, dur: 190.0, v0: 0.0 }));
                 BUSY.set(true);
             }
         }
@@ -2765,13 +2841,20 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
                 let id = area.id as usize;
                 let from = SCROLLS.get()[id];
                 let max_s = area.max.max(0);
+                let mut v0 = 0.0f32;
                 let next = if from < 0 || from > max_s {
                     // Overscroll rubber-band always springs back into bounds (instant under reduced motion).
                     Some((from.clamp(0, max_s), 230u32))
                 } else if !i18n::style::reduce_motion() {
-                    winrust_common::scroll::fling_destination(
-                        from, p.sample.2, now.saturating_sub(p.sample.0), 0, max_s, sc(1100) as f32, sc(6) as f32,
-                    )
+                    let age = now.saturating_sub(p.sample.0);
+                    let decay = (1.0 - age as f32 / 170.0).max(0.0);
+                    let dest = winrust_common::scroll::fling_destination(
+                        from, p.sample.2, age, 0, max_s, sc(1100) as f32, sc(6) as f32,
+                    );
+                    if dest.is_some() {
+                        v0 = p.sample.2 * decay;
+                    }
+                    dest
                 } else {
                     None
                 };
@@ -2781,8 +2864,11 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
                             set_scroll(area.id, to);
                             BUSY.set(true);
                         } else {
+                            if (to - from) as f32 * v0 <= 0.0 {
+                                v0 = 0.0;
+                            }
                             let mut pans = PANS.get();
-                            pans[id] = Some(Pan { from, to, began: now, dur: dur as f32 });
+                            pans[id] = Some(Pan { from, to, began: now, dur: dur as f32, v0 });
                             PANS.set(pans);
                             let mut wa = WHEEL_ACTIVE.get();
                             wa[id] = false;

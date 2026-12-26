@@ -1465,6 +1465,18 @@ pub fn close() {
         kill_ghost();
         GHOST.set((h, now_ms(), FIN.get()));
         GFADE.set(PFADE.get());
+        if !i18n::glass::is_per_pixel(h) {
+            // Fullscreen 8.1 Start drops WS_EX_LAYERED once its open fade completes (normal DWM window redirection
+            // instead of layered-surface copies during scrolling); restore it so the ghost fade-out works.
+            use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, SWP_FRAMECHANGED};
+            let ex = GetWindowLongW(h, GWL_EXSTYLE);
+            let lb = WS_EX_LAYERED as i32;
+            if ex & lb == 0 {
+                SetWindowLongW(h, GWL_EXSTYLE, ex | lb);
+                SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
+            }
+        }
         KillTimer(h, 1);
         KillTimer(h, 2);
         KillTimer(h, 9); // winrust-rt: a keyboard that was still being looked at
@@ -1521,6 +1533,19 @@ unsafe fn anim_step(hw: HWND) {
         SetWindowPos(hw, null_mut(), x + off_x(), y + ((1.0 - p) * up as f32) as i32, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if t >= 1.0 {
             KillTimer(hw, 3);
+            if FLY.get() == Some(Kind::Start) && start::fullscreen() && !i18n::glass::is_per_pixel(hw) {
+                // Opaque fullscreen Start should present as a normal DWM-composed window, not via a layered LWA_ALPHA
+                // surface (GDI BitBlt into an LWA_ALPHA layered window re-copies its layered bitmap and tears/judder).
+                use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED, SWP_FRAMECHANGED};
+                SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+                let ex = GetWindowLongW(hw, GWL_EXSTYLE);
+                let lb = WS_EX_LAYERED as i32;
+                if ex & lb != 0 {
+                    SetWindowLongW(hw, GWL_EXSTYLE, ex & !lb);
+                    SetWindowPos(hw, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                    InvalidateRect(hw, null(), 0);
+                }
+            }
         }
     } else {
         KillTimer(hw, 3);
@@ -3001,9 +3026,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
     drop(canvas); // (the memory DC without per-pixel glass is kept in MEM for the next paint)
     if present.is_some() { GdiFlush(); }
     drop(present);
-    if BUSY.get() {
-        // next animation frame (winrust-rt: short full-screen transitions use the same 60 Hz cadence as the other panels)
-        SetTimer(hw, 2, 16, None);
+    if BUSY.get() || start::touch_frame_pending() {
+        // next animation frame; while scrolling use 10 ms (shorter than a 16.7 ms refresh) + DwmFlush to lock to vsync
+        let period = if start::scroll_motion_active() { 10 } else { 16 };
+        SetTimer(hw, 2, period, None);
     } else {
         KillTimer(hw, 2);
     }
@@ -3227,8 +3253,9 @@ unsafe fn sd_paint(hw: HWND) {
     let out = if cache_ready { ps.rcPaint } else { cr };
     BitBlt(wdc, out.left, out.top, out.right - out.left, out.bottom - out.top, mem, out.left, out.top, SRCCOPY);
     EndPaint(hw, &ps);
-    if BUSY.get() {
-        SetTimer(hw, 2, 16, None);
+    if BUSY.get() || start::touch_frame_pending() {
+        let period = if start::scroll_motion_active() { 10 } else { 16 };
+        SetTimer(hw, 2, period, None);
     } else {
         KillTimer(hw, 2);
     }
@@ -3266,7 +3293,10 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 TouchStep::Drag => {
                     if start::pressing() {
                         let moved = start::drag(pt.x, pt.y);
-                        if moved || start::vswiping() { invalidate_drag(hw); }
+                        if moved || start::vswiping() {
+                            // Do not InvalidateRect per raw WM_POINTERUPDATE: timer 2 paints once per vsync.
+                            SetTimer(hw, 2, 10, None);
+                        }
                     }
                 }
                 TouchStep::Release => {
@@ -3305,7 +3335,25 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         WM_TIMER if wp == 2 => {
             // Unlike the popup Start, the Start desktop never closes after a tile's launch animation.
             start::finish_animated_item();
-            InvalidateRect(hw, null(), 0);
+            let touch_moved = start::touch_frame_pending();
+            if start::scroll_motion_active() || touch_moved {
+                start::dwm_flush(); // lock frame cadence to DWM vsync
+            }
+            if touch_moved {
+                match start::touch_motion_dirty() {
+                    Some(r) => { InvalidateRect(hw, &r, 0); }
+                    None => { InvalidateRect(hw, null(), 0); }
+                }
+                start::clear_touch_frame_dirty();
+            } else if BUSY.get() {
+                if let Some(r) = start::take_fade_dirty_for_timer() {
+                    InvalidateRect(hw, &r, 0);
+                } else {
+                    InvalidateRect(hw, null(), 0);
+                }
+            } else {
+                KillTimer(hw, 2);
+            }
             return 0;
         }
         WM_TIMER => {
@@ -3732,7 +3780,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 Refocus::Settled => {}
                 Refocus::Again => {
                     if keyboard && !busy {
-                        winrust_common::fg::force(hw); // the keyboard has settled in front: the panel takes the keys back
+                        winrust_common::fg::soft(hw); // no Alt injection into the keyboard window
                     }
                     KBTRIES.set(KBTRIES.get() + 1);
                     SetTimer(hw, 9, REFOCUS_MS, None);
@@ -3785,7 +3833,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                             if !start::vswiping() {
                                 start_fit(hw);
                             }
-                            invalidate_drag(hw);
+                            SetTimer(hw, 2, 10, None); // timer 2 renders the latest finger offset once per vsync
                         }
                     }
                 }
@@ -3835,10 +3883,25 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
                 return 0;
             }
             if k == Kind::Start {
-                if let Some(r) = start::take_fade_dirty_for_timer() {
-                    InvalidateRect(hw, &r, 0);
+                let touch_moved = start::touch_frame_pending();
+                if start::scroll_motion_active() || touch_moved {
+                    start::dwm_flush(); // lock frame cadence to DWM vsync
+                }
+                if touch_moved {
+                    if let Some(r) = start::touch_motion_dirty() {
+                        InvalidateRect(hw, &r, 0);
+                    } else {
+                        InvalidateRect(hw, null(), 0);
+                    }
+                    start::clear_touch_frame_dirty();
+                } else if BUSY.get() {
+                    if let Some(r) = start::take_fade_dirty_for_timer() {
+                        InvalidateRect(hw, &r, 0);
+                    } else {
+                        InvalidateRect(hw, null(), 0);
+                    }
                 } else {
-                    InvalidateRect(hw, null(), 0);
+                    KillTimer(hw, 2);
                 }
             } else {
                 InvalidateRect(hw, null(), 0);

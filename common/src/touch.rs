@@ -140,9 +140,9 @@ pub fn is_keyboard_window(h: HWND) -> bool {
     if pid == SPAWNED.load(Relaxed) {
         return true; // the one this process started
     }
-    // the keyboard's own processes: TabTip (which also brokers the keyboard on Windows 11), the classic osk, and the
-    // XAML host that draws it on Windows 11 (where TabTip's own window may never show)
-    if crate::proc::exe_name(pid).is_some_and(|n| ["tabtip.exe", "osk.exe", "textinputhost.exe"].iter().any(|k| n.eq_ignore_ascii_case(k))) {
+    // the keyboard's own processes: TabTip (which also brokers the keyboard on Windows 11), the classic osk, the
+    // Windows 10 RS2 touch keyboard app (inputapp.exe, build 15035 era), and the XAML host of later Windows builds
+    if crate::proc::exe_name(pid).is_some_and(|n| ["tabtip.exe", "osk.exe", "inputapp.exe", "textinputhost.exe"].iter().any(|k| n.eq_ignore_ascii_case(k))) {
         return true;
     }
     // every window of the process that owns the keyboard's main window is the keyboard's

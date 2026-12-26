@@ -189,7 +189,24 @@ thread_local! {
     static SORT_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     /// Cached Apps-view blurred backdrop: (w, h, accent, bg color, HBITMAP as isize; -1 = creation failed, use solid).
     static APPS_BG: Cell<(i32, i32, u32, u32, isize)> = const { Cell::new((0, 0, 0, 0, 0)) };
-static APPS_KEY: Cell<(u32, u32, bool, bool)> = const { Cell::new((u32::MAX, u32::MAX, false, false)) };
+    static APPS_KEY: Cell<(u32, u32, bool, bool)> = const { Cell::new((u32::MAX, u32::MAX, false, false)) };
+    /// Last Apps-view frame's scroll/layout identity for blit-scroll reuse of `MEM`'s body pixels.
+    static APPS_SHIFT: Cell<Option<AppsShiftPrev>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct AppsShiftPrev {
+    key: (u8, usize, i32, u64, u32),
+    scroll: i32,
+    geo: (i32, i32, i32, i32), // body_box (l, t, r, b) that is valid in the back buffer
+    colw: i32,
+    rowh: i32,
+    lm: i32,
+    focus: usize,
+    over: Option<Act>,
+    bg_h: isize, // cached Apps background HBITMAP handle
+    bg_key: (i32, i32, u32, u32, (u32, u32, bool, bool)),
+    full: bool,  // true only after a plain-chrome Apps paint left the whole body_box valid in MEM
 }
 
 macro_rules! t8 {
@@ -3297,10 +3314,9 @@ mod kit85_bg_cache_tests {
     }
 }
 
-/// Apps view backdrop: ONE BitBlt per paint, cached for BOTH blur on and blur off (never a bare solid fill when a
-/// backdrop/pattern exists). Built offscreen into a fresh bitmap and atomically swapped, so Apps never flashes solid
-/// while rebuilding and keeps the previous cached backdrop on any rebuild failure.
-unsafe fn paint_apps_background(dc: HDC, cx: &Ctx, bgc: u32) {
+/// Ensures the cached Apps background bitmap matches the current personalization/accent/blur and returns its handle
+/// (0 when no bitmap could be created; caller falls back to direct drawing). Built offscreen and atomically swapped.
+unsafe fn apps_bg_bitmap(dc: HDC, cx: &Ctx, bgc: u32) -> isize {
     let p = PERSON.get();
     let blur = win81_blur_on();
     let art = !p.desktop && imported_id(p.pattern).is_some();
@@ -3335,19 +3351,24 @@ unsafe fn paint_apps_background(dc: HDC, cx: &Ctx, bgc: u32) {
             }
         }
     }
-    let now_cur = APPS_BG.get();
-    if now_cur.4 > 0 {
+    APPS_BG.get().4
+}
+
+/// Blits the cached Apps background into `dst` (full screen rect for normal paints, exposed strip only for scroll-shift
+/// frames). `dc` already carries the paint's clip region so only dirty pixels are written.
+unsafe fn paint_apps_bg_rect(dc: HDC, cx: &Ctx, bgc: u32, dst: RECT, handle: isize) {
+    if handle > 0 {
         let src = CreateCompatibleDC(dc);
         if !src.is_null() {
-            let old = SelectObject(src, now_cur.4 as _);
-            BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
+            let old = SelectObject(src, handle as _);
+            BitBlt(dc, dst.left, dst.top, dst.right - dst.left, dst.bottom - dst.top, src, dst.left, dst.top, SRCCOPY);
             SelectObject(src, old);
             DeleteDC(src);
         }
     } else {
-        // Last-resort direct draw (only before the first bitmap could be allocated): pattern backdrop + tint, not bare solid.
+        let full = RECT { left: 0, top: 0, right: cx.w, bottom: cx.h };
         background(dc, cx, bgc);
-        fill_a(dc, full, dark, veil, 0);
+        fill_a(dc, full, apps_bg_color(accent()), apps_veil_alpha(!PERSON.get().desktop && imported_id(PERSON.get().pattern).is_some(), win81_blur_on()), 0);
     }
 }
 
@@ -4369,6 +4390,14 @@ unsafe fn paint_appbar_overlay(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, v: &mut
     v.push((g.cust_cell, Act::Model(M_AB_CUSTOMIZE)));
 }
 
+fn rect_covers(o: &RECT, i: &RECT) -> bool {
+    o.left <= i.left && o.top <= i.top && o.right >= i.right && o.bottom >= i.bottom
+}
+
+fn rc_overlaps(a: &RECT, b: &RECT) -> bool {
+    a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
+}
+
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
     let _profile = start_profile::span(start_profile::Phase::Win81);
     let (w, h) = (cx.w, cx.h);
@@ -4385,6 +4414,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if item_launching() && launch_backdrop_ready() {
         // Frames 2..N of tile launch: the cached veiled backdrop covers the whole screen, so no Start body/header/footer
         // painting is needed at all. Hit list stays empty so taps mid-launch cannot trigger underlying tiles.
+        APPS_SHIFT.set(None);
         paint_item_launch(dc, cx, f);
         return (Vec::new(), Vec::new(), 4);
     }
@@ -4393,9 +4423,8 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let searching = !d.query.is_empty();
     let apps_view = !searching && cx.view == View::AllApps;
     let apps_mode = searching || apps_view;
-    if apps_mode {
-        paint_apps_background(dc, cx, bgc);
-    } else {
+    if !apps_mode {
+        APPS_SHIFT.set(None);
         background(dc, cx, bgc);
     }
     let mut v: Vec<(RECT, Act)> = Vec::with_capacity(512);
@@ -4448,6 +4477,69 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
         }
         let scroll = scroll_area(0, area, true);
+        // Blit-scroll reuse: when only `scroll` moved since a complete Apps body paint, shift MEM's already-drawn body
+        // horizontally with one BitBlt and redraw only the newly exposed column strip. Hit rects and focus list are still
+        // built identically below; only GDI icon/text/hover draws are skipped outside the exposed strip.
+        let body_box = RECT { left: area.left, top: area.top, right: area.right, bottom: foot_top - sc(2) };
+        let clip_covers_body = rect_covers(&paint_clip, &body_box);
+        let bg_h = apps_bg_bitmap(dc, cx, bgc);
+        let bg_key = (cx.w, cx.h, accent(), bgc, APPS_KEY.get());
+        let plain_chrome = n > 0
+            && !bar_open
+            && !SORT_MENU_OPEN.get()
+            && !alphabet_open()
+            && !personalizing()
+            && !item_launching()
+            && !cx.user
+            && GROUP_BAR.get().is_none()
+            && lifted().is_none()
+            && slide == 0
+            && voff == 0;
+        let mut shift_strip: Option<RECT> = None;
+        let mut shift_blt: Option<(i32, i32, i32)> = None; // (dst_x, src_x, w) at body_box.top..body_box.bottom
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body {
+            if let Some(prev) = APPS_SHIFT.get() {
+                let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
+                if prev.full
+                    && prev.key == key
+                    && prev.geo == geo
+                    && prev.colw == colw
+                    && prev.rowh == rowh
+                    && prev.lm == lm
+                    && prev.focus == cx.focus
+                    && prev.over == cx.over
+                    && prev.bg_h == bg_h
+                    && prev.bg_h > 0
+                    && prev.bg_key == bg_key
+                {
+                    if let Some((s, dst_x, src_x, blt_w)) = winrust_common::scroll::hscroll_shift(geo, prev.scroll, scroll) {
+                        shift_strip = Some(RECT { left: s.0, top: s.1, right: s.2, bottom: s.3 });
+                        shift_blt = Some((dst_x, src_x, blt_w));
+                    }
+                }
+            }
+        }
+        let mut next_full_body = clip_covers_body;
+        if let (Some((dst_x, src_x, blt_w)), Some(strip)) = (shift_blt, shift_strip) {
+            let hgt = body_box.bottom - body_box.top;
+            let sg = crate::paint_g_for(dc);
+            if !sg.is_null() {
+                use windows_sys::Win32::Graphics::GdiPlus::{FlushIntentionFlush, GdipFlush};
+                GdipFlush(sg, FlushIntentionFlush);
+            }
+            GdiFlush();
+            if BitBlt(dc, dst_x, body_box.top, blt_w, hgt, dc, src_x, body_box.top, SRCCOPY) != 0 {
+                GdiFlush();
+                paint_apps_bg_rect(dc, cx, bgc, strip, bg_h);
+            } else {
+                shift_strip = None; // self-BitBlt failed: redraw the whole body into MEM instead
+            }
+        }
+        if shift_strip.is_none() {
+            paint_apps_bg_rect(dc, cx, bgc, screen_rc, bg_h);
+            next_full_body = clip_covers_body;
+        }
+        let draw_clip = shift_strip.unwrap_or(paint_clip);
         let ipx = sc(26); // ~39 physical px icons (spec: 40x40-ish)
         let rc_of = |col: i32, row: i32| {
             let x = lm + col * colw - scroll + slide;
@@ -4474,7 +4566,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             // still uses `rc` with its visual 12px right inset. Device clicks at x=1341 (the old 1332..1350 strip)
             // now activate the row instead of falling through to None.
             push_clipped(&mut v, apps_row_hit_rect(rc), hit_clip, a);
-            if !in_dirty(&rc) {
+            if shift_strip.is_some() {
+                if !rc_overlaps(&draw_clip, &rc) { continue; }
+            } else if !in_dirty(&rc) {
                 continue; // outside dirty clip: keep hit rect above, skip GDI+ hover / icon / text drawing
             }
             let key = selection_key_of(d, a);
@@ -4514,7 +4608,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 if rect.right <= 0 || rect.left >= w { continue; }
                 let action = Act::Model(A_HEAD + index as u16);
                 push_clipped(&mut v, rect, hit_clip, action);
-                if !in_dirty(&rect) { continue; }
+                if shift_strip.is_some() {
+                    if !rc_overlaps(&draw_clip, &rect) { continue; }
+                } else if !in_dirty(&rect) { continue; }
                 lit(dc, cx, action, HK + 200 + index as i32, rect, 0);
                 SelectObject(dc, f.get(20, 300, false));
                 text(dc, &letter.to_string(), RECT { left: rect.left + sc(6), ..rect }, pastel_accent(accent()), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -4528,6 +4624,19 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         scroll_content(0, content_w);
         focus.extend_from_slice(&lay.focus);
         LAY.set(lay);
+        APPS_SHIFT.set(Some(AppsShiftPrev {
+            key,
+            scroll,
+            geo: (body_box.left, body_box.top, body_box.right, body_box.bottom),
+            colw,
+            rowh,
+            lm,
+            focus: cx.focus,
+            over: cx.over,
+            bg_h,
+            bg_key,
+            full: next_full_body && plain_chrome && !icons_pending() && super::hv_idle(),
+        }));
         if searching {
             let (y0, y1) = (sc(HEAD + 2), sc(HEAD + 2 + BTN));
             SelectObject(dc, f.get(16, 300, false));
@@ -4981,6 +5090,7 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
 pub(super) fn begin() {
+    APPS_SHIFT.set(None);
     clear_selection();
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG and PATTERN_BG bitmaps across opens: keys (size, accent, bg, pattern, blur, DLL_GEN) decide
@@ -5019,6 +5129,7 @@ pub(super) fn begin() {
 
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
 pub(super) fn end() {
+    APPS_SHIFT.set(None);
     clear_selection();
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG across closes too (freed on next atomic swap when its key changes).

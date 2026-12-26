@@ -920,7 +920,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 }
                 Refocus::Again => {
                     if keyboard && !busy {
-                        winrust_common::fg::force(wnd); // the keyboard has settled in front: the caret comes back to the box
+                        winrust_common::fg::soft(wnd); // no Alt injection into the keyboard window; only refocus if it lands
                         SetFocus(edit);
                     }
                     with(|s| s.refocus += 1);

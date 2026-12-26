@@ -333,6 +333,13 @@ pub(crate) unsafe fn dismiss_outside(target: HWND) {
     if open_mask == 0 {
         return;
     }
+    // Tapping a key on the on-screen keyboard is never an outside tap. Raw touch INPUTSINK and the WH_MOUSE_LL hook
+    // both land here with TabTip/InputApp's HWND (outside the pane rect): closing Search on finger-down hid the
+    // pane's edit control and dismissed the keyboard on the very first typed key.
+    if winrust_common::touch::is_keyboard_window(target) || winrust_common::touch::is_keyboard_window(GetAncestor(target, GA_ROOT)) {
+        winrust_common::trace::log("switcher", "outside dismiss ignored: on-screen keyboard window");
+        return;
+    }
     let mut inside_mask = 0u32;
     let mut w = target;
     while !w.is_null() {
