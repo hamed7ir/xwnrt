@@ -191,11 +191,8 @@ const WM_APP_APPS: u32 = WM_APP + 21;
 const START_FOOT: i32 = 112;
 const GRID_COLS: usize = 6;
 const GRID_H: i32 = 82;
-
-
 const GROUP: &str = "group:";
 static OPEN_GROUP: Mutex<String> = Mutex::new(String::new());
-
 const EN_CHARS: [char; 33] = [
     'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '`',
 ];
@@ -299,5 +296,4 @@ pub(super) unsafe fn project() {
     let _ = std::process::Command::new("DisplaySwitch.exe").spawn();
 }
 
-#[allow(unused_imports)] pub(crate) mod xcharm;
-pub(crate) use xcharm::*;
+#[allow(unused_imports)] pub(crate) mod xcharm; pub(crate) use xcharm::*;

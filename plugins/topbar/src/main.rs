@@ -29,6 +29,7 @@ mod charms_host; // charms <-> bar adapter
 mod wheelrouter; // wheel routing to open Start/charms panes
 mod xbridge; // root bridges for charms
 mod xstart; // our fork Start family (Win8.1/10/11/7 tiles + live tiles), ported onto 0.9.0
+mod port_opts; // side effects and sync of the opt-in ported feature switches
 mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod rec; // screen recording into an MP4 file

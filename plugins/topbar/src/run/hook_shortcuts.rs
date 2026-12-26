@@ -1,11 +1,9 @@
 //! Shortcut dispatch for the low-level keyboard hook (tiling, snipping, desktops, shell, and window management).
-
 use super::*;
 use super::desktops::switch_desktop;
 use super::hook::held_mods;
 use super::hook_match::{ShellHook, ctrl_esc_start, first_press, match_shell_hook, match_window_mgmt_hook, matches_bar_toggle, matches_emoji_hook, matches_win_q_fallback, owns_shell_hook};
 use super::synth::{queue_mask, suppress_start};
-
 pub(super) unsafe fn handle_shortcuts(k: &KBDLLHOOKSTRUCT, down0: bool) -> bool {
     // Win+Shift+S is our own region clipper (also under Explorer); without explorer nobody opens the screen
     // capture either: PrtSc (when Windows is set to snip with it; otherwise it copies the screen by itself) does it here
@@ -255,12 +253,9 @@ pub(super) unsafe fn handle_shortcuts(k: &KBDLLHOOKSTRUCT, down0: bool) -> bool 
         }
         return true;
     }
-    // Win+C: our Windows 8.1 Charms bar
-    if cur == sc::MOD_WIN && k.vkCode == b'C' as u32 && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
-        if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
-            eat_win();
-            PostMessageW(BAR.load(Relaxed) as HWND, windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46, 0, 0);
-        }
+    // Win+C: the Windows 8.1 Charms bar (only while its switch is on; otherwise Windows' own Win+C runs)
+    if crate::opt(crate::Opt::CharmsBar) != 0 && cur == sc::MOD_WIN && k.vkCode == b'C' as u32 && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+        if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode { eat_win(); PostMessageW(BAR.load(Relaxed) as HWND, windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46, 0, 0); }
         return true;
     }
     // Show or hide the taskbar (unbound by default, configurable in Shortcuts, #2950)
@@ -286,13 +281,11 @@ pub(super) unsafe fn handle_shortcuts(k: &KBDLLHOOKSTRUCT, down0: bool) -> bool 
     }
     false
 }
-
 // Leave Explorer's bindings and any explicit global remap alone.
 fn panel_key(table: &sc::Table, mods: u32, vk: u32, explorer: bool) -> bool {
     !explorer && mods == sc::MOD_WIN && matches!(vk, 0x41 | 0x4E | 0x50)
         && !sc::ALL.iter().any(|a| a.global() && table[*a as usize].matches(mods, vk))
 }
-
 #[test]
 fn panel_keys_yield_to_explorer_and_remaps() {
     let mut table = sc::ALL.map(|a| a.default());

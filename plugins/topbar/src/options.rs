@@ -41,7 +41,6 @@ pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] 
         let raw = OPTS.map(|(_, f)| read_opt_file(f));
         let mut vals = raw.map(|v| v.unwrap_or(0));
         if raw[Opt::TileNames as usize].is_none() { vals[Opt::TileNames as usize] = 1; } // tile names shown by default
-        if raw[Opt::SearchCharm as usize].is_none() { vals[Opt::SearchCharm as usize] = 1; } // search button opens Search charm by default
         vals[Opt::IslandRest as usize] = resolve_island_rest(
             raw[Opt::IslandRest as usize],
             raw[Opt::IslandSlim as usize],

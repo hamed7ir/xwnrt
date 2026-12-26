@@ -11,7 +11,7 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
     charms::init(
         hi,
         charms::Host {
-            start: || crate::xstart::host::toggle(),
+            start: || if crate::opt(crate::Opt::TileStart) != 0 { crate::xstart::host::toggle(); } else { fly::toggle(fly::Kind::Start) },
             snip: share_menu,
             devices: devices_menu,
             settings: settings_charm,
@@ -30,6 +30,7 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
             notes_clear: notif::clear,
         },
     );
+    crate::port_opts::sync_glass_charms();
 }
 
 unsafe fn bring_window(w: HWND) {

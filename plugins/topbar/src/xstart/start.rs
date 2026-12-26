@@ -3603,7 +3603,7 @@ pub(super) unsafe fn group_pick_card(dc: HDC, cx: &Ctx, f: &Fonts) -> Vec<(RECT,
 /// Context menu on a group caption in Start 10 / 11 / 7: rename, remove only (tiles to Pinned), remove with tiles.
 /// Always returns false so Start stays open and repaints.
 pub(super) unsafe fn group_menu(hw: HWND, gi: usize, x: i32, y: i32) -> bool {
-    use winrust_common::menu::{Menu, popup, At, Pick};
+    use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     if gi >= gids().1.len() {
         return false;
     }
@@ -3632,7 +3632,7 @@ pub(super) unsafe fn group_menu(hw: HWND, gi: usize, x: i32, y: i32) -> bool {
 
 /// Context menu on empty Start 10 background with a "New group" command that arms the tile picker.
 pub(super) unsafe fn empty_space_menu(hw: HWND, x: i32, y: i32) -> bool {
-    use winrust_common::menu::{Menu, popup, At, Pick};
+    use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     if !empty_space_menu_ok() || MODEL.get() != StartMenu::Win10 {
         return false;
     }
@@ -3862,7 +3862,7 @@ pub(super) fn item_launching() -> bool {
 /// Right-click menu of a Start app: open, open as administrator, file location, pin / unpin, and for a pinned app in the
 /// tile models its tile size. true = the panel should close.
 pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> bool {
-    use winrust_common::menu::{Menu, popup, At, Pick};
+    use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     PRESS.set(None); // the menu takes the button-up of any press
     LIFT.set(None);
     let d = drawn();

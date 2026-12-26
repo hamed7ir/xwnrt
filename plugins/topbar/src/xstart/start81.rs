@@ -1233,7 +1233,7 @@ pub(super) fn desktop_open() {
 /// Resize or unpin the desktop tile. Superseded by the bottom selection app bar on 8.1 (kept for reference / callers).
 #[allow(dead_code)]
 pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
-    use winrust_common::menu::{Menu, popup, At, Pick};
+    use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     clear_press();
     clear_lift();
     let mut m = Menu::new();

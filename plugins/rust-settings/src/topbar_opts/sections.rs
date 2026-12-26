@@ -273,6 +273,7 @@ pub(super) fn rows_for(view: super::cards::TopbarView) -> Vec<Row> {
             }
             v
         }
+        V::Ported => super::ported::rows(),
         other => sections_more::rows_for(other),
     }
 }

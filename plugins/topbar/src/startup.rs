@@ -1,8 +1,6 @@
 //! topbar: process startup, CLI modes (--restore, --shot, --clip, --preview), and main message loop.
 //! (split out of main.rs; shares its items through `super::*`).
-
 use super::*;
-
 unsafe fn init_dpi_awareness() {
     use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
     if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {

@@ -133,7 +133,7 @@ pub(crate) unsafe fn switcher_app_menu(owner: HWND, target: HWND, x: i32, y: i32
         }
     }
 
-    match wm::popup(owner, m, wm::At::Point(x, y)) {
+    match crate::xstart::ctx_popup(owner, m, wm::At::Point(x, y)) {
         wm::Pick::Item(ID_OPEN) if !launch.is_empty() => unsafe { crate::open(&wide(&launch)) },
         wm::Pick::Item(ID_PIN) => unsafe {
             match pin_hit {

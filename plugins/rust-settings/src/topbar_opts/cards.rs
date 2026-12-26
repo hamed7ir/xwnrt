@@ -16,9 +16,10 @@ pub(crate) enum TopbarView {
     More,
     Enhancements,
     BarMenu,
+    Ported,
 }
 
-const VIEWS: [TopbarView; 9] = [
+const VIEWS: [TopbarView; 10] = [
     TopbarView::Taskbar,
     TopbarView::Island,
     TopbarView::Position,
@@ -28,6 +29,7 @@ const VIEWS: [TopbarView; 9] = [
     TopbarView::Clock,
     TopbarView::More,
     TopbarView::Enhancements,
+    TopbarView::Ported,
 ];
 
 thread_local! {
@@ -84,6 +86,9 @@ fn card_meta(v: TopbarView) -> (&'static str, u32, String, String) {
         TopbarView::Enhancements => ("\u{E9E9}", rgb(30, 165, 133),
             enhancements::title().into(),
             t!("F1, миниатюры, папки, расширения и вставка файлов.", "F1, previews, folders, extensions and pasting files.", ar: "F1، والمعاينات، والمجلدات، والملحقات، ولصق الملفات.", tw: "F1、縮圖、資料夾、副檔名和貼上檔案。", fr: "F1, aperçus, dossiers, extensions et collage de fichiers.", de: "F1, Vorschauen, Ordner, Erweiterungen und Einfügen von Dateien.", tr: "F1, önizlemeler, klasörler, uzantılar ve dosya yapıştırma.").into()),
+        TopbarView::Ported => ("\u{E700}", rgb(0, 120, 215),
+            t!("Дополнения xwnrt", "Shell extras (xwnrt)").into(),
+            t!("Переключатели перенесённых функций: плиточное «Пуск», чармы, переключатель окон, меню и размытие.", "On/off switches for ported features: tile Start, charms, app switcher, context menus and blur.").into()),
         _ => ("\u{E771}", rgb(48, 176, 199),
             t!("Тема и редакторы", "Theme & editors", ar: "السمة والمحررات", ja: "テーマと編集", pt: "Tema e editores", zh: "主题与编辑器", es: "Tema y editores", tw: "佈景主題與編輯器", uk: "Тема й редактори", fr: "Thème et éditeurs", de: "Design und Editoren", tr: "Tema ve düzenleyiciler").into(),
             t!("Цвета, затемнение, виды, меню, клавиши и сброс.", "Colors, dimming, looks, bar menu, hotkeys and reset.", ar: "الألوان، والتعتيم، والمظاهر، وقائمة الشريط، ومفاتيح الاختصار، وإعادة التعيين.", zh: "颜色、变暗、外观、菜单、快捷键与重置。", tw: "色彩、變暗、外觀、選單、快速鍵與重設。", es: "Colores, atenuación, aspectos, menú, atajos y reinicio.", ja: "色・減光・外観・メニュー・キー・リセット。", pt: "Cores, escurecimento, visuais, menu, atalhos e reset.", uk: "Кольори, затемнення, вигляди, меню, клавіші й скидання.", fr: "Couleurs, assombrissement, apparences, menu de la barre, raccourcis et réinitialisation.", de: "Farben, Abdunkeln, Designs, Leistenmenü, Tastenkürzel und Zurücksetzen.", tr: "Renkler, karartma, görünümler, çubuk menüsü, kısayollar ve sıfırlama.").into()),

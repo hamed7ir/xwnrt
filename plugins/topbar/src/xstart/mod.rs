@@ -17,6 +17,16 @@ use windows_sys::Win32::{
 };
 
 pub(crate) mod host;
+/// Context menu popup for ported surfaces: our menu engine when `Opt::ShellMenus` is on, native Win32 menu otherwise.
+pub(crate) fn ctx_popup(owner: HWND, m: winrust_common::menu::Menu, at: winrust_common::menu::At) -> winrust_common::menu::Pick {
+    if crate::opt(crate::Opt::ShellMenus) != 0 {
+        let _part = winrust_common::glass::scope(winrust_common::glass::Part::Menus);
+        winrust_common::menu::popup(owner, m, at)
+    } else {
+        winrust_common::menu::native_popup(owner, &m, at)
+    }
+}
+
 pub(crate) mod start;
 pub(crate) mod start10;
 pub(crate) mod start11;

@@ -22,7 +22,7 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
                 }
             }
         }
-        SEARCH if left && opt(Opt::SearchCharm) != 0 => crate::charms::open(crate::charms::Pane::Search),
+        SEARCH if left && opt(Opt::CharmsBar) != 0 => crate::charms::open(crate::charms::Pane::Search),
         SEARCH if left => {
             // our search (rs-launcher listens for Alt+Space); without it the Start panel's own search
             let exe = std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join(r"rs-search\rs-launcher.exe")).filter(|p| p.is_file());
@@ -38,7 +38,7 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
         }
         // virtual desktops (#83). Task View lives in explorer's shell: without it Win+Tab does nothing (#120), so the button
         // opens our window grid instead (the Alt+Tab one: click a card, arrows + Enter, Esc or the button again closes)
-        TASKVIEW if left => crate::charms::open(crate::charms::Pane::Switcher), // our appswitcher pane
+        TASKVIEW if left && opt(Opt::CharmsSwitcher) != 0 => crate::charms::open(crate::charms::Pane::Switcher), // our appswitcher pane
         TASKVIEW if left && !find_other("Shell_TrayWnd").is_null() => keys(&[VK_LWIN, VK_TAB]),
         // right click: the virtual desktops (#367). Windows' own shortcuts for them need Explorer, like Win+Tab above
         TASKVIEW if !left && !mid && !find_other("Shell_TrayWnd").is_null() => desktops_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), TASKVIEW)),
@@ -46,7 +46,8 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
         // left: the language picker; right: straight to the next one (Win+Space is explorer's, gone under rs-shell)
         LANG if left => lang_menu(BAR.load(Relaxed) as HWND),
         LANG => next_lang(BAR.load(Relaxed) as HWND, false),
-        WIFI_I if left => crate::charms::open(crate::charms::Pane::Settings),
+        WIFI_I if left && opt(Opt::CharmsBar) != 0 => crate::charms::open(crate::charms::Pane::Settings),
+        WIFI_I if left => if let Some(k) = tray_click_kind(WIFI_I, opt(Opt::ClassicFlyouts) != 0) { fly::toggle_click(k); },
         WIFI_I => match net_right_click(quick::has_wifi()) {
             NetRightClick::WifiFlyout => fly::toggle_click(fly::Kind::Wifi),
             NetRightClick::SettingsMenu => {
@@ -68,10 +69,10 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
             }
         }
         DEV_I if !left => fly::toggle_click(fly::Kind::Bt),
-        VOL_I | BAT_I | DEV_I if left => crate::charms::open(crate::charms::Pane::Settings),
+        VOL_I | BAT_I | DEV_I if left && opt(Opt::CharmsBar) != 0 => crate::charms::open(crate::charms::Pane::Settings),
         VOL_I | BAT_I | DEV_I => if let Some(k) = tray_click_kind(h, opt(Opt::ClassicFlyouts) != 0) { fly::toggle_click(k); },
-        BELL if left => crate::charms::open(crate::charms::Pane::Action), // Action center charm
-        CLOCK if left => fly::toggle_click(fly::Kind::Cal),
+        BELL if left && opt(Opt::CharmsBar) != 0 => crate::charms::open(crate::charms::Pane::Action), // Action center charm
+        CLOCK | BELL if left => fly::toggle_click(fly::Kind::Cal), // the notifications are under the calendar
         CLOCK => clock_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), CLOCK)), // right click: date and time and notifications (#126)
         SHOWDESK if left => winrust_common::desktop::toggle(),
         POW_R | POW_S | POW_H if left => power_click(h),
@@ -110,7 +111,7 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
                 ti.into_iter().for_each(|ti| tray_click(ti, left));
             }
         }
-        0 if left => if !start_program::open_chosen() { crate::xstart::host::toggle() },
+        0 if left => if !start_program::open_chosen() { if opt(Opt::TileStart) != 0 { crate::xstart::host::toggle(); } else { fly::toggle_click(fly::Kind::Start); } },
         0 => start_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), 0)),
         1.. => {
             if mid && opt(Opt::MidNew) == 2 { return; }

@@ -42,6 +42,8 @@ use windows_sys::Win32::{
 
 mod shell;
 pub use shell::Shell;
+mod native;
+pub use native::native as native_popup;
 
 // ---------------------------------------------------------------- the builder
 

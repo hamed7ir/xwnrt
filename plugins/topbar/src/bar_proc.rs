@@ -109,11 +109,11 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         }
         WIN_START => {
             // our ported Start family (Win8.1/10/11/7) instead of upstream's fly::start
-            if wp == 1 || !start_program::open_chosen() { crate::xstart::host::toggle() }
+            if wp == 1 || !start_program::open_chosen() { if opt(Opt::TileStart) != 0 { crate::xstart::host::toggle() } else { fly::toggle(fly::Kind::Start) } }
             dim::wake(hwnd);
         }
-        ALT_TAB => { dim::wake(hwnd); crate::charms::alt_tab(wp == 1); }
-        m if m == windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46 => { dim::wake(hwnd); crate::charms::open(crate::charms::Pane::Charms); }
+        ALT_TAB => { dim::wake(hwnd); if opt(Opt::CharmsSwitcher) != 0 { crate::charms::alt_tab(wp == 1); } else { alt_tab(wp == 1); } }
+        m if m == windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46 => { if opt(Opt::CharmsBar) != 0 { dim::wake(hwnd); crate::charms::open(crate::charms::Pane::Charms); } }
         WIN_TAB => {
             toggle_task_grid();
             dim::wake(hwnd);
@@ -143,7 +143,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         hist::READ => hist::read_done(),
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(), TILER => tiler::command(wp), HDR_DONE => quick::hdr_notice(hwnd, wp),
-        ALT_UP if wp == 2 => crate::charms::alt_close(), ALT_UP => crate::charms::alt_done(wp == 1),
+        ALT_UP if wp == 2 => if opt(Opt::CharmsSwitcher) != 0 { crate::charms::alt_close() } else { alt_close(SW.with_borrow(|(_, i)| *i)) }, ALT_UP => if opt(Opt::CharmsSwitcher) != 0 { crate::charms::alt_done(wp == 1) } else { alt_done(wp == 1) },
         VOLUME_READ => { take_volume(); repaint_if_changed(hwnd, false); if matches!(fly::open_kind(), Some(fly::Kind::Volume | fly::Kind::Quick)) { fly::invalidate(); } }
         BRIGHTNESS_READ => popups::brightness_osd_read(hwnd, wp, lp),
         TOAST => {
@@ -261,6 +261,7 @@ unsafe fn reload_bar_opts(hwnd: HWND, hint: usize) {
     let rd = |f: &str| std::fs::read_to_string(options::appdata_file(f)).ok().and_then(|s| s.trim().parse::<u32>().ok());
     let raw = OPTS.map(|(_, f)| rd(f));
     let mut next = raw.map(|v| v.unwrap_or(0));
+    if raw[Opt::TileNames as usize].is_none() { next[Opt::TileNames as usize] = 1; }
     next[Opt::IslandRest as usize] = raw[Opt::IslandRest as usize].or_else(|| raw[Opt::IslandSlim as usize].filter(|&v| v != 0).map(|_| 0)).or_else(|| raw[Opt::IslandKeepOpen as usize].filter(|&v| v != 0).map(|_| 2)).unwrap_or(0);
     next[Opt::Attention as usize] = attention::Mode::from_opt(next[Opt::Attention as usize]) as u32;
     let vals = options::opt_vals();
@@ -275,6 +276,7 @@ unsafe fn reload_bar_opts(hwnd: HWND, hint: usize) {
     if diff(Opt::NoStartSearch) || diff(Opt::NoStartPins) || diff(Opt::HideStartPower) { fly::preview_start_settings(); }
     if diff(Opt::StartAll) { crate::shared::spawn(fly::load_apps); }
     if diff(Opt::StartRecent) && next[Opt::StartRecent as usize] == 0 { fly::clear_windows_recent(); }
+    if [Opt::TileStart, Opt::CharmsBar, Opt::CharmsSwitcher, Opt::ShellMenus, Opt::WindowBlur].iter().any(|&o| diff(o)) { crate::port_opts::opts_reloaded(); }
     if diff(Opt::NoEmoji) && next[Opt::NoEmoji as usize] != 0 { emoji::close(); }
     if diff(Opt::NoDeviceBattery) { devbat::on_opt_change(next[Opt::NoDeviceBattery as usize] != 0); }
     if diff(Opt::CpuWidget) || diff(Opt::MemWidget) || diff(Opt::GpuWidget) || diff(Opt::NetWidget) || diff(Opt::CompactStats) { widgets::poll(); }

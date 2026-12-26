@@ -339,7 +339,7 @@ pub(super) fn escape() -> bool {
 
 /// Context menu on a folder cell in the Pinned grid (Start 11 uses context menus for group/folder removal, never dialogs).
 pub(super) unsafe fn folder_menu(hw: HWND, fi: usize, x: i32, y: i32) -> bool {
-    use winrust_common::menu::{Menu, popup, At, Pick};
+    use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     if fi >= FOLDERS.with_borrow(|f| f.len()) {
         return false;
     }

@@ -177,7 +177,17 @@ pub unsafe fn init(hi: HINSTANCE, h: Host) {
 }
 
 /// Opens a pane; the others close. Opening the one that is open closes it.
+pub(crate) fn pane_allowed(p: Pane) -> bool {
+    match p {
+        Pane::Switcher => crate::opt(crate::Opt::CharmsSwitcher) != 0,
+        _ => crate::opt(crate::Opt::CharmsBar) != 0,
+    }
+}
+
 pub unsafe fn open(p: Pane) {
+    if !pane_allowed(p) {
+        return;
+    }
     let was = open_pane();
     close_all(Some(p));
     if was == Some(p) {
@@ -218,6 +228,7 @@ pub(crate) fn try_open_uri(uri: &str) {
 /// Header search magnifier on the 8.1 Start screen: brings up the Search charm (without toggling an already-open one
 /// closed) and leaves Start itself open behind it.
 pub(crate) unsafe fn open_search_charm() {
+    if !pane_allowed(Pane::Search) { return; }
     close_all(Some(Pane::Search));
     search::open();
     edge::capture::refresh();
@@ -225,16 +236,19 @@ pub(crate) unsafe fn open_search_charm() {
 
 /// Alt+Tab opens the same left switcher as the edge gesture, without toggling it closed on repeat presses.
 pub(crate) unsafe fn alt_tab(back: bool) {
+    if !pane_allowed(Pane::Switcher) { return; }
     close_all(Some(Pane::Switcher));
     switcher::alt_tab(back);
     edge::capture::refresh();
 }
 
 pub(crate) unsafe fn alt_done(cancel: bool) {
+    if !pane_allowed(Pane::Switcher) { return; }
     switcher::alt_done(cancel);
 }
 
 pub(crate) unsafe fn alt_close() {
+    if !pane_allowed(Pane::Switcher) { return; }
     switcher::alt_close();
 }
 
@@ -255,7 +269,7 @@ pub fn open_pane() -> Option<Pane> {
     }
 }
 
-unsafe fn close(p: Pane) {
+pub(crate) unsafe fn close(p: Pane) {
     match p {
         Pane::Charms => bar::close(),
         Pane::Switcher => switcher::close(),
@@ -307,8 +321,10 @@ unsafe fn act(g: edge::Gesture) {
         edge::Gesture::Charms => open(Pane::Charms),
         edge::Gesture::SwitchList => open(Pane::Switcher),
         edge::Gesture::PrevApp => {
-            close_all(None);
-            switcher::previous();
+            if pane_allowed(Pane::Switcher) {
+                close_all(None);
+                switcher::previous();
+            }
         }
     }
 }
