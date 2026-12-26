@@ -716,14 +716,18 @@ impl App {
             }
             return;
         }
-        let mut ui = self.ui.borrow_mut();
-        if ui.drag.take().is_some() {
+        // Release capture AFTER dropping the RefMut: ReleaseCapture sends WM_CAPTURECHANGED synchronously.
+        let had_drag = self.ui.borrow_mut().drag.take().is_some();
+        if had_drag {
             unsafe { ReleaseCapture() };
         }
     }
 
     pub fn on_capture_cancel(&self) {
-        let mut ui = self.ui.borrow_mut();
+        let Ok(mut ui) = self.ui.try_borrow_mut() else { return };
+        if ui.tpan.is_none() && ui.drag.is_none() {
+            return; // normal button release already consumed the drag: nothing to cancel
+        }
         if ui.tpan.is_some() {
             winrust_common::touch::pan_step(&mut ui.tpan, WM_CAPTURECHANGED, 0, 0, 0.0, 0.0, 0);
         }

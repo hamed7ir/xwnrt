@@ -907,6 +907,7 @@ unsafe fn navigate(dir: PathBuf, history: bool) -> bool {
         a.all = entries;
         a.loading_error = None;
         a.scroll = 0;
+        a.last_click = (None, 0); // a fresh folder never inherits the previous folder's double-click timer
         a.search.clear();
         SetWindowTextW(a.find, w("").as_ptr());
         sort_rows(a);
@@ -1836,20 +1837,40 @@ thread_local! {
     static PRESS_ROW: Cell<Option<(usize, bool, bool)>> = const { Cell::new(None) };
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListRelease {
+    ClickRow { pos: usize, ctrl: bool, shift: bool },
+    ClearBlank,
+    NoClick,
+}
+
+/// Pure decision for a left-button release after a row/list drag or scrollbar drag started on mouse-down.
+/// A row tap (finger or mouse never exceeded slop) clicks its row; blank release clears selection; a dragged
+/// finger or scrollbar drag never clicks. Consumed before ReleaseCapture so synchronous WM_CAPTURECHANGED cannot
+/// eat the pending press.
+fn list_release_action(d: Option<(i32, i32, bool)>, press_row: Option<(usize, bool, bool)>) -> ListRelease {
+    match d {
+        Some((_, _, false)) => match press_row {
+            Some((pos, ctrl, shift)) => ListRelease::ClickRow { pos, ctrl, shift },
+            None => ListRelease::ClearBlank,
+        },
+        _ => ListRelease::NoClick,
+    }
+}
+
 unsafe fn mouse_up(x: i32, y: i32) {
-    let drag = with(|a| {
-        let d = a.list_drag.take();
-        let s = a.sb_drag.take();
-        if d.is_some() || s.is_some() {
-            ReleaseCapture();
+    let drag = with(|a| (a.list_drag.take(), a.sb_drag.take())).unwrap_or((None, None));
+    if drag.0.is_some() || drag.1.is_some() {
+        // Consume the press BEFORE ReleaseCapture: ReleaseCapture delivers WM_CAPTURECHANGED synchronously.
+        let row_press = PRESS_ROW.take();
+        if let Some(h) = with(|a| a.hwnd) {
+            if !h.is_null() && GetCapture() == h {
+                ReleaseCapture();
+            }
         }
-        (d, s)
-    });
-    if let Some((Some((_, _, dragged)), _)) = drag {
-        if !dragged {
-            if let Some((pos, ctrl, shift)) = PRESS_ROW.take() {
-                click_row(pos, ctrl, shift);
-            } else {
+        match list_release_action(drag.0, row_press) {
+            ListRelease::ClickRow { pos, ctrl, shift } => click_row(pos, ctrl, shift),
+            ListRelease::ClearBlank => {
                 with(|a| {
                     a.sel.clear();
                     a.focus = None;
@@ -1857,10 +1878,8 @@ unsafe fn mouse_up(x: i32, y: i32) {
                 });
                 event(&["selchange"]);
             }
+            ListRelease::NoClick => {}
         }
-        return;
-    }
-    if let Some((_, Some(_))) = drag {
         return;
     }
     let pressed = PRESSED.replace(Hit::None);
@@ -2069,7 +2088,21 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             InvalidateRect(h, null(), 0);
             0
         }
-        WM_CAPTURECHANGED | WM_CANCELMODE => {
+        WM_CAPTURECHANGED => {
+            // Leftover drags only: normal button release already consumed list_drag / PRESS_ROW before ReleaseCapture.
+            let dirty = with(|a| {
+                let had = a.list_drag.is_some() || a.sb_drag.is_some();
+                a.list_drag = None;
+                a.sb_drag = None;
+                had
+            }).unwrap_or(false);
+            let had_p = PRESSED.replace(Hit::None) != Hit::None || PRESS_ROW.take().is_some();
+            if dirty || had_p {
+                InvalidateRect(h, null(), 0);
+            }
+            0
+        }
+        WM_CANCELMODE => {
             with(|a| {
                 a.list_drag = None;
                 a.sb_drag = None;
@@ -2077,6 +2110,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             });
             PRESSED.set(Hit::None);
             PRESS_ROW.set(None);
+            if GetCapture() == h {
+                ReleaseCapture();
+            }
             InvalidateRect(h, null(), 0);
             0
         }
@@ -2357,4 +2393,34 @@ pub unsafe fn show(hwnd: HWND, mut req: Req, proxy: HWND) {
         SetFocus(hwnd);
     }
     SetTimer(hwnd, 1, 1000, None);
+}
+
+#[cfg(test)]
+mod touch_and_click_tests {
+    use super::*;
+
+    #[test]
+    fn row_tap_clicks_only_when_press_row_survives_until_release() {
+        // Normal button release: mouse_up takes list_drag and PRESS_ROW before ReleaseCapture.
+        let r = list_release_action(Some((400, 200, false)), Some((3, false, false)));
+        assert_eq!(r, ListRelease::ClickRow { pos: 3, ctrl: false, shift: false });
+    }
+
+    #[test]
+    fn drag_or_scrollbar_release_never_clicks_a_row() {
+        // Finger dragged past slop: no click even though PRESS_ROW was still Some.
+        assert_eq!(list_release_action(Some((400, 200, true)), Some((3, false, false))), ListRelease::NoClick);
+        // Scrollbar thumb drag only: d is None.
+        assert_eq!(list_release_action(None, None), ListRelease::NoClick);
+    }
+
+    #[test]
+    fn genuine_mid_press_capture_loss_clears_press_row_so_release_cannot_click() {
+        // Simulate capture lost mid-press BEFORE mouse_up: WM_CAPTURECHANGED clears PRESS_ROW, then mouse_up runs.
+        PRESS_ROW.set(Some((5, false, false)));
+        PRESS_ROW.set(None); // what WM_CAPTURECHANGED does
+        let row_press = PRESS_ROW.take();
+        assert_eq!(list_release_action(Some((400, 200, false)), row_press), ListRelease::ClearBlank);
+        assert_eq!(PRESS_ROW.take(), None);
+    }
 }
