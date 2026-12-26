@@ -194,6 +194,8 @@ thread_local! {
     static APPS_SHIFT: Cell<Option<AppsShiftPrev>> = const { Cell::new(None) };
     /// Last plain Home frame's scroll/layout identity; live/icon/hover changes force a complete repaint instead.
     static HOME_SHIFT: Cell<Option<HomeShiftPrev>> = const { Cell::new(None) };
+    #[cfg(test)]
+    static HOME_SCROLL_BLITS: Cell<usize> = const { Cell::new(0) };
 }
 
 #[derive(Clone, Copy)]
@@ -4813,7 +4815,8 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             && !alphabet_open()
             && GROUP_BAR.get().is_none()
             && lifted().is_none()
-            && !pressing()
+            // A plain finger press has no pixels of its own: keep blit-scrolling during the drag, as Apps already does.
+            // Hold-selection and tile lifting still take the full path through the guards above.
             && voff == 0
             && !super::livetile::turning_now();
         let mut shift_strip: Option<RECT> = None;
@@ -4837,6 +4840,8 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             GdiFlush();
             if BitBlt(dc, dst_x, body_box.top, blt_w, body_box.bottom - body_box.top, dc, src_x, body_box.top, SRCCOPY) != 0 {
                 GdiFlush();
+                #[cfg(test)]
+                HOME_SCROLL_BLITS.set(HOME_SCROLL_BLITS.get() + 1);
                 home_background_rect(dc, cx, bgc, strip);
             } else {
                 shift_strip = None;
@@ -6288,8 +6293,14 @@ mod phase3_tests {
                     (body_top..body_bottom).flat_map(|y| src[(y * w) as usize..(y * w + narrow_w) as usize].iter().copied()).collect()
                 };
                 let initial = copy_narrow();
+                // A real finger pan keeps PRESS set until release. Home must retain the same pixel-reuse path as Apps
+                // during that drag; hold-selection and lifting are separate states and still disable reuse.
+                super::super::start::press(sc(20), sc(HEAD) + sc(20), true);
+                assert!(super::super::start::pressing());
+                let blits_before = HOME_SCROLL_BLITS.get();
                 scroll_to(0, 120);
                 paint(dc, &cx_narrow, &base_data, &f);
+                assert_eq!(HOME_SCROLL_BLITS.get(), blits_before + 1, "Home finger-drag paint must take the BitBlt scroll reuse path");
                 GdipFlush(crate::paint_g_for(dc), FlushIntentionFlush);
                 GdiFlush();
                 let shifted = copy_narrow();
@@ -6305,6 +6316,7 @@ mod phase3_tests {
                     let x = i % narrow_w as usize;
                     panic!("Home blit-scroll body differs at x={}, y={}: {:08x} != {:08x}; old source {:08x}", x, body_top as usize + i / narrow_w as usize, shifted[i], fresh[i], initial[i + 120]);
                 }
+                super::super::start::clear_press();
                 HOME.take();
                 invalidate_scroll_reuse();
                 scroll_to(0, 0);
