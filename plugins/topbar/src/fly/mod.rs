@@ -298,3 +298,6 @@ pub(super) unsafe fn project() {
     close();
     let _ = std::process::Command::new("DisplaySwitch.exe").spawn();
 }
+
+#[allow(unused_imports)] pub(crate) mod xcharm;
+pub(crate) use xcharm::*;

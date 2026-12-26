@@ -1,0 +1,1025 @@
+//! topbar: live tiles of the Windows 10 and 8.1 Start models (start.rs::tile calls this file; tiledata.rs reads and parses).
+//!
+//! Where the content comes from, in this order:
+//!  1. Windows' own tile and badge notifications (wpndatabase.db, read-only through winsqlite3.dll; see tiledata.rs),
+//!  2. the feed folder %APPDATA%\WinRust\tiles\ for mods and scripts (format: top of tiledata.rs),
+//!  3. built-in faces: calendar apps show the weekday and the day, alarm / clock apps the time.
+//! A read runs on a thread: begin() (Start opened) starts one, tick() (once a second while Start is open) starts the next
+//! one at most every 60 s and only when the database, its WAL or the feed folder changed.
+//!
+//! Turning: tiles with more than one face turn every 6 to 8 s in three waves (every tile of one wave turns on the same
+//! tick, so the screen is repainted for a short slide, not all the time). tick() starts a turn (returns true), the paint
+//! slides the old face up and the new one in for 350 ms and keeps BUSY set only meanwhile. Nothing moves otherwise.
+//! A tile whose live tile the user turned off keeps its icon and name (the badge stays); the off list is
+//! topbar-start-live-off.txt (one lower-case path per line).
+//! Pictures: only local files (ms-appdata:///local|roaming|temp of a tile notification, any local path of a feed file);
+//! http(s) and ms-appx pictures and UNC paths are never fetched, the text of such a face is kept.
+//! Per-pixel glass (fly.rs snapshot / matte): glass tiles are listed in start::take_glass_tiles(); the core drains the list
+//! before matte() and keeps the tile fill see-through at the tile's alpha (code in the merge notes).
+//! Written for WinRust RT (MIT OR Apache-2.0).
+use super::start::*;
+use super::*;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Graphics::GdiPlus::{
+    GdipCreateLineBrushFromRectI, GdipFillRectangle as GdipFillRectF, GpLineGradient, LinearGradientModeVertical, Rect as GpRect, WrapModeTile,
+    GdipCreateBitmapFromFile, GdipCreateFromHDC, GdipCreateHBITMAPFromBitmap, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePen, GdipDisposeImage,
+    GdipDrawEllipse, GdipDrawLine, GdipDrawPolygon, GdipDrawRectangle, GdipFillEllipse, GdipFillPolygon2, GdipFillRectangle, GdipGetImageHeight, GdipGetImageThumbnail, GdipGetImageWidth,
+    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GpBitmap, GpBrush, GpGraphics, GpImage, GpPen, GpSolidFill, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel,
+};
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+#[path = "tiledata.rs"]
+pub(super) mod tiledata;
+use tiledata as td;
+
+const TURN_MS: u64 = 350; // the slide of a turn
+
+/// True during the short slide of a live-tile wave turn (timer 2 then repaints fully rather than partial hover rects).
+pub(super) fn turning_now() -> bool {
+    if super::start::scroll_motion_active() {
+        return false; // live faces hold still during finger pan / fling / wheel glide (Home keeps pixel reuse)
+    }
+    TURN_T0.get() != 0 && unsafe { now_ms() }.saturating_sub(TURN_T0.get()) < TURN_MS
+}
+const WAVES: usize = 3; // wave w turns every 6 + w seconds
+
+// ---------------------------------------------------------------- what was read
+
+struct Pic {
+    bmp: isize, // HBITMAP, at most 640 px on its long side
+    w: i32,
+    h: i32,
+}
+
+struct Live {
+    apps: HashMap<String, Arc<td::AppTiles>>,
+    pics: Vec<Pic>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        for p in &self.pics {
+            unsafe { DeleteObject(p.bmp as _) };
+        }
+    }
+}
+
+static SHARED: Mutex<Option<Arc<Live>>> = Mutex::new(None);
+static GEN: AtomicU32 = AtomicU32::new(0);
+static READING: AtomicBool = AtomicBool::new(false);
+static FRESH: AtomicBool = AtomicBool::new(false); // a read finished: tick() reports it
+static LAST_SIG: Mutex<u64> = Mutex::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    None,
+    Calendar,
+    Clock,
+}
+
+/// What one app shows (cached per path until a new read arrives).
+pub(super) struct Entry {
+    tiles: Option<Arc<td::AppTiles>>,
+    kind: Kind,
+    path: String, // lower case
+    hash: u64,
+    uwp: Option<String>, // resolved Store AUMID (live tile match + brand logo fallback); None for classic Win32 apps
+}
+
+pub(super) type Look = Arc<Entry>;
+
+thread_local! {
+    static LOCAL: RefCell<(u32, Option<Arc<Live>>)> = const { RefCell::new((0, None)) };
+    static KEYS: RefCell<HashMap<Vec<u16>, Look>> = RefCell::new(HashMap::new());
+    // Persistent across DB re-reads and warm Start opens: resolving .lnk AUMID does COM and must never run per frame.
+    static AUMID_CACHE: RefCell<HashMap<(Vec<u16>, String), Option<String>>> = RefCell::new(HashMap::new());
+    static APPS_CACHE: RefCell<Option<Vec<(String, String)>>> = RefCell::new(None);
+    static SCALED: RefCell<Vec<((usize, i32, i32), isize)>> = const { RefCell::new(Vec::new()) }; // picture fitted to a tile
+    static FONTS: RefCell<Vec<(i32, i32, bool, HFONT, i32)>> = const { RefCell::new(Vec::new()) };
+    static OFF: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static TICKS: Cell<u32> = const { Cell::new(0) };
+    static LAST_READ: Cell<u32> = const { Cell::new(0) };
+    static MASK: Cell<u8> = const { Cell::new(0) }; // waves with a tile that has several faces
+    static TURN_T0: Cell<u64> = const { Cell::new(0) };
+    static BUILTIN: Cell<(bool, u32)> = const { Cell::new((false, 0)) }; // a clock / calendar face was drawn; its minute
+    static WRAPS: RefCell<HashMap<(u64, i32, i32), i32>> = RefCell::new(HashMap::new()); // (text, font px, width) -> lines
+    static BFACE: RefCell<Option<(Kind, u32, Arc<td::Face>)>> = const { RefCell::new(None) }; // clock / calendar face of this minute
+    static OVER: Cell<bool> = const { Cell::new(false) }; // the last face is a picture (text is white)
+}
+
+fn off_file() -> PathBuf {
+    appdata_file("topbar-start-live-off.txt")
+}
+
+fn feed_dir() -> PathBuf {
+    appdata_file("WinRust\\tiles")
+}
+
+fn fnv(w: &[u16]) -> u64 {
+    w.iter().fold(0xcbf29ce484222325u64, |h, &c| (h ^ c as u64).wrapping_mul(0x100000001b3))
+}
+
+/// The live data this thread works with (refreshed when a read finished; the per-path caches go with it).
+fn live() -> Option<Arc<Live>> {
+    let g = GEN.load(SeqCst);
+    LOCAL.with_borrow_mut(|l| {
+        if l.0 != g {
+            let fresh = SHARED.lock().ok().and_then(|s| s.clone());
+            *l = (g, fresh);
+            KEYS.with_borrow_mut(|k| k.clear());
+            WRAPS.with_borrow_mut(|w| w.clear());
+            SCALED.with_borrow_mut(|s| {
+                for e in s.drain(..) {
+                    unsafe { DeleteObject(e.1 as _) };
+                }
+            });
+        }
+        l.1.clone()
+    })
+}
+
+// ---------------------------------------------------------------- reading (thread)
+
+fn stamp_of(p: &Path, h: &mut u64) {
+    if let Ok(m) = std::fs::metadata(p) {
+        let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+        *h = (*h ^ t ^ m.len().rotate_left(17)).wrapping_mul(0x100000001b3);
+    }
+}
+
+/// A number that changes when the database, its WAL or anything in the feed folder changed.
+fn sources_sig() -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    let db = td::db_path();
+    stamp_of(&db, &mut h);
+    stamp_of(&PathBuf::from(format!("{}-wal", db.display())), &mut h);
+    let dir = feed_dir();
+    stamp_of(&dir, &mut h);
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten().take(200) {
+            stamp_of(&e.path(), &mut h);
+        }
+    }
+    h
+}
+
+unsafe fn load_pic(path: &str) -> Option<Pic> {
+    if std::fs::metadata(path).ok()?.len() > 12 << 20 {
+        return None;
+    }
+    let w = wide(path);
+    let mut bmp: *mut GpBitmap = null_mut();
+    if GdipCreateBitmapFromFile(w.as_ptr(), &mut bmp) != 0 || bmp.is_null() {
+        return None;
+    }
+    let (mut pw, mut ph) = (0u32, 0u32);
+    GdipGetImageWidth(bmp as *mut GpImage, &mut pw);
+    GdipGetImageHeight(bmp as *mut GpImage, &mut ph);
+    let mut src = bmp;
+    let mut thumb: *mut GpImage = null_mut();
+    if pw.max(ph) > 640 && pw > 0 && ph > 0 {
+        let s = 640.0 / pw.max(ph) as f32;
+        let (tw, th) = (((pw as f32 * s) as u32).max(1), ((ph as f32 * s) as u32).max(1));
+        if GdipGetImageThumbnail(bmp as *mut GpImage, tw, th, &mut thumb, 0, null_mut()) == 0 && !thumb.is_null() {
+            src = thumb as *mut GpBitmap;
+            (pw, ph) = (tw, th);
+        }
+    }
+    let mut hbm: HBITMAP = null_mut();
+    let st = GdipCreateHBITMAPFromBitmap(src, &mut hbm, 0xFF20_2020);
+    if !thumb.is_null() {
+        GdipDisposeImage(thumb);
+    }
+    GdipDisposeImage(bmp as *mut GpImage);
+    if st != 0 || hbm.is_null() || pw == 0 || ph == 0 {
+        return None;
+    }
+    Some(Pic { bmp: hbm as isize, w: pw as i32, h: ph as i32 })
+}
+
+fn read_all() {
+    // the signature is computed here, on the thread (file metadata of the db, its WAL and the feed folder)
+    let sig = sources_sig();
+    let have = SHARED.lock().map(|s| s.is_some()).unwrap_or(false);
+    if have && LAST_SIG.lock().map(|l| *l == sig).unwrap_or(false) {
+        READING.store(false, SeqCst); // nothing changed since the last read: keep what is cached (pictures included)
+        return;
+    }
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+    let mut apps: HashMap<String, td::AppTiles> = HashMap::new();
+    let mut ok = true;
+    match td::read_db(&td::db_path(), &["tile", "badge"]) {
+        Ok(rows) => apps = td::build(&rows, td::now_filetime(), &local.join("Packages")),
+        Err(_) => {
+            // busy / locked right now: keep what is shown and try again at the next read (the signature stays old)
+            if have {
+                READING.store(false, SeqCst);
+                return;
+            }
+            ok = false;
+        }
+    }
+    for (k, v) in td::read_feed_dir(&feed_dir()) {
+        apps.entry(k).or_insert(v); // Windows' own tiles win
+    }
+    let mut pics: Vec<Pic> = Vec::new();
+    let mut known: HashMap<String, usize> = HashMap::new();
+    for t in apps.values_mut() {
+        for faces in t.faces.iter_mut() {
+            faces.retain_mut(|f| {
+                if let Some(path) = f.image.as_ref().map(|i| i.path.clone()) {
+                    let i = match known.get(&path) {
+                        Some(&i) => i,
+                        None => {
+                            let i = match (pics.len() < 24).then(|| unsafe { load_pic(&path) }).flatten() {
+                                Some(p) => {
+                                    pics.push(p);
+                                    pics.len() - 1
+                                }
+                                None => usize::MAX,
+                            };
+                            known.insert(path, i);
+                            i
+                        }
+                    };
+                    if i == usize::MAX {
+                        f.image = None;
+                    } else if let Some(im) = f.image.as_mut() {
+                        im.idx = i;
+                    }
+                }
+                f.image.is_some() || !f.lines.is_empty()
+            });
+        }
+    }
+    let live = Live { apps: apps.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(), pics };
+    if let Ok(mut s) = SHARED.lock() {
+        *s = Some(Arc::new(live));
+    }
+    if ok {
+        if let Ok(mut l) = LAST_SIG.lock() {
+            *l = sig;
+        }
+    }
+    GEN.fetch_add(1, SeqCst);
+    FRESH.store(true, SeqCst);
+    READING.store(false, SeqCst);
+}
+
+fn start_read() {
+    if READING.swap(true, SeqCst) {
+        return;
+    }
+    if std::thread::Builder::new().name("livetile".into()).spawn(read_all).is_err() {
+        READING.store(false, SeqCst);
+    }
+}
+
+// ---------------------------------------------------------------- the model's hooks
+
+/// Start opened (tile models only): the off list, and a read on a thread unless nothing changed since the last one.
+pub(super) fn begin() {
+    let off = std::fs::read_to_string(off_file()).unwrap_or_default().lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
+    OFF.set(off);
+    TICKS.set(0);
+    LAST_READ.set(0);
+    MASK.set(0);
+    BUILTIN.set((false, 0));
+    TURN_T0.set(0);
+    start_read();
+}
+
+/// A Start paint begins: the waves to turn and the clock / calendar to tick are the ones this paint draws (a tile
+/// scrolled away, in another view or turned off no longer repaints the whole screen every second).
+pub(super) fn paint_begin() {
+    MASK.set(0);
+    BUILTIN.set((false, 0));
+}
+
+/// Start closed: release size-dependent drawing caches, but keep the bounded live database/picture cache and Store ID
+/// resolutions. The next `begin()` still checks the source signature on a worker; clearing these made every warm open
+/// repeat per-tile COM lookups and image decoding on its first frames (latency grew linearly with the tile count).
+pub(super) fn end() {
+    SCALED.with_borrow_mut(|s| {
+        for e in s.drain(..) {
+            unsafe { DeleteObject(e.1 as _) };
+        }
+    });
+    FONTS.with_borrow_mut(|v| {
+        for e in v.drain(..) {
+            unsafe { DeleteObject(e.3 as _) };
+        }
+    });
+    LOCAL.set((u32::MAX, None));
+    KEYS.with_borrow_mut(|k| k.clear());
+    WRAPS.with_borrow_mut(|w| w.clear());
+    BFACE.set(None);
+}
+
+/// Clears cached live-tile faces and decoded data so tiles rebuild from fresh sources (Settings > Tiles > Clear personal
+/// info from my tiles). Runtime-only user action; never called from unit tests. Off-list preferences are kept intact.
+pub(crate) fn clear_personal_faces() {
+    end();
+    // This explicit privacy action is stronger than an ordinary close: drop retained pictures and metadata immediately.
+    if let Ok(mut s) = SHARED.lock() {
+        *s = None;
+    }
+    LAST_READ.set(0);
+    if let Ok(mut s) = LAST_SIG.lock() {
+        *s = 0;
+    }
+    start_read();
+    super::invalidate_starts();
+}
+
+/// (period, first turn) in ticks of wave `w`; the first turn comes after 5 s at the earliest.
+fn wave_cfg(w: usize) -> (u32, u32) {
+    (6 + w as u32, 5 + w as u32)
+}
+
+/// Number of turns this wave has made at tick `t`, and whether it turns exactly at `t`.
+fn turn_state(w: usize, t: u32) -> (usize, bool) {
+    let (period, first) = wave_cfg(w);
+    if t < first { (0, false) } else { (1 + ((t - first) / period) as usize, (t - first) % period == 0) }
+}
+
+/// Once a second while Start is open. true = paint again: new content arrived, a wave of tiles turns, the minute of a
+/// clock tile (or the day of a calendar tile) changed.
+pub(super) fn tick() -> bool {
+    let t = TICKS.get() + 1;
+    TICKS.set(t);
+    let mut ch = FRESH.swap(false, SeqCst);
+    if !READING.load(SeqCst) && t.saturating_sub(LAST_READ.get()) >= 60 {
+        LAST_READ.set(t);
+        start_read(); // the thread compares the signature and stops at once when nothing changed
+    }
+    let (seen, stamp) = BUILTIN.get();
+    if seen && stamp != minute_stamp() {
+        ch = true;
+    }
+    let mask = MASK.get();
+    let paused = super::start::scroll_motion_active();
+    for w in 0..WAVES {
+        if mask >> w & 1 == 1 && turn_state(w, t).1 {
+            if !paused {
+                TURN_T0.set(unsafe { now_ms() });
+                ch = true;
+            }
+            break;
+        }
+    }
+    ch
+}
+
+// ---------------------------------------------------------------- finding what an app shows
+
+fn kind_of(name: &str) -> Kind {
+    const CAL: [&str; 7] = ["calendar", "календар", "カレンダー", "calendário", "日历", "日曆", "calendario"];
+    const CLK: [&str; 9] = ["alarms", "clock", "будильник", "часы", "アラーム", "時計", "relógio", "时钟", "闹钟"];
+    if CAL.iter().any(|c| name.contains(c)) {
+        Kind::Calendar
+    } else if CLK.iter().any(|c| name.contains(c)) {
+        Kind::Clock
+    } else {
+        Kind::None
+    }
+}
+
+/// Canonicalize a candidate AUMID against the cached shell AppsFolder list (exact casing for GetPackagesByPackageFamily),
+/// or accept it directly when it is a plausible Store id (used if AppsFolder enumeration was unavailable).
+fn canonical_uwp_aumid(cand: &str, apps: &[(String, String)]) -> Option<String> {
+    if apps.is_empty() {
+        return super::uwptile::plausible_uwp_aumid(cand).then(|| cand.to_string());
+    }
+    if let Some(c) = super::uwptile::match_apps_folder_aumid(cand, apps) {
+        return Some(c);
+    }
+    None
+}
+
+fn cached_apps_folder() -> Vec<(String, String)> {
+    APPS_CACHE.with_borrow_mut(|c| {
+        if c.is_none() {
+            *c = Some(super::apps_folder());
+        }
+        c.clone().unwrap_or_default()
+    })
+}
+
+fn resolve_uwp_aumid(path_w: &[u16], name: &str) -> Option<String> {
+    let end = path_w.iter().position(|&c| c == 0).unwrap_or(path_w.len());
+    let path = String::from_utf16_lossy(&path_w[..end]);
+    if let Some(a) = super::uwptile::appsfolder_aumid(&path) {
+        return Some(a);
+    }
+    if !path.to_ascii_lowercase().ends_with(".lnk") {
+        return None;
+    }
+    let apps = cached_apps_folder();
+    unsafe {
+        let a = crate::lnk_aumid(path_w);
+        if !a.is_empty() {
+            if let Some(c) = canonical_uwp_aumid(&a, &apps) {
+                return Some(c);
+            }
+        }
+        if let Some(pa) = super::uwptile::lnk_aumid_pidl(path_w) {
+            if let Some(c) = canonical_uwp_aumid(&pa, &apps) {
+                return Some(c);
+            }
+        }
+        if let Some(ma) = crate::msix_app_id(&path) {
+            return Some(ma);
+        }
+    }
+    // Last-resort exact name match against the shell's Store app list (same rule fly::load_apps uses to dedupe names).
+    super::uwptile::match_apps_folder_name(super::uwptile::lnk_stem(&path), &apps)
+        .or_else(|| super::uwptile::match_apps_folder_name(name, &apps))
+}
+
+/// Store AUMID for an app entry (see `resolve_uwp_aumid`). Bounded and cached per (path, name) across warm opens.
+fn uwp_aumid_of(path_w: &[u16], name: &str) -> Option<String> {
+    let key = (path_w.to_vec(), name.to_ascii_lowercase());
+    if let Some(cached_aumid) = AUMID_CACHE.with_borrow(|m| m.get(&key).cloned()) {
+        return cached_aumid;
+    }
+    let got = resolve_uwp_aumid(path_w, name);
+    AUMID_CACHE.with_borrow_mut(|m| {
+        if m.len() >= 512 {
+            m.clear();
+        }
+        m.insert(key, got.clone());
+    });
+    got
+}
+
+/// What `app` shows, cached by path.
+pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
+    let lv = live();
+    if let Some(e) = KEYS.with_borrow(|k| k.get(&app.1).cloned()) {
+        return e;
+    }
+    let uwp = uwp_aumid_of(&app.1, &app.0);
+    let path = wstr(&app.1).to_lowercase();
+    let name = app.0.to_lowercase();
+    let mut tiles = None;
+    if let Some(lv) = &lv {
+        let mut keys: Vec<String> = Vec::new();
+        if let Some(u) = &uwp {
+            keys.push(u.to_ascii_lowercase()); // wpndatabase NotificationHandler.PrimaryId is keyed by lower-case AUMID
+        }
+        if let Some(a) = path.strip_prefix("shell:appsfolder\\") {
+            keys.push(a.to_string());
+        }
+        keys.push(path.clone());
+        keys.push(name.clone());
+        if let Some(stem) = Path::new(&path).file_stem().and_then(|s| s.to_str()) {
+            keys.push(stem.to_string());
+        }
+        tiles = keys.iter().find_map(|k| lv.apps.get(k)).cloned();
+    }
+    let e: Look = Arc::new(Entry { tiles, kind: kind_of(&name), path, hash: fnv(&app.1), uwp });
+    KEYS.with_borrow_mut(|k| {
+        if k.len() > 400 {
+            k.clear();
+        }
+        k.insert(app.1.clone(), e.clone());
+    });
+    e
+}
+
+fn is_off(path: &str) -> bool {
+    OFF.with_borrow(|o| o.contains(path))
+}
+
+fn size_index(sz: TileSize) -> Option<usize> {
+    match sz {
+        TileSize::Small => None,
+        TileSize::Medium => Some(0),
+        TileSize::Wide => Some(1),
+        TileSize::Large => Some(2),
+    }
+}
+
+impl Entry {
+    pub(super) fn uwp_aumid(&self) -> Option<&str> { self.uwp.as_deref() }
+
+    fn has_live(&self) -> bool {
+        self.tiles.as_ref().is_some_and(|t| t.has_faces()) || self.kind != Kind::None
+    }
+    /// The tile at `size` draws a face (live tile on, the app has content for this size).
+    pub(super) fn shows(&self, _app: &(String, Vec<u16>), sz: TileSize) -> bool {
+        let Some(si) = size_index(sz) else { return false };
+        if is_off(&self.path) {
+            return false;
+        }
+        match &self.tiles {
+            Some(t) if t.has_faces() => !t.faces[si].is_empty(),
+            _ => self.kind != Kind::None,
+        }
+    }
+}
+
+/// Right-click menu: "Turn live tile off / on" for an app with live content (None: nothing to switch).
+pub(super) fn menu_label(app: &(String, Vec<u16>)) -> Option<&'static str> {
+    let e = lookup(app);
+    if !e.has_live() {
+        return None;
+    }
+    Some(if is_off(&e.path) {
+        t!("Включить динамические плитки", "Turn live tile on", ja: "ライブ タイルをオンにする", pt: "Ativar bloco dinâmico", zh: "打开动态磁贴")
+    } else {
+        t!("Отключить динамические плитки", "Turn live tile off", ja: "ライブ タイルをオフにする", pt: "Desativar bloco dinâmico", zh: "关闭动态磁贴")
+    })
+}
+
+/// Flips the live tile of the app at `path` and saves the off list.
+pub(super) fn toggle(path: &str) {
+    let p = path.to_lowercase();
+    OFF.with_borrow_mut(|o| {
+        if !o.remove(&p) {
+            o.insert(p);
+        }
+        let mut v: Vec<&String> = o.iter().collect();
+        v.sort();
+        let _ = std::fs::write(off_file(), v.iter().map(|s| format!("{s}\n")).collect::<String>());
+    });
+}
+
+// ---------------------------------------------------------------- built-in faces
+
+fn minute_stamp() -> u32 {
+    unsafe {
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        (st.wYear as u32 * 400 + st.wMonth as u32 * 31 + st.wDay as u32) * 1440 + st.wHour as u32 * 60 + st.wMinute as u32
+    }
+}
+
+unsafe fn date_text(st: &SYSTEMTIME, fmt: Option<&str>, flags: u32) -> String {
+    use windows_sys::Win32::Globalization::GetDateFormatEx;
+    let mut b = [0u16; 80];
+    let f = fmt.map(wide);
+    let n = GetDateFormatEx(null(), flags, st, f.as_ref().map_or(null(), |f| f.as_ptr()), b.as_mut_ptr(), 80, null());
+    if n <= 1 { String::new() } else { String::from_utf16_lossy(&b[..n as usize - 1]) }
+}
+
+/// The clock / calendar face of this minute (built once per minute, not per paint).
+fn builtin_cached(kind: Kind) -> Arc<td::Face> {
+    let stamp = minute_stamp();
+    if let Some(f) = BFACE.with_borrow(|b| b.as_ref().filter(|b| b.0 == kind && b.1 == stamp).map(|b| b.2.clone())) {
+        BUILTIN.set((true, stamp));
+        return f;
+    }
+    let f = Arc::new(builtin_face(kind));
+    BFACE.with_borrow_mut(|b| *b = Some((kind, stamp, f.clone())));
+    f
+}
+
+fn builtin_face(kind: Kind) -> td::Face {
+    use windows_sys::Win32::Globalization::GetTimeFormatEx;
+    let ln = |text: String, style: td::Style, subtle: bool| td::Line { text, style, subtle, wrap: false, max_lines: 1 };
+    unsafe {
+        let mut st: SYSTEMTIME = zeroed();
+        GetLocalTime(&mut st);
+        BUILTIN.set((true, minute_stamp()));
+        let lines = match kind {
+            Kind::Calendar => vec![
+                ln(date_text(&st, Some("dddd"), 0), td::Style::Subtitle, false),
+                ln(st.wDay.to_string(), td::Style::Header, false),
+                ln(date_text(&st, Some("MMMM yyyy"), 0), td::Style::Caption, true),
+            ],
+            _ => {
+                let mut b = [0u16; 40];
+                let n = GetTimeFormatEx(null(), 2, &st, null(), b.as_mut_ptr(), 40); // TIME_NOSECONDS
+                let time = if n > 1 { String::from_utf16_lossy(&b[..n as usize - 1]) } else { String::new() };
+                vec![ln(time, td::Style::Subheader, false), ln(date_text(&st, None, 2), td::Style::Caption, true)]
+            }
+        };
+        td::Face { lines, image: None, brand: true }
+    }
+}
+
+// ---------------------------------------------------------------- drawing
+
+/// A font of `px` device px (cached for good: a handful) and its line height.
+unsafe fn font(dc: HDC, px: i32, weight: i32, glyph: bool) -> (HFONT, i32) {
+    if let Some(e) = FONTS.with_borrow(|v| v.iter().find(|e| e.0 == px && e.1 == weight && e.2 == glyph).copied()) {
+        return (e.3, e.4);
+    }
+    let face = wide(if glyph { winrust_common::style::icon_face() } else { ui_face() });
+    let f = CreateFontW(-px, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+    let old = SelectObject(dc, f);
+    let mut tm: TEXTMETRICW = zeroed();
+    GetTextMetricsW(dc, &mut tm);
+    SelectObject(dc, old);
+    let lh = tm.tmHeight.max(px);
+    FONTS.with_borrow_mut(|v| v.push((px, weight, glyph, f, lh)));
+    (f, lh)
+}
+
+fn argb(c: u32, a: u32) -> u32 {
+    a << 24 | (c & 255) << 16 | (c & 0xFF00) | (c >> 16 & 255)
+}
+
+/// The picture `idx` scaled to cover `dst` (cropped in the middle), cached per size, then copied to the screen.
+unsafe fn blit_cover(dc: HDC, lv: &Live, idx: usize, dst: RECT) {
+    let (w, h) = (dst.right - dst.left, dst.bottom - dst.top);
+    let Some(p) = lv.pics.get(idx) else { return };
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let key = (idx, w, h);
+    let mut hbm = SCALED.with_borrow(|s| s.iter().find(|e| e.0 == key).map(|e| e.1)).unwrap_or(0);
+    if hbm == 0 {
+        let (src, mem) = (CreateCompatibleDC(dc), CreateCompatibleDC(dc));
+        let nb = CreateCompatibleBitmap(dc, w, h);
+        if nb.is_null() {
+            DeleteDC(src);
+            DeleteDC(mem);
+            return;
+        }
+        let (o1, o2) = (SelectObject(src, p.bmp as _), SelectObject(mem, nb as _));
+        SetStretchBltMode(mem, HALFTONE);
+        SetBrushOrgEx(mem, 0, 0, null_mut());
+        let s = (w as f32 / p.w as f32).max(h as f32 / p.h as f32);
+        let (sw, sh) = (((w as f32 / s) as i32).clamp(1, p.w), ((h as f32 / s) as i32).clamp(1, p.h));
+        StretchBlt(mem, 0, 0, w, h, src, (p.w - sw) / 2, (p.h - sh) / 2, sw, sh, SRCCOPY);
+        SelectObject(src, o1);
+        SelectObject(mem, o2);
+        DeleteDC(src);
+        DeleteDC(mem);
+        SCALED.with_borrow_mut(|v| {
+            if v.len() >= 24 {
+                for e in v.drain(..) {
+                    DeleteObject(e.1 as _);
+                }
+            }
+            v.push((key, nb as isize));
+        });
+        hbm = nb as isize;
+    }
+    let mem = CreateCompatibleDC(dc);
+    let o = SelectObject(mem, hbm as _);
+    BitBlt(dc, dst.left, dst.top, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, o);
+    DeleteDC(mem);
+}
+
+/// The smallest size (logical px) a style may shrink to on a small tile: still readable by touch. A line that does not
+/// fit at this size is left out, not made smaller.
+fn floor_px(st: td::Style) -> i32 {
+    match st {
+        td::Style::Caption => 11,
+        td::Style::Body | td::Style::Base => 13,
+        td::Style::Subtitle => 15,
+        td::Style::Title => 17,
+        td::Style::Subheader => 22,
+        td::Style::Header => 26,
+    }
+}
+
+/// The text lines of a face from (x, y) down to `bottom`; what does not fit whole is left out.
+unsafe fn draw_lines(dc: HDC, ls: &[td::Line], x: i32, y0: i32, w: i32, bottom: i32, k: f32, ink: u32, base: u32) {
+    let mut y = y0;
+    for l in ls {
+        let (px, wt) = l.style.spec();
+        let px = ((px as f32 * k).round() as i32).max(sc(floor_px(l.style)));
+        let (fnt, lh) = font(dc, px, wt, false);
+        SelectObject(dc, fnt);
+        SetTextColor(dc, if l.subtle { mix(ink, base, 0.4) } else { ink });
+        let t = wide(&l.text);
+        if !l.wrap {
+            if y + lh > bottom {
+                break;
+            }
+            let mut r = RECT { left: x, top: y, right: x + w, bottom: y + lh };
+            DrawTextW(dc, t.as_ptr(), -1, &mut r, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            y += lh;
+        } else {
+            let key = (fnv(&t), px, w);
+            let rows = match WRAPS.with_borrow(|c| c.get(&key).copied()) {
+                Some(r) => r,
+                None => {
+                    let mut m = RECT { left: 0, top: 0, right: w, bottom: 0 };
+                    DrawTextW(dc, t.as_ptr(), -1, &mut m, DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX);
+                    let r = ((m.bottom + lh - 1) / lh).max(1);
+                    WRAPS.with_borrow_mut(|c| {
+                        if c.len() > 1500 {
+                            c.clear();
+                        }
+                        c.insert(key, r);
+                    });
+                    r
+                }
+            };
+            let want = rows;
+            let cap = if l.max_lines > 0 { l.max_lines as i32 } else { i32::MAX };
+            let n = want.min(cap).min((bottom - y) / lh);
+            if n <= 0 {
+                break;
+            }
+            let mut r = RECT { left: x, top: y, right: x + w, bottom: y + n * lh };
+            DrawTextW(dc, t.as_ptr(), -1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+            y += n * lh;
+        }
+    }
+}
+
+/// One face over `rc` (the tile, moved by `dy`): picture, scrim, text.
+unsafe fn draw_one(dc: HDC, lv: Option<&Live>, face: &td::Face, rc: RECT, dy: i32, k: f32, ink: u32, base: u32, brand_h: i32) {
+    let r = RECT { left: rc.left, top: rc.top + dy, right: rc.right, bottom: rc.bottom + dy };
+    let pad = ((10.0 * k).round() as i32).max(sc(5));
+    let (mut ink, mut x, w) = (ink, r.left + pad, r.right - r.left - 2 * pad);
+    let top = r.top + pad;
+    let bottom = r.bottom - pad - if face.brand { brand_h + pad / 2 } else { 0 };
+    if let (Some(im), Some(lv)) = (&face.image, lv) {
+        match im.place {
+            td::Place::Inline => {
+                let side = (w * 38 / 100).min(bottom - top).max(0);
+                if !face.lines.is_empty() && side > 0 {
+                    blit_cover(dc, lv, im.idx, RECT { left: x, top, right: x + side, bottom: top + side });
+                    x += side + pad;
+                } else {
+                    blit_cover(dc, lv, im.idx, r);
+                    ink = 0x00FF_FFFF;
+                    OVER.set(true);
+                }
+            }
+            _ => {
+                blit_cover(dc, lv, im.idx, r);
+                let a = (im.overlay as u32 * 255 / 100) as u8;
+                if a > 0 {
+                    fill_a(dc, r, 0x0000_0000, a, 0);
+                }
+                // a darker foot, so the name and the text read on any picture
+                let foot = RECT { left: r.left, top: r.bottom - pad * 4 - brand_h * 2, right: r.right, bottom: r.bottom };
+                shade(dc, foot, 0, 150);
+                ink = 0x00FF_FFFF;
+                OVER.set(true);
+            }
+        }
+    }
+    let tw = (r.right - x - pad).max(0);
+    draw_lines(dc, &face.lines, x, top, tw, bottom, k, ink, base);
+}
+
+/// A black veil over `r` that grows from alpha `a0` at the top to `a1` at the bottom (a gradient, no hard edge).
+unsafe fn shade(dc: HDC, r: RECT, a0: u32, a1: u32) {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    if w <= 0 || h <= 1 {
+        return;
+    }
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return fill_a(dc, r, 0, a1 as u8 / 2, 0);
+    }
+    let gr = GpRect { X: r.left, Y: r.top, Width: w, Height: h };
+    let mut lb: *mut GpLineGradient = null_mut();
+    if GdipCreateLineBrushFromRectI(&gr, a0 << 24, a1 << 24, LinearGradientModeVertical, WrapModeTile, &mut lb) == 0 && !lb.is_null() {
+        GdipFillRectF(g, lb as *mut GpBrush, r.left as f32, r.top as f32, w as f32, h as f32);
+        GdipDeleteBrush(lb as *mut GpBrush);
+    }
+    GdipDeleteGraphics(g);
+}
+
+fn ease_out(t: f32) -> f32 {
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// The live face of a tile (and its brand line). false = nothing drawn: the caller draws the icon and the name.
+pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>), look: &Look, sz: TileSize, base: u32, ink: u32, rad: i32) -> bool {
+    if !look.shows(app, sz) {
+        return false;
+    }
+    let Some(si) = size_index(sz) else { return false };
+    let lv = live();
+    let tmp;
+    let faces: &[td::Face] = match &look.tiles {
+        Some(t) if t.has_faces() => &t.faces[si],
+        _ => {
+            tmp = builtin_cached(look.kind);
+            std::slice::from_ref(&*tmp)
+        }
+    };
+    let n = faces.len();
+    if n == 0 {
+        return false;
+    }
+    let (rw, rh) = (rc.right - rc.left, rc.bottom - rc.top);
+    let k = rw as f32 / if sz == TileSize::Medium { 150.0 } else { 310.0 };
+    let wave = (look.hash % WAVES as u64) as usize;
+    if n > 1 {
+        MASK.set(MASK.get() | 1 << wave);
+    }
+    let (raw, turned) = turn_state(wave, TICKS.get());
+    let (cur, mut prog) = (raw % n, 1.0f32);
+    if n > 1 && turned {
+        prog = (now_ms().saturating_sub(TURN_T0.get()) as f32 / TURN_MS as f32).clamp(0.0, 1.0);
+    }
+    SetBkMode(dc, TRANSPARENT as i32);
+    OVER.set(false);
+    let ipx = ((16.0 * k).round() as i32).max(sc(16));
+    let pad = ((10.0 * k).round() as i32).max(sc(5));
+    let moving = prog < 1.0 && n > 1 && !super::start::scroll_motion_active();
+    let image = faces[cur].image.is_some() || (moving && faces[(cur + n - 1) % n].image.is_some());
+    let saved = SaveDC(dc);
+    if moving || image {
+        let rg = if rad > 0 && !style().square() { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad) } else { CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom) };
+        ExtSelectClipRgn(dc, rg, RGN_AND);
+        DeleteObject(rg as _);
+        if moving && !image && faces[cur].brand {
+            // sliding text goes under the brand line, not over it
+            IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom - pad - ipx - pad / 2);
+        }
+    }
+    let lvr = lv.as_deref();
+    if moving {
+        BUSY.set(true);
+        let e = ease_out(prog);
+        draw_one(dc, lvr, &faces[(cur + n - 1) % n], rc, -(e * rh as f32) as i32, k, ink, base, ipx);
+        OVER.set(false);
+        draw_one(dc, lvr, &faces[cur], rc, ((1.0 - e) * rh as f32) as i32, k, ink, base, ipx);
+    } else {
+        draw_one(dc, lvr, &faces[cur], rc, 0, k, ink, base, ipx);
+    }
+    let over = OVER.get();
+    RestoreDC(dc, saved);
+    if image && rad > 0 {
+        stroke_a(dc, rc, pal().text, 90, rad, 1.0); // smooth the corners the (jagged) clip region left
+    }
+    // the brand line stays while the faces slide: the small icon and the name
+    if faces[cur].brand {
+        let col = if over { 0x00FF_FFFF } else { ink };
+        let by = rc.bottom - pad - ipx;
+        icon_at(dc, &app.1, rc.left + pad, by, ipx);
+        let reserve = badge_reserve(dc, rc, &look, sz);
+        let (nf, nh) = font(dc, ((13.0 * k).round() as i32).max(sc(12)), 400, false);
+        SelectObject(dc, nf);
+        let ty = by + (ipx - nh) / 2;
+        text(dc, &app.0, RECT { left: rc.left + pad + ipx + pad / 2, top: ty, right: rc.right - pad - reserve, bottom: ty + nh }, col, DT_LEFT);
+    }
+    true
+}
+
+/// The badge: a number or a glyph at the bottom right (on a small tile in a small pill, since the icon fills it).
+/// (scale, icon size, padding) of the badge of a tile.
+fn badge_k(rc: RECT, sz: TileSize) -> (f32, i32, i32) {
+    let small = sz == TileSize::Small;
+    let k = if small { 0.7 } else { (rc.right - rc.left) as f32 / if sz == TileSize::Medium { 150.0 } else { 310.0 } };
+    let pad = if small { sc(3) } else { ((10.0 * k).round() as i32).max(sc(5)) };
+    (k, ((16.0 * k).round() as i32).max(sc(if small { 14 } else { 16 })), pad)
+}
+
+fn badge_num(n: u32) -> String {
+    if n > 99 { "99+".to_string() } else { n.to_string() }
+}
+
+/// Room the badge takes at the right end of the name line (0 without a badge and on small tiles): the name stops before it.
+pub(super) unsafe fn badge_reserve(dc: HDC, rc: RECT, look: &Look, sz: TileSize) -> i32 {
+    let Some(b) = look.tiles.as_ref().and_then(|t| t.badge) else { return 0 };
+    if sz == TileSize::Small {
+        return 0;
+    }
+    let (k, ipx, pad) = badge_k(rc, sz);
+    let w = match b {
+        td::Badge::Num(n) => {
+            let (fnt, _) = font(dc, ((14.0 * k).round() as i32).max(sc(12)), 600, false);
+            text_size(dc, fnt, &badge_num(n as u32)).0
+        }
+        td::Badge::Glyph(_) => ipx,
+        td::Badge::None => 0,
+    };
+    w + pad / 2
+}
+
+pub(super) unsafe fn badge(dc: HDC, _f: &Fonts, rc: RECT, look: &Look, sz: TileSize, base: u32, ink: u32, faced: bool) {
+    let Some(b) = look.tiles.as_ref().and_then(|t| t.badge) else { return };
+    let small = sz == TileSize::Small;
+    let (k, ipx, pad) = badge_k(rc, sz);
+    let ink = if faced && OVER.get() { 0x00FF_FFFF } else { ink };
+    let veil = if ink == 0x00FF_FFFF { 0 } else { 0x00FF_FFFF };
+    SetBkMode(dc, TRANSPARENT as i32);
+    match b {
+        td::Badge::Num(n) => {
+            let s = badge_num(n as u32);
+            let (fnt, _) = font(dc, ((14.0 * k).round() as i32).max(sc(12)), 600, false);
+            let (tw, _) = text_size(dc, fnt, &s);
+            let bw = tw + if small { sc(8) } else { 0 };
+            let (right, bottom) = (rc.right - pad, rc.bottom - pad);
+            let r = RECT { left: right - bw, top: bottom - ipx, right, bottom };
+            if small {
+                fill_a(dc, r, veil, 120, ipx);
+            }
+            SelectObject(dc, fnt);
+            text(dc, &s, r, ink, DT_CENTER);
+        }
+        td::Badge::Glyph(g) => {
+            let (x, y) = (rc.right - pad - ipx, rc.bottom - pad - ipx);
+            if small {
+                let e = sc(2);
+                fill_a(dc, RECT { left: x - e, top: y - e, right: x + ipx + e, bottom: y + ipx + e }, veil, 120, ipx + 2 * e);
+            }
+            draw_glyph(dc, g, x, y, ipx, ink, if small { mix(base, veil, 0.3) } else { base });
+        }
+        td::Badge::None => {}
+    }
+}
+
+/// The twelve badge glyphs of Windows, drawn as small vector shapes (no font or picture needed). `cut` = the colour of
+/// the marks cut out of a filled shape.
+unsafe fn draw_glyph(dc: HDC, gl: td::Glyph, x: i32, y: i32, s: i32, ink: u32, cut: u32) {
+    let mut g: *mut GpGraphics = null_mut();
+    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+        return;
+    }
+    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+    GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+    let (xf, yf, sf) = (x as f32, y as f32, s as f32);
+    let (cx, cy, r) = (xf + sf / 2.0, yf + sf / 2.0, sf / 2.0 - 0.7);
+    let lw = (sf / 9.0).max(1.4);
+    let (mut pen, mut pen_c): (*mut GpPen, *mut GpPen) = (null_mut(), null_mut());
+    GdipCreatePen1(argb(ink, 255), lw, UnitPixel, &mut pen);
+    GdipCreatePen1(argb(cut, 255), lw, UnitPixel, &mut pen_c);
+    let mut solid: *mut GpSolidFill = null_mut();
+    GdipCreateSolidFill(argb(ink, 255), &mut solid);
+    let br = solid as *mut GpBrush;
+    let ring = |p: *mut GpPen| {
+        GdipDrawEllipse(g, p, cx - r, cy - r, 2.0 * r, 2.0 * r);
+    };
+    let disc = || {
+        GdipFillEllipse(g, br, cx - r, cy - r, 2.0 * r, 2.0 * r);
+    };
+    let line = |p: *mut GpPen, a: f32, b: f32, c: f32, d: f32| {
+        GdipDrawLine(g, p, a, b, c, d);
+    };
+    let bang = |p: *mut GpPen, top: f32| {
+        GdipDrawLine(g, p, cx, top, cx, yf + sf * 0.66);
+        GdipDrawLine(g, p, cx, yf + sf * 0.8, cx, yf + sf * 0.8 + 0.1);
+    };
+    match gl {
+        td::Glyph::Activity => {
+            ring(pen);
+            GdipFillEllipse(g, br, cx - r * 0.4, cy - r * 0.4, r * 0.8, r * 0.8);
+        }
+        td::Glyph::Alert => {
+            let pts = [PointF { X: cx, Y: yf + 1.0 }, PointF { X: xf + sf - 1.0, Y: yf + sf - 1.5 }, PointF { X: xf + 1.0, Y: yf + sf - 1.5 }];
+            GdipDrawPolygon(g, pen, pts.as_ptr(), 3);
+            bang(pen, yf + sf * 0.38);
+        }
+        td::Glyph::Attention => {
+            ring(pen);
+            bang(pen, yf + sf * 0.25);
+        }
+        td::Glyph::Error => {
+            disc();
+            let d = r * 0.42;
+            line(pen_c, cx - d, cy - d, cx + d, cy + d);
+            line(pen_c, cx - d, cy + d, cx + d, cy - d);
+        }
+        td::Glyph::Available => {
+            disc();
+            line(pen_c, cx - r * 0.45, cy, cx - r * 0.1, cy + r * 0.38);
+            line(pen_c, cx - r * 0.1, cy + r * 0.38, cx + r * 0.5, cy - r * 0.35);
+        }
+        td::Glyph::Away => {
+            ring(pen);
+            line(pen, cx, cy, cx, cy - r * 0.6);
+            line(pen, cx, cy, cx + r * 0.45, cy);
+        }
+        td::Glyph::Busy => disc(),
+        td::Glyph::Unavailable => {
+            ring(pen);
+            line(pen, cx - r * 0.7, cy + r * 0.7, cx + r * 0.7, cy - r * 0.7);
+        }
+        td::Glyph::NewMessage => {
+            GdipDrawRectangle(g, pen, xf + 1.0, yf + sf * 0.2, sf - 2.0, sf * 0.6);
+            line(pen, xf + 1.0, yf + sf * 0.2, cx, yf + sf * 0.55);
+            line(pen, cx, yf + sf * 0.55, xf + sf - 1.0, yf + sf * 0.2);
+        }
+        td::Glyph::Paused => {
+            GdipFillRectangle(g, br, xf + sf * 0.22, yf + sf * 0.15, sf * 0.2, sf * 0.7);
+            GdipFillRectangle(g, br, xf + sf * 0.58, yf + sf * 0.15, sf * 0.2, sf * 0.7);
+        }
+        td::Glyph::Playing => {
+            let pts = [PointF { X: xf + sf * 0.25, Y: yf + sf * 0.1 }, PointF { X: xf + sf * 0.9, Y: cy }, PointF { X: xf + sf * 0.25, Y: yf + sf * 0.9 }];
+            GdipFillPolygon2(g, br, pts.as_ptr(), 3);
+        }
+        td::Glyph::Alarm => {
+            GdipDrawEllipse(g, pen, cx - r * 0.78, cy - r * 0.62, r * 1.56, r * 1.56);
+            line(pen, cx, cy + r * 0.16, cx, cy - r * 0.3);
+            line(pen, cx, cy + r * 0.16, cx + r * 0.35, cy + r * 0.16);
+            GdipFillEllipse(g, br, xf, yf, sf * 0.3, sf * 0.3);
+            GdipFillEllipse(g, br, xf + sf * 0.7, yf, sf * 0.3, sf * 0.3);
+        }
+    }
+    GdipDeleteBrush(br);
+    GdipDeletePen(pen);
+    GdipDeletePen(pen_c);
+    GdipDeleteGraphics(g);
+}

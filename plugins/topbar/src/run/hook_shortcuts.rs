@@ -255,6 +255,14 @@ pub(super) unsafe fn handle_shortcuts(k: &KBDLLHOOKSTRUCT, down0: bool) -> bool 
         }
         return true;
     }
+    // Win+C: our Windows 8.1 Charms bar
+    if cur == sc::MOD_WIN && k.vkCode == b'C' as u32 && !held(VK_CONTROL) && !held(VK_MENU) && !held(VK_SHIFT) {
+        if down0 && WIN_HELD.swap(k.vkCode, Relaxed) != k.vkCode {
+            eat_win();
+            PostMessageW(BAR.load(Relaxed) as HWND, windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46, 0, 0);
+        }
+        return true;
+    }
     // Show or hide the taskbar (unbound by default, configurable in Shortcuts, #2950)
     if matches_bar_toggle(&sc::cached_table(), cur, k.vkCode) {
         if first_press(&WIN_HELD, k.vkCode, down0) { eat_win(); PostMessageW(BAR.load(Relaxed) as HWND, BAR_TOGGLE, 0, 0); }

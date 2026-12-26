@@ -242,6 +242,7 @@ pub(super) fn run() {
         SetTimer(hwnd, 1, 1000, None); // status poll; windows come from win_event
         SetTimer(hwnd, LANG_TIMER, lang::LANG_IDLE_MS, None); // lang_ready / sync_poll_rate speed up only for Chinese IME or active elevated drag
         BAR.store(hwnd as isize, Relaxed);
+        crate::charms_host::start(GetModuleHandleW(null())); // our 8.1 charms, appswitcher and pane hosts
         touchpad::start(hwnd); // the three-finger swipes Explorer cannot do (or does with its own switcher) without its taskbar
         i18n::shortcuts::allow_broadcast(hwnd as _); // the bar may run elevated, rust-shortcuts does not
         shared::let_users_write();

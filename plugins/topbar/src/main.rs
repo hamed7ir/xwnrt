@@ -24,6 +24,11 @@ use std::{
 extern crate winrust_common;
 use winrust_common as i18n;
 use winrust_common::style::{Style, card, on_accent, pal, rgb, style, ui_face};
+mod charms; // our fork's 8.1 charms (bar, search, settings, action center, switcher)
+mod charms_host; // charms <-> bar adapter
+mod wheelrouter; // wheel routing to open Start/charms panes
+mod xbridge; // root bridges for charms
+mod xstart; // our fork Start family (Win8.1/10/11/7 tiles + live tiles), ported onto 0.9.0
 mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod rec; // screen recording into an MP4 file
@@ -128,6 +133,13 @@ mod start_program; // the program Start opens instead of ours
 #[cfg(test)]
 mod main_tests;
 use geometry::*;
+
+// Re-exports for our ported Start modules (`crate::winaccent`, `crate::open_start_app`, ...).
+pub(crate) use xstart::{start81_swatches, winaccent};
+pub(crate) use xstart::paint_g_for;
+pub(crate) use xbridge::{exec_program, switcher_app_menu};
+pub(crate) use xstart::compat::{msix_app_id, open_start_app, taskbar_pin_active, taskbar_pin_path, taskbar_unpin_path};
+
 pub(crate) use options::*;
 use popups::*;
 use switcher::*;

@@ -108,11 +108,12 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
             }
         }
         WIN_START => {
-            // wp 1: the program chosen for Start did not start
-            if wp == 1 || !start_program::open_chosen() { fly::toggle(fly::Kind::Start) }
+            // our ported Start family (Win8.1/10/11/7) instead of upstream's fly::start
+            if wp == 1 || !start_program::open_chosen() { crate::xstart::host::toggle() }
             dim::wake(hwnd);
         }
-        ALT_TAB => { dim::wake(hwnd); alt_tab(wp == 1); }
+        ALT_TAB => { dim::wake(hwnd); crate::charms::alt_tab(wp == 1); }
+        m if m == windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 46 => { dim::wake(hwnd); crate::charms::open(crate::charms::Pane::Charms); }
         WIN_TAB => {
             toggle_task_grid();
             dim::wake(hwnd);
@@ -142,7 +143,7 @@ pub(super) unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, l
         hist::READ => hist::read_done(),
         NEXT_LANG => next_lang(hwnd, wp == 1),
         TILE_WINDOWS => tile_windows(), TILER => tiler::command(wp), HDR_DONE => quick::hdr_notice(hwnd, wp),
-        ALT_UP if wp == 2 => alt_close(SW.with_borrow(|(_, i)| *i)), ALT_UP => alt_done(wp == 1),
+        ALT_UP if wp == 2 => crate::charms::alt_close(), ALT_UP => crate::charms::alt_done(wp == 1),
         VOLUME_READ => { take_volume(); repaint_if_changed(hwnd, false); if matches!(fly::open_kind(), Some(fly::Kind::Volume | fly::Kind::Quick)) { fly::invalidate(); } }
         BRIGHTNESS_READ => popups::brightness_osd_read(hwnd, wp, lp),
         TOAST => {

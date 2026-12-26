@@ -119,3 +119,11 @@ pub(crate) unsafe fn toggle_mute() {
     }
 }
 
+
+pub(crate) fn cached_volume() -> i32 {
+    VOL.get().0
+}
+
+pub(crate) unsafe fn set_volume_live(v: i32) {
+    unsafe { set_volume(v) };
+}

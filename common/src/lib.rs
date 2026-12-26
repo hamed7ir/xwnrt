@@ -456,3 +456,26 @@ mod tests {
         assert_eq!(super::win11(), super::windows_build() >= 22000);
     }
 }
+
+/// Poison-tolerant mutex lock (a panic while painting must not wedge every later lock).
+pub fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn is_bare_tool_name(name: &str) -> bool {
+    !name.is_empty() && name != ".." && !name.contains("..") && !name.contains(['\\', '/', ':'])
+}
+
+/// Full path to a System32 tool (`shutdown.exe`, `taskkill.exe`, ...).
+pub fn system_tool(file_name: &str) -> std::path::PathBuf {
+    if !is_bare_tool_name(file_name) { return std::path::PathBuf::from(file_name); }
+    use std::os::windows::ffi::OsStringExt;
+    let mut buf = vec![0u16; 512];
+    let n = unsafe { windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let dir = if n > 0 && n < buf.len() {
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))
+    } else {
+        std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows")).join("System32")
+    };
+    dir.join(file_name)
+}

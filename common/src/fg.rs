@@ -174,3 +174,25 @@ mod tests {
         assert!(!should_attach(100, 200, true));
     }
 }
+
+/// Brings a window to the front with thread-input attachment when Windows would otherwise refuse SetForegroundWindow.
+pub fn soft(h: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if SetForegroundWindow(h) != 0 && GetForegroundWindow() == h {
+            SetFocus(h);
+            return;
+        }
+        let me = GetCurrentThreadId();
+        let ft = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        let attach = ft != 0 && ft != me && AttachThreadInput(me, ft, 1) != 0;
+        SetForegroundWindow(h);
+        if attach {
+            AttachThreadInput(me, ft, 0);
+        }
+        if GetForegroundWindow() == h {
+            SetFocus(h);
+        }
+    }
+}
