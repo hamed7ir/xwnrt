@@ -13,6 +13,7 @@ use windows_sys::Win32::Graphics::GdiPlus::{
     BitmapData, CompositingQualityDefault, CompositingQualityHighQuality, CompositingQualityHighSpeed,
     GdipBitmapLockBits, GdipBitmapUnlockBits, GdipCreateBitmapFromHBITMAP,
     GdipCreateBitmapFromScan0, GdipCreateFromHDC, GdipDeleteGraphics, GdipDisposeImage, GdipDrawImagePoints, GdipDrawImagePointsRectI, GdipDrawImageRectI,
+    GdipFlush, FlushIntentionFlush,
     GdipDrawImageRectRectI, GdipGetImageHeight, GdipGetImageWidth, GdipLoadImageFromFile, GdipLoadImageFromStream,
     GdipSetCompositingQuality, GdipSetInterpolationMode, GpBitmap, GpGraphics, GpImage,
     InterpolationModeBilinear, InterpolationModeDefault, InterpolationModeHighQualityBicubic,
@@ -1422,6 +1423,10 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
                 let old_p = SelectObject(mem_p, bmp_plain);
                 let saved = SaveDC(dc);
                 SelectClipRgn(dc, null_mut());
+                let sg = paint_g_for(dc);
+                if !sg.is_null() {
+                    GdipFlush(sg, FlushIntentionFlush);
+                }
                 GdiFlush();
                 BitBlt(mem_p, 0, 0, cx.w, cx.h, dc, 0, 0, SRCCOPY);
                 RestoreDC(dc, saved);
