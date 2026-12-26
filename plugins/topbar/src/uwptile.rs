@@ -331,13 +331,11 @@ static TX: LazyLock<Option<SyncSender<Job>>> = LazyLock::new(|| {
     }).ok().map(|_| tx)
 });
 
-/// Called on Start close (same lifetime as livetile's picture cache): bumps generation so in-flight worker results for the
-/// old session are discarded instead of repopulating the cache, and frees cached pre-scaled bitmaps.
+/// Called on Start close. Keep the bounded exact-size logo and manifest caches: jobs are already backgrounded and their
+/// results remain valid for the next warm open. Discarding them made every open decode the same Store artwork again and
+/// caused a second wave of full-screen repaints. Negative results are retried on the next open in case a package was busy.
 pub(crate) fn end() {
-    GEN.fetch_add(1, SeqCst);
-    CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
     FAILED.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    MANIFESTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
 }
 
 unsafe fn package_roots_for_family(family: &str) -> Vec<PathBuf> {

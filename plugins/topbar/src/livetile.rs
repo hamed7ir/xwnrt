@@ -93,7 +93,7 @@ pub(super) type Look = Arc<Entry>;
 thread_local! {
     static LOCAL: RefCell<(u32, Option<Arc<Live>>)> = const { RefCell::new((0, None)) };
     static KEYS: RefCell<HashMap<Vec<u16>, Look>> = RefCell::new(HashMap::new());
-    // Persistent across DB re-reads (cleared on Start close): resolving .lnk AUMID does COM and must never run per frame.
+    // Persistent across DB re-reads and warm Start opens: resolving .lnk AUMID does COM and must never run per frame.
     static AUMID_CACHE: RefCell<HashMap<(Vec<u16>, String), Option<String>>> = RefCell::new(HashMap::new());
     static APPS_CACHE: RefCell<Option<Vec<(String, String)>>> = RefCell::new(None);
     static SCALED: RefCell<Vec<((usize, i32, i32), isize)>> = const { RefCell::new(Vec::new()) }; // picture fitted to a tile
@@ -298,8 +298,9 @@ pub(super) fn paint_begin() {
     BUILTIN.set((false, 0));
 }
 
-/// Start closed: the decoded pictures, their scaled copies, the faces' fonts and the per-app caches go (the next open
-/// reads again: the 8.1 screen's pictures could hold tens of MB on a 2 GB tablet).
+/// Start closed: release size-dependent drawing caches, but keep the bounded live database/picture cache and Store ID
+/// resolutions. The next `begin()` still checks the source signature on a worker; clearing these made every warm open
+/// repeat per-tile COM lookups and image decoding on its first frames (latency grew linearly with the tile count).
 pub(super) fn end() {
     SCALED.with_borrow_mut(|s| {
         for e in s.drain(..) {
@@ -313,19 +314,18 @@ pub(super) fn end() {
     });
     LOCAL.set((u32::MAX, None));
     KEYS.with_borrow_mut(|k| k.clear());
-    AUMID_CACHE.with_borrow_mut(|m| m.clear());
-    APPS_CACHE.with_borrow_mut(|c| *c = None);
     WRAPS.with_borrow_mut(|w| w.clear());
     BFACE.set(None);
-    if let Ok(mut s) = SHARED.lock() {
-        *s = None; // with no data the next read reads again (it stops early only when data is there)
-    }
 }
 
 /// Clears cached live-tile faces and decoded data so tiles rebuild from fresh sources (Settings > Tiles > Clear personal
 /// info from my tiles). Runtime-only user action; never called from unit tests. Off-list preferences are kept intact.
 pub(crate) fn clear_personal_faces() {
     end();
+    // This explicit privacy action is stronger than an ordinary close: drop retained pictures and metadata immediately.
+    if let Ok(mut s) = SHARED.lock() {
+        *s = None;
+    }
     LAST_READ.set(0);
     if let Ok(mut s) = LAST_SIG.lock() {
         *s = 0;
@@ -436,7 +436,7 @@ fn resolve_uwp_aumid(path_w: &[u16], name: &str) -> Option<String> {
         .or_else(|| super::uwptile::match_apps_folder_name(name, &apps))
 }
 
-/// Store AUMID for an app entry (see `resolve_uwp_aumid`). Cached per (path, name) for the Start session so COM runs once.
+/// Store AUMID for an app entry (see `resolve_uwp_aumid`). Bounded and cached per (path, name) across warm opens.
 fn uwp_aumid_of(path_w: &[u16], name: &str) -> Option<String> {
     let key = (path_w.to_vec(), name.to_ascii_lowercase());
     if let Some(cached_aumid) = AUMID_CACHE.with_borrow(|m| m.get(&key).cloned()) {

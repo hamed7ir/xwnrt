@@ -192,6 +192,27 @@ thread_local! {
     static APPS_KEY: Cell<(u32, u32, bool, bool)> = const { Cell::new((u32::MAX, u32::MAX, false, false)) };
     /// Last Apps-view frame's scroll/layout identity for blit-scroll reuse of `MEM`'s body pixels.
     static APPS_SHIFT: Cell<Option<AppsShiftPrev>> = const { Cell::new(None) };
+    /// Last plain Home frame's scroll/layout identity; live/icon/hover changes force a complete repaint instead.
+    static HOME_SHIFT: Cell<Option<HomeShiftPrev>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct HomeShiftPrev {
+    key: (i32, i32, i32, i32, u64, u32, u32),
+    scroll: i32,
+    geo: (i32, i32, i32, i32),
+    focus: usize,
+    focus_mark: bool,
+    over: Option<Act>,
+    bgc: u32,
+    accent: u32,
+    full: bool,
+}
+
+/// Content arriving asynchronously can otherwise survive in a shifted back-buffer after its fallback should be gone.
+pub(super) fn invalidate_scroll_reuse() {
+    APPS_SHIFT.set(None);
+    HOME_SHIFT.set(None);
 }
 
 #[derive(Clone, Copy)]
@@ -465,16 +486,18 @@ static DESKTOP_CAP_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 static DESKTOP_DONE: std::sync::Mutex<Option<(isize, i32, i32)>> = std::sync::Mutex::new(None);
 
 /// Swaps a background-captured desktop thumbnail into DESKTOP_BG on the UI thread (frees the old bitmap).
-fn drain_desktop_bg() {
-    if cfg!(test) { return; }
+fn drain_desktop_bg() -> bool {
+    if cfg!(test) { return false; }
     let next = DESKTOP_DONE.lock().unwrap_or_else(|e| e.into_inner()).take();
     if let Some((bmp, w, h)) = next {
-        if bmp == 0 { return; }
+        if bmp == 0 { return false; }
         let old = DESKTOP_BG.replace((bmp, w, h));
         if old.0 != 0 && old.0 != bmp {
             unsafe { DeleteObject(old.0 as _) };
         }
+        return true;
     }
+    false
 }
 
 /// Refreshes the Desktop tile's tiny screen thumbnail OFF the UI thread: a full 1080p HALFTONE + CAPTUREBLT screen
@@ -4436,9 +4459,19 @@ fn rc_overlaps(a: &RECT, b: &RECT) -> bool {
     a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom
 }
 
+/// Restores only the stationary Home backdrop exposed by a horizontal tile-body shift.
+unsafe fn home_background_rect(dc: HDC, cx: &Ctx, bgc: u32, rc: RECT) {
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom);
+    background(dc, cx, bgc);
+    RestoreDC(dc, saved);
+}
+
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
     let _profile = start_profile::span(start_profile::Phase::Win81);
-    drain_desktop_bg();
+    if drain_desktop_bg() {
+        HOME_SHIFT.set(None);
+    }
     let (w, h) = (cx.w, cx.h);
     let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
     let bgc = bg_color();
@@ -4453,7 +4486,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     if item_launching() && launch_backdrop_ready() {
         // Frames 2..N of tile launch: the cached veiled backdrop covers the whole screen, so no Start body/header/footer
         // painting is needed at all. Hit list stays empty so taps mid-launch cannot trigger underlying tiles.
-        APPS_SHIFT.set(None);
+        invalidate_scroll_reuse();
         paint_item_launch(dc, cx, f);
         return (Vec::new(), Vec::new(), 4);
     }
@@ -4463,8 +4496,10 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let apps_view = !searching && cx.view == View::AllApps;
     let apps_mode = searching || apps_view;
     if !apps_mode {
+        // Home may shift the old pixels below. Its background is painted only after that decision, never before the blit.
         APPS_SHIFT.set(None);
-        background(dc, cx, bgc);
+    } else {
+        HOME_SHIFT.set(None);
     }
     let mut v: Vec<(RECT, Act)> = Vec::with_capacity(512);
     let mut focus: Vec<Act> = Vec::with_capacity(512);
@@ -4764,15 +4799,67 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 group_has_sel[p.group] = true;
             }
         }
+
+        // Home gets the same retained-pixel scrolling as Apps: shift the last complete tile body and redraw only the
+        // exposed strip. Any live-face turn, hover/fade, pending icon, overlay or layout change takes the full path.
+        let body_box = RECT { left: area.left, top: area.top, right: area.right, bottom: foot_top - sc(2) };
+        let clip_covers_body = rect_covers(&paint_clip, &body_box);
+        let plain_chrome = !bar_open
+            && !personalizing()
+            && !item_launching()
+            && !cx.user
+            && !cx.power
+            && !SORT_MENU_OPEN.get()
+            && !alphabet_open()
+            && GROUP_BAR.get().is_none()
+            && lifted().is_none()
+            && !pressing()
+            && voff == 0
+            && !super::livetile::turning_now();
+        let mut shift_strip: Option<RECT> = None;
+        let mut shift_blt: Option<(i32, i32, i32)> = None;
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body {
+            if let Some(prev) = HOME_SHIFT.get() {
+                let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
+                if prev.full && prev.key == lay.key && prev.geo == geo && prev.focus == cx.focus && prev.focus_mark == focus_shown() && prev.over == cx.over && prev.bgc == bgc && prev.accent == accent() {
+                    if let Some((s, dst_x, src_x, blt_w)) = winrust_common::scroll::hscroll_shift(geo, prev.scroll, scroll) {
+                        shift_strip = Some(RECT { left: s.0, top: s.1, right: s.2, bottom: s.3 });
+                        shift_blt = Some((dst_x, src_x, blt_w));
+                    }
+                }
+            }
+        }
+        if let (Some((dst_x, src_x, blt_w)), Some(strip)) = (shift_blt, shift_strip) {
+            let sg = crate::paint_g_for(dc);
+            if !sg.is_null() {
+                GdipFlush(sg, FlushIntentionFlush);
+            }
+            GdiFlush();
+            if BitBlt(dc, dst_x, body_box.top, blt_w, body_box.bottom - body_box.top, dc, src_x, body_box.top, SRCCOPY) != 0 {
+                GdiFlush();
+                home_background_rect(dc, cx, bgc, strip);
+            } else {
+                shift_strip = None;
+            }
+        }
+        if shift_strip.is_none() {
+            background(dc, cx, bgc);
+        }
+        let draw_clip = shift_strip.unwrap_or(paint_clip);
         let hit_clip = if voff != 0 { area } else { screen_rc };
         let body_clip = SaveDC(dc);
         IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+        if let Some(strip) = shift_strip {
+            // An item crossing the strip must not blend its retained half a second time (notably caption glyphs).
+            IntersectClipRect(dc, strip.left, strip.top, strip.right, strip.bottom);
+        }
         for cap in &lay.caps {
             let l = cap.x - scroll;
             if l + cap.w <= 0 || l >= w {
                 continue;
             }
             let rect = RECT { left: l, top: ty - sc(CAP) + voff, right: l + cap.w, bottom: ty - sc(4) + voff };
+            let draw_cap = if shift_strip.is_some() { rc_overlaps(&draw_clip, &rect) } else { in_dirty(&rect) };
             if let Some(gi) = cap.group {
                 if GROUP_BAR.get() == Some(GroupBar::Caption(gi)) {
                     stroke_a(dc, rect, WHITE, 235, sc(4), sc(2) as f32);
@@ -4785,10 +4872,12 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                     continue;
                 }
                 let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
-                SelectObject(dc, f.get(16, 300, false));
-                group_caption(dc, cx, f.get(16, 300, false), rect, gi, &cap.title, &default, dim);
+                if draw_cap {
+                    SelectObject(dc, f.get(16, 300, false));
+                    group_caption(dc, cx, f.get(16, 300, false), rect, gi, &cap.title, &default, dim);
+                }
                 push_clipped(&mut v, rect, hit_clip, Act::Model(M_GROUP + gi as u16));
-            } else {
+            } else if draw_cap {
                 SelectObject(dc, f.get(16, 300, false));
                 text(dc, &cap.title, rect, dim, DT_LEFT);
             }
@@ -4819,9 +4908,11 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 keep_in_view(cx, k, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
             }
             if rc.right > 0 && rc.left < w {
+                // `fring` extends three logical pixels beyond the tile, so include that outline at a strip boundary.
+                let draw_rc = RECT { left: rc.left - sc(3), top: rc.top - sc(3), right: rc.right + sc(3), bottom: rc.bottom + sc(3) };
                 if p.list == LIST_DESKTOP {
                     push_clipped(&mut v, rc, hit_clip, Act::Desktop);
-                    if in_dirty(&rc) {
+                    if rc_overlaps(&draw_clip, &draw_rc) {
                         let desktop_lifted = lifted().is_some() && super::pin_index(super::start::DESKTOP_PIN_PATH) == lifted();
                         if desktop_lifted {
                             lift_slot(dc, rc);
@@ -4837,7 +4928,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 }
                 if let Some(app) = d.item(p.list, p.i) {
                     push_clipped(&mut v, rc, hit_clip, p.a);
-                    if in_dirty(&rc) {
+                    if rc_overlaps(&draw_clip, &draw_rc) {
                         if lifted() == Some(p.i) && p.list == LIST_PINNED {
                             lift_slot(dc, rc);
                         } else {
@@ -4855,6 +4946,17 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         focus.extend_from_slice(&lay.focus);
         lift_draw(dc, cx, f, d, step, gap);
         lift_scroll(0);
+        HOME_SHIFT.set(Some(HomeShiftPrev {
+            key: lay.key,
+            scroll,
+            geo: (body_box.left, body_box.top, body_box.right, body_box.bottom),
+            focus: cx.focus,
+            focus_mark: focus_shown(),
+            over: cx.over,
+            bgc,
+            accent: accent(),
+            full: clip_covers_body && plain_chrome && !icons_pending() && super::hv_idle() && !super::livetile::turning_now(),
+        }));
         HOME.set(lay);
     }
 
@@ -5129,7 +5231,7 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).
 pub(super) fn begin() {
-    APPS_SHIFT.set(None);
+    invalidate_scroll_reuse();
     clear_selection();
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG and PATTERN_BG bitmaps across opens: keys (size, accent, bg, pattern, blur, DLL_GEN) decide
@@ -5161,7 +5263,7 @@ pub(super) fn begin() {
 
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
 pub(super) fn end() {
-    APPS_SHIFT.set(None);
+    invalidate_scroll_reuse();
     clear_selection();
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG across closes too (freed on next atomic swap when its key changes).
@@ -6165,6 +6267,47 @@ mod phase3_tests {
                 if let Some(dir) = &shot_dir {
                     save_bmp(dir, "start_home_header_desktop.bmp", w, h, bits as *const u32);
                 }
+
+                // A narrow Home viewport forces horizontal content off screen. Reuse one frame's pixels for the scroll,
+                // then render the identical state from scratch and require exact pixels in the real paint entry point.
+                let narrow_w = 640;
+                let cx_narrow = Ctx { w: narrow_w, note: cx_home.note.clone(), ..cx_home };
+                HOME.take();
+                invalidate_scroll_reuse();
+                scroll_to(0, 0);
+                super::super::start::set_icon_budget_for_test(2000);
+                paint(dc, &cx_narrow, &base_data, &f);
+                GdipFlush(crate::paint_g_for(dc), FlushIntentionFlush);
+                GdiFlush();
+                assert!(HOME_SHIFT.get().is_some_and(|p| p.full && p.scroll == 0), "initial narrow Home frame must be reusable");
+                // Only the body is reused; the account picture in the fixed header may arrive between these paints.
+                let body_top = sc(HEAD);
+                let body_bottom = h - sc(FOOT);
+                let copy_narrow = || -> Vec<u32> {
+                    let src = std::slice::from_raw_parts(bits as *const u32, (w * h) as usize);
+                    (body_top..body_bottom).flat_map(|y| src[(y * w) as usize..(y * w + narrow_w) as usize].iter().copied()).collect()
+                };
+                let initial = copy_narrow();
+                scroll_to(0, 120);
+                paint(dc, &cx_narrow, &base_data, &f);
+                GdipFlush(crate::paint_g_for(dc), FlushIntentionFlush);
+                GdiFlush();
+                let shifted = copy_narrow();
+                if let Some(dir) = &shot_dir { save_bmp(dir, "home-scroll-shifted.bmp", w, h, bits as *const u32); }
+                assert_eq!(HOME_SHIFT.get().map(|p| p.scroll), Some(120));
+                invalidate_scroll_reuse();
+                paint(dc, &cx_narrow, &base_data, &f);
+                GdipFlush(crate::paint_g_for(dc), FlushIntentionFlush);
+                GdiFlush();
+                let fresh = copy_narrow();
+                if let Some(dir) = &shot_dir { save_bmp(dir, "home-scroll-fresh.bmp", w, h, bits as *const u32); }
+                if let Some(i) = shifted.iter().zip(&fresh).position(|(a, b)| a != b) {
+                    let x = i % narrow_w as usize;
+                    panic!("Home blit-scroll body differs at x={}, y={}: {:08x} != {:08x}; old source {:08x}", x, body_top as usize + i / narrow_w as usize, shifted[i], fresh[i], initial[i + 120]);
+                }
+                HOME.take();
+                invalidate_scroll_reuse();
+                scroll_to(0, 0);
 
                 // ---- Scene B: Start selection (Desktop tile selected) -> lime accent bar (Unpin, Resize, Customize) + Name group.
                 let mut p2 = p;

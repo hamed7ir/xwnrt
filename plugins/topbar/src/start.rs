@@ -420,7 +420,11 @@ pub(super) fn tick() -> bool {
     let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
     let now = (APPS_GEN.load(Relaxed), pins, note);
     let changed = SEEN.replace(now) != now;
-    (tile_model() && super::livetile::tick()) | changed
+    let live_changed = tile_model() && super::livetile::tick();
+    if live_changed || changed {
+        super::start81::invalidate_scroll_reuse();
+    }
+    live_changed | changed
 }
 
 /// The panel size in logical px for the windowed models (the 8.1 screen uses `screen()`). A model's own size shrinks to

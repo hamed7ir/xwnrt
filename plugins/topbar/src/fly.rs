@@ -1746,19 +1746,25 @@ pub fn toggle(k: Kind) {
         if k == Kind::Start {
             start::open_trace(&format!("open-pre-show ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
         }
+        if k == Kind::Start {
+            OPEN_FIRST_HW.set(hw as isize);
+            OPEN_FIRST_T0.set(Some(open_t0));
+        }
         if preview {
             ShowWindow(hw, SW_SHOWNOACTIVATE);
         } else {
             ShowWindow(hw, SW_SHOW);
+            if k == Kind::Start {
+                start::open_trace(&format!("open-show-window ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
+            }
             if fullscreen_start {
                 UpdateWindow(hw); // draw the complete Start frame synchronously on first show
+                start::open_trace(&format!("open-sync-paint ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
             }
             force_fg(hw);
         }
         if k == Kind::Start {
             start::open_trace(&format!("open-shown ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
-            OPEN_FIRST_HW.set(hw as isize);
-            OPEN_FIRST_T0.set(Some(open_t0));
         }
         SetTimer(hw, 1, 1000, None);
         if !fullscreen_start {
@@ -3399,6 +3405,7 @@ unsafe extern "system" fn sd_proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             return 0;
         }
         WM_START_ICONS => {
+            start81::invalidate_scroll_reuse();
             if !ICON_REDRAW.get() && SetTimer(hw, 8, 32, None) != 0 { ICON_REDRAW.set(true); }
             return 0;
         }
@@ -3908,6 +3915,7 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
         }
         WM_START_ICONS if k == Kind::Start => {
+            start81::invalidate_scroll_reuse();
             if !ICON_REDRAW.get() && SetTimer(hw, 8, 32, None) != 0 { ICON_REDRAW.set(true); }
         }
         WM_TIMER if wp == 8 && k == Kind::Start => {
