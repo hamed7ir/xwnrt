@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     },
 };
 
-const _: () = assert!(size_of::<usize>() == 8, "the PEB offsets below are 64-bit"); // shortcut: x64 and ARM64 (same layout), add the x86 offsets if a 32-bit build appears
+// PEB / RTL_USER_PROCESS_PARAMETERS offsets differ between 64-bit and 32-bit (x86 / ARM32); selected below by pointer width.
 
 #[link(name = "ntdll")]
 unsafe extern "system" {
@@ -92,20 +92,25 @@ pub fn pids(name: &str) -> Vec<u32> {
 unsafe fn cmdline_handle(h: *mut c_void) -> Option<String> {
     unsafe {
         let read = |addr: usize, buf: *mut c_void, n: usize| ReadProcessMemory(h, addr as *const c_void, buf, n, null_mut()) != 0;
+        const PTR: usize = size_of::<usize>();
+        const PEB_PARAMS: usize = if PTR == 8 { 0x20 } else { 0x10 };
+        const PARAMS_CMDLINE: usize = if PTR == 8 { 0x70 } else { 0x40 };
         let mut pbi = [0usize; 6]; // PROCESS_BASIC_INFORMATION: [1] = PebBaseAddress
-        if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), 48, null_mut()) != 0 {
+        if NtQueryInformationProcess(h, 0, pbi.as_mut_ptr().cast(), (6 * PTR) as u32, null_mut()) != 0 {
             return None;
         }
         let mut params = 0usize; // PEB.ProcessParameters
-        if !read(pbi[1] + 0x20, (&mut params as *mut usize).cast(), 8) {
+        if !read(pbi[1] + PEB_PARAMS, (&mut params as *mut usize).cast(), PTR) {
             return None;
         }
-        let mut us = [0u8; 16]; // RTL_USER_PROCESS_PARAMETERS.CommandLine, a UNICODE_STRING: len u16, max u16, pad, buffer ptr
-        if !read(params + 0x70, us.as_mut_ptr().cast(), 16) {
+        // RTL_USER_PROCESS_PARAMETERS.CommandLine, a UNICODE_STRING: len u16, max u16 (+ pad on 64-bit), buffer ptr
+        let mut us = [0usize; 2];
+        if !read(params + PARAMS_CMDLINE, us.as_mut_ptr().cast(), 2 * PTR) {
             return None;
         }
-        let len = crate::utf16::whole_units(u16::from_le_bytes([us[0], us[1]]) as usize);
-        let buf = usize::from_le_bytes(us[8..16].try_into().ok()?);
+        let lb = us[0].to_le_bytes();
+        let len = crate::utf16::whole_units(u16::from_le_bytes([lb[0], lb[1]]) as usize);
+        let buf = us[1];
         let mut w = vec![0u16; len / 2];
         if !read(buf, w.as_mut_ptr().cast(), len) {
             return None;
