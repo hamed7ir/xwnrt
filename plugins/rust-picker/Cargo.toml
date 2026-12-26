@@ -1,0 +1,13 @@
+# The file picker (WinRust RT, MIT OR Apache-2.0): rust-picker.exe (the window) and winrust_picker.dll (the proxy that
+# stands in for Windows' Open / Save dialog inside other programs, through a TreatAs of CLSID_FileOpenDialog /
+# CLSID_FileSaveDialog). Its own workspace like rust-search: panic stays "unwind", so the proxy turns a panic into an
+# error code instead of taking the host program down.
+[workspace]
+members = ["proxy", "app"]
+resolver = "3"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

@@ -10,6 +10,18 @@ use std::path::PathBuf;
 mod i18n;
 #[cfg(feature = "audio")]
 pub mod audio;
+pub mod virtual_desktops;
+pub mod scrollbars;
+pub mod scroll;
+pub mod frame;
+pub mod dpi;
+pub mod pick;
+pub mod confirm;
+pub mod client_frame;
+pub mod backdrop;
+pub mod trace;
+pub mod glass;
+pub mod menu;
 pub mod apps;
 pub mod assoc;
 pub mod backbuf;
