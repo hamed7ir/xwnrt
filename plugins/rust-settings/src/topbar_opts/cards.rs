@@ -17,9 +17,10 @@ pub(crate) enum TopbarView {
     Enhancements,
     BarMenu,
     Ported,
+    Blur,
 }
 
-const VIEWS: [TopbarView; 10] = [
+const VIEWS: [TopbarView; 11] = [
     TopbarView::Taskbar,
     TopbarView::Island,
     TopbarView::Position,
@@ -30,6 +31,7 @@ const VIEWS: [TopbarView; 10] = [
     TopbarView::More,
     TopbarView::Enhancements,
     TopbarView::Ported,
+    TopbarView::Blur,
 ];
 
 thread_local! {
@@ -89,6 +91,9 @@ fn card_meta(v: TopbarView) -> (&'static str, u32, String, String) {
         TopbarView::Ported => ("\u{E700}", rgb(0, 120, 215),
             t!("Дополнения xwnrt", "Shell extras (xwnrt)").into(),
             t!("Переключатели перенесённых функций: плиточное «Пуск», чармы, переключатель окон, меню и размытие.", "On/off switches for ported features: tile Start, charms, app switcher, context menus and blur.").into()),
+        TopbarView::Blur => ("\u{E771}", rgb(0, 99, 177),
+            t!("Стекло и размытие", "Glass and blur").into(),
+            t!("Вид размытия, сила, тонировка, цвет акцента и стекло по частям (как на 15035).", "Glass kind, blur strength, tint level, accent tint and per-part glass switches (like on 15035).").into()),
         _ => ("\u{E771}", rgb(48, 176, 199),
             t!("Тема и редакторы", "Theme & editors", ar: "السمة والمحررات", ja: "テーマと編集", pt: "Tema e editores", zh: "主题与编辑器", es: "Tema y editores", tw: "佈景主題與編輯器", uk: "Тема й редактори", fr: "Thème et éditeurs", de: "Design und Editoren", tr: "Tema ve düzenleyiciler").into(),
             t!("Цвета, затемнение, виды, меню, клавиши и сброс.", "Colors, dimming, looks, bar menu, hotkeys and reset.", ar: "الألوان، والتعتيم، والمظاهر، وقائمة الشريط، ومفاتيح الاختصار، وإعادة التعيين.", zh: "颜色、变暗、外观、菜单、快捷键与重置。", tw: "色彩、變暗、外觀、選單、快速鍵與重設。", es: "Colores, atenuación, aspectos, menú, atajos y reinicio.", ja: "色・減光・外観・メニュー・キー・リセット。", pt: "Cores, escurecimento, visuais, menu, atalhos e reset.", uk: "Кольори, затемнення, вигляди, меню, клавіші й скидання.", fr: "Couleurs, assombrissement, apparences, menu de la barre, raccourcis et réinitialisation.", de: "Farben, Abdunkeln, Designs, Leistenmenü, Tastenkürzel und Zurücksetzen.", tr: "Renkler, karartma, görünümler, çubuk menüsü, kısayollar ve sıfırlama.").into()),

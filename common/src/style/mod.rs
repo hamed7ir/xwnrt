@@ -176,6 +176,7 @@ pub fn reload() {
     invalidate_colors();
     invalidate_fonts();
     invalidate_corners();
+    invalidate_start_menu_cache();
     reload_manual_style();
     if windows_looks::reload() {
         invalidate_colors();

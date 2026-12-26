@@ -10,11 +10,7 @@ static LAST_BLUR: AtomicU32 = AtomicU32::new(u32::MAX);
 /// Brings `glass` part switches and `charms.txt` (gesture/corner gate) in line with the `Opt` switches.
 /// Only writes and broadcasts when a value actually differs, so startup does no disk writes once synced.
 pub(crate) fn sync_glass_charms() {
-    let blur = opt(Opt::WindowBlur) != 0;
-    LAST_BLUR.store(blur as u32, Relaxed);
-    for p in [g::Part::Panels, g::Part::Menus] {
-        if g::part_on(p) != blur { g::set_part_on(p, blur); }
-    }
+    LAST_BLUR.store(opt(Opt::WindowBlur) as u32, Relaxed); // part switches live in glass.txt (Glass & blur card)
     let want_on = opt(Opt::CharmsBar) != 0 || opt(Opt::CharmsSwitcher) != 0;
     let (cur, e, c) = winrust_common::style::charms();
     if cur != want_on || (want_on && (!e || !c)) {
@@ -26,8 +22,13 @@ pub(crate) fn sync_glass_charms() {
 /// switch (and everything our glass touches on a blur toggle) so the next open uses clean state.
 pub(crate) unsafe fn opts_reloaded() {
     let blur_now = opt(Opt::WindowBlur) as u32;
-    let blur_changed = LAST_BLUR.load(Relaxed) != blur_now;
+    let blur_changed = LAST_BLUR.load(Relaxed) != blur_now && LAST_BLUR.load(Relaxed) != u32::MAX;
     sync_glass_charms();
+    if blur_changed {
+        for p in [g::Part::Panels, g::Part::Menus] {
+            if g::part_on(p) != (blur_now != 0) { g::set_part_on(p, blur_now != 0); }
+        }
+    }
     unsafe {
         if opt(Opt::CharmsBar) == 0 {
             crate::charms::close_with_start();

@@ -117,7 +117,8 @@ pub fn wlan_api() -> bool {
 
 /// The installed rust-explorer.
 pub fn file_manager() -> Option<PathBuf> {
-    Some(PathBuf::from(launch::program_files_dir()).join(r"rust-explorer\rust-explorer.exe")).filter(|p| p.is_file())
+    let pf = PathBuf::from(launch::program_files_dir());
+    [pf.join(r"rust-explorer\rust-explorer.exe"), pf.join(r"winrust-files\rs-files.exe")].into_iter().find(|p| p.is_file())
 }
 
 /// Redirect Windows Explorer entry points only while the replacement is enabled.

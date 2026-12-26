@@ -131,7 +131,7 @@ pub const PANE_W: i32 = 324;
 pub unsafe fn monitor() -> (RECT, RECT) {
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
-    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+    let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST); // pane opens on the monitor the pointer (and its bar) is on
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
     GetMonitorInfoW(mon, &mut mi);
     (mi.rcMonitor, mi.rcWork)

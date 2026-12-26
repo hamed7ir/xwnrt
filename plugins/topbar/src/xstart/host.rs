@@ -46,6 +46,7 @@ thread_local! {
     static KBTRIES: Cell<u32> = const { Cell::new(0) };
     static MEM: RefCell<Option<(HWND, i32, i32, HDC, HBITMAP, HGDIOBJ)>> = const { RefCell::new(None) };
     static MENU_X: Cell<i32> = const { Cell::new(0) };
+static OPEN_SIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     static MPAN: Cell<Option<(i32, i32, bool)>> = const { Cell::new(None) };
     static MREM: Cell<f32> = const { Cell::new(0.0) };
     static MSCROLL: Cell<i32> = const { Cell::new(0) };
@@ -118,6 +119,28 @@ const NO_WINDOW: u32 = 0x08000000;
 fn reveal_desktop() {}
 pub(crate) fn is_open() -> bool { FLY.get() == Some(Kind::Start) && unsafe { IsWindow(FH.get()) } != 0 }
 pub(crate) fn toggle() { if is_open() { close(); } else { unsafe { open_start_window() }; } }
+/// Start clicked on a secondary bar: opens on that bar's monitor (or closes a Start already there).
+pub(crate) unsafe fn toggle_on_monitor(rc: RECT) {
+    if is_open() {
+        let mut r: RECT = zeroed();
+        GetWindowRect(FH.get(), &mut r);
+        let same = r.left >= rc.left - sc(16) && r.left < rc.right && r.top >= rc.top - sc(16) && r.top < rc.bottom;
+        close_now();
+        if same { return; }
+    }
+    start::set_target_mon(Some(rc));
+    open_start_window();
+    start::set_target_mon(None);
+}
+fn open_sig() -> u64 {
+    let m = i18n::style::start_menu() as u64; // configured model: differs from open MODEL when user picks another
+    let k = i18n::glass::glass() as u64;
+    let st = i18n::glass::strength() as u64;
+    let ac = i18n::glass::accent_tint() as u64;
+    let p1 = i18n::glass::part_on(i18n::glass::Part::Panels) as u64;
+    let p2 = i18n::glass::part_on(i18n::glass::Part::Menus) as u64;
+    m | (k << 4) | (st << 12) | (ac << 16) | (p1 << 17) | (p2 << 18)
+}
 pub(crate) fn close_now_host() { close_now(); }
 
 const HOST_CLASS: &str = "xwnrt_start";
@@ -645,7 +668,11 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
         return DefWindowProcW(hw, msg, wp, lp); // ghost or a window still being created
     }
     if msg == i18n::style::msg() {
+        i18n::style::reload();
         start81::reload_person_from_store();
+        if crate::opt(crate::Opt::TileStart) != 0 && open_sig() != OPEN_SIG.with(|c| c.load(Relaxed)) {
+            close_now(); // model or glass changed in Settings: next open uses it cleanly
+        }
         return 0;
     }
     let Some(k) = FLY.get() else { return DefWindowProcW(hw, msg, wp, lp) };
@@ -1213,9 +1240,10 @@ pub(crate) unsafe fn open_start_window() {
         } else {
             (sc(size(k).0), sc(size(k).1))
         };
-        let sw = GetSystemMetrics(SM_CXSCREEN);
-        let x = if vert() { side_x(w) } else { match k {
-            Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 },
+        let sm = start::screen();
+        let sw = (sm.right - sm.left).max(1);
+        let x = if vert() { if k == Kind::Start { sm.left } else { side_x(w) } } else { match k {
+            Kind::Start => if i18n::style::start_left() || i18n::style::align_left() { sm.left + sc(8) } else { sm.left + (sw - w) / 2 },
             Kind::Menu => MENU_X.get().min(sw - w - sc(8)).max(sc(8)),
             _ => sw - w - sc(8),
         } };
@@ -1250,6 +1278,8 @@ pub(crate) unsafe fn open_start_window() {
                 ChangeWindowMessageFilterEx(hw, m, MSGFLT_ALLOW, null_mut());
             }
         }
+        start::set_target_mon(None); // consumed: later primary-bar opens go back to the main bar
+        OPEN_SIG.with(|c| c.store(open_sig(), Relaxed));
         FIN.set((x, fy));
         i18n::glass::live_pin(hw, RECT { left: x, top: fy, right: x + w, bottom: fy + h }); // winrust-rt: before it shows
         T0.set(now_ms());

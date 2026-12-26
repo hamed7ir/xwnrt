@@ -19,6 +19,8 @@ pub(crate) type CharmNet = (String, i32, bool, bool);
 pub(crate) static CHARM_NET_GEN: AtomicUsize = AtomicUsize::new(0);
 static NET_SCAN_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static NET_PENDING: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+static NET_CACHE: std::sync::Mutex<(u64, Vec<CharmNet>)> = std::sync::Mutex::new((0, Vec::new()));
+static LAST_WLAN_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BRIGHT: AtomicI32 = AtomicI32::new(-1);
 const NO_WINDOW: u32 = 0x08000000;
 
@@ -95,7 +97,7 @@ pub(crate) fn charm_wifi_on() -> bool {
         WLAN_RADIO_CACHE.with(|c| c.set((now, on as i8)));
         return on;
     }
-    let n = super::NETS.with_borrow(|n| n.len());
+    let n = super::NETS.with_borrow(|n| n.len()).max(winrust_common::lock(&NET_CACHE).1.len());
     !(crate::bar_state::WIFI.get() < 0 && n == 0)
 }
 
@@ -104,6 +106,10 @@ pub(crate) unsafe fn charm_wifi_set_radio(on: bool) {
 }
 
 pub(crate) fn charm_nets_snapshot() -> Vec<CharmNet> {
+    let cached = winrust_common::lock(&NET_CACHE).1.clone();
+    if !cached.is_empty() {
+        return cached; // worker scans run on another thread and cannot fill thread-local fly::NETS
+    }
     super::NETS.with_borrow(|n| n.iter().map(|x| (x.ssid.clone(), x.q, x.connected, x.secure)).collect())
 }
 
@@ -128,12 +134,37 @@ fn net_scan_loop() {
             let mut p = winrust_common::lock(&NET_PENDING);
             match p.take() { Some(v) => v, None => break }
         };
-        unsafe {
-            for_each_wlan_local(|h, g| _ = WlanScan(h, g, null(), null(), null()));
-        }
-        let list = unsafe { read_charm_nets_now() };
         let target_hwnd = target as HWND;
-        if target_hwnd.is_null() { break; }
+        if target_hwnd.is_null() { continue; }
+        let cached = winrust_common::lock(&NET_CACHE).1.clone();
+        if !cached.is_empty() {
+            post_nets_list(target_hwnd, cached);
+        }
+        let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+        let last_scan = LAST_WLAN_SCAN.load(Ordering::Relaxed);
+        let do_scan = now.saturating_sub(last_scan) >= 4500 && !safe_server_mode();
+        if do_scan {
+            LAST_WLAN_SCAN.store(now, Ordering::Relaxed);
+            unsafe {
+                for_each_wlan_local(|h, g| _ = WlanScan(h, g, null(), null(), null()));
+            }
+            // WlanScan is asynchronous: reading immediately returns the pre-scan cache (often empty).
+            std::thread::sleep(std::time::Duration::from_millis(2200));
+        }
+        let mut list = unsafe { read_charm_nets_now() };
+        if list.is_empty() && do_scan {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            list = unsafe { read_charm_nets_now() };
+        }
+        {
+            let mut c = winrust_common::lock(&NET_CACHE);
+            if list.is_empty() && !c.1.is_empty() {
+                list = c.1.clone(); // a transient empty BSS read must not wipe networks already found
+            } else {
+                c.0 = now;
+                c.1 = list.clone();
+            }
+        }
         post_nets_list(target_hwnd, list);
     }
     NET_SCAN_BUSY.store(false, Ordering::Release);

@@ -37,6 +37,31 @@ pub(super) unsafe fn wins_here(hwnd: HWND, i: i32) -> Vec<HWND> {
 }
 
 pub(super) unsafe fn press_button(hwnd: HWND, i: i32, msg: u32, wp: WPARAM) {
+    if msg == WM_LBUTTONDOWN {
+        if i == 0 && crate::opt(crate::Opt::TileStart) != 0 {
+            if !crate::start_program::open_chosen() {
+                let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi: MONITORINFO = zeroed();
+                mi.cbSize = size_of::<MONITORINFO>() as u32;
+                if !m.is_null() && GetMonitorInfoW(m, &mut mi) != 0 {
+                    crate::xstart::host::toggle_on_monitor(mi.rcMonitor);
+                    return;
+                }
+            }
+        }
+        let pane = match i {
+            SEARCH if crate::opt(crate::Opt::CharmsBar) != 0 => Some(crate::charms::Pane::Search),
+            TASKVIEW if crate::opt(crate::Opt::CharmsSwitcher) != 0 => Some(crate::charms::Pane::Switcher),
+            WIFI_I | VOL_I | BAT_I | DEV_I if crate::opt(crate::Opt::CharmsBar) != 0 => Some(crate::charms::Pane::Settings),
+            BELL if crate::opt(crate::Opt::CharmsBar) != 0 => Some(crate::charms::Pane::Action),
+            _ => None,
+        };
+        if let Some(p) = pane {
+            if fly::any_open() { fly::close(); }
+            crate::charms::open(p);
+            return;
+        }
+    }
     match i {
         NONE if msg == WM_LBUTTONDOWN => if fly::any_open() { fly::close(); },
         CLOCK if msg == WM_LBUTTONDOWN => panel(hwnd, fly::Kind::Cal),

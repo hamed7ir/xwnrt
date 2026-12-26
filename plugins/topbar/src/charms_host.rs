@@ -52,7 +52,15 @@ fn settings_charm() {
 
 /// Where the charm menus open: near the right edge, where the charms were.
 fn charm_x() -> i32 {
-    unsafe { GetSystemMetrics(SM_CXSCREEN) - sc(160) }
+    unsafe {
+        let mut pt: windows_sys::Win32::Foundation::POINT = zeroed();
+        GetCursorPos(&mut pt);
+        let m = windows_sys::Win32::Graphics::Gdi::MonitorFromPoint(pt, windows_sys::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST);
+        let mut mi: windows_sys::Win32::Graphics::Gdi::MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<windows_sys::Win32::Graphics::Gdi::MONITORINFO>() as u32;
+        if !m.is_null() && GetMonitorInfoW(m, &mut mi) != 0 { return mi.rcWork.right - sc(160); }
+        GetSystemMetrics(SM_CXSCREEN) - sc(160)
+    }
 }
 
 /// winrust-rt: the Share charm (Hamed 12-12: "share does nothing"). Windows' share pane needs the immersive shell, which is

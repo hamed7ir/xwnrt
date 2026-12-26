@@ -69,6 +69,11 @@ pub fn start_menu() -> StartMenu {
     START_MENUS[START_MENU.load(Relaxed) as usize % START_MENUS.len()]
 }
 
+/// Drops the 1 s cache so the next `start_menu()` call reads `start-menu.txt` again (called on `style::msg()`).
+pub fn invalidate_start_menu_cache() {
+    START_MENU_AT.store(0, Relaxed);
+}
+
 /// Writes the choice and tells the other WinRust windows (the next Start opens in it).
 pub fn set_start_menu(m: StartMenu) {
     START_MENU.store(START_MENUS.iter().position(|&x| x == m).unwrap_or(0) as u8, Relaxed);

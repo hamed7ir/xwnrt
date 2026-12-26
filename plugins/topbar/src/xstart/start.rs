@@ -103,6 +103,7 @@ thread_local! {
     static PAINTED: RefCell<Option<Rc<Data>>> = const { RefCell::new(None) }; // what the last paint drew (clicks, menus)
     static TILES_VER: Cell<u32> = const { Cell::new(0) }; // moves on when a tile size changes (models' layout caches)
     static SCREEN: Cell<Option<RECT>> = const { Cell::new(None) }; // the monitor of a second bar's Start (fly::move_to_bar)
+    static TARGET_MON: Cell<Option<RECT>> = const { Cell::new(None) }; // one-shot monitor of a second bar click
     static SEEN: Cell<(u32, usize, u64)> = const { Cell::new((0, 0, 0)) }; // tick(): app list generation, pins, status line
     static LOG_HANDLE: RefCell<Option<(std::path::PathBuf, std::fs::File)>> = const { RefCell::new(None) };
     static TRACE_FLAG: Cell<(u64, bool)> = const { Cell::new((0, false)) }; // cached start-input-trace.flag check (2 s TTL)
@@ -469,17 +470,23 @@ pub(super) fn set_screen(r: Option<RECT>) {
     SCREEN.set(r);
 }
 
+/// Sets the monitor a Start opened from a secondary bar must appear on (until `clear_target_mon`).
+pub(crate) fn set_target_mon(r: Option<RECT>) { TARGET_MON.with(|c| c.set(r)); }
+
 /// The monitor the bar is on (the 8.1 screen covers it, the bar included).
 pub(super) unsafe fn screen() -> RECT {
     let p = PREVIEW_SCREEN.load(Relaxed);
     if p != 0 {
         return RECT { left: 0, top: 0, right: (p >> 32) as i32, bottom: (p & 0xFFFF_FFFF) as i32 };
     }
+    if let Some(r) = TARGET_MON.with(|c| c.get()) {
+        return r;
+    }
     if let Some(r) = SCREEN.get() {
         return r;
     }
     let bar = BAR.load(Relaxed) as HWND;
-    let mon = MonitorFromWindow(bar, MONITOR_DEFAULTTOPRIMARY);
+    let mon = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..zeroed() };
     if GetMonitorInfoW(mon, &mut mi) == 0 {
         return RECT { left: 0, top: 0, right: GetSystemMetrics(SM_CXSCREEN), bottom: GetSystemMetrics(SM_CYSCREEN) };
@@ -491,26 +498,22 @@ pub(super) unsafe fn screen() -> RECT {
 /// buttons), Windows 10 centred on its monitor (at the Start button with left-aligned buttons), Windows 7 at the button,
 /// and the 8.1 screen over the whole monitor.
 pub(super) unsafe fn place(w: i32, h: i32) -> (i32, i32) {
-    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let s = screen();
+    let (sw, bw) = (s.right - s.left, bar_h());
+    let bar = BAR.load(Relaxed) as HWND;
+    let mut br: RECT = zeroed();
+    let bar_here = !bar.is_null() && GetWindowRect(bar, &mut br) != 0 && br.left >= s.left - sc(8) && br.left < s.right && br.right <= s.right + sc(8);
+    let py = || if !bar_here { if at_top() { s.top + bw + sc(8) } else if vert() { s.bottom - sc(8) - h } else { s.bottom - bw - sc(8) - h } } else { pop_y(h) };
+    let cx = if bar_here { tip_cx(&bar_layout(bar), 0) } else { s.left + sc(24) };
     match MODEL.get() {
-        StartMenu::Win81 => {
-            let s = screen();
-            (s.left, s.top)
-        }
-        _ if vert() => (side_x(w), pop_y(h)),
-        StartMenu::Win11 => (if i18n::style::start_left() || i18n::style::align_left() { sc(8) } else { (sw - w) / 2 }, pop_y(h)),
+        StartMenu::Win81 => (s.left, s.top),
+        _ if vert() => (if bar_here { side_x(w) } else if i18n::style::side() == i18n::style::Side::Left { s.left + bw + sc(8) } else { s.right - bw - sc(8) - w }, py()),
+        StartMenu::Win11 => (if i18n::style::start_left() || i18n::style::align_left() { s.left + sc(8) } else { (s.left + s.right - w) / 2 }, py()),
         StartMenu::Win10 => {
-            let s = screen();
-            let bar = BAR.load(Relaxed) as HWND;
-            let cx = if bar.is_null() { s.left + sc(24) } else { tip_cx(&bar_layout(bar), 0) };
             let x = if i18n::style::start_left() || i18n::style::align_left() { cx - sc(24) } else { (s.left + s.right - w) / 2 };
-            (x.clamp(s.left + sc(4), (s.right - w - sc(4)).max(s.left + sc(4))), pop_y(h))
+            (x.clamp(s.left + sc(4), (s.right - w - sc(4)).max(s.left + sc(4))), py())
         }
-        StartMenu::Win7 => {
-            let bar = BAR.load(Relaxed) as HWND;
-            let cx = if bar.is_null() { sc(24) } else { tip_cx(&bar_layout(bar), 0) };
-            ((cx - sc(24)).min(sw - w - sc(4)).max(0), pop_y(h))
-        }
+        StartMenu::Win7 => ((cx - sc(24)).min(s.right - w - sc(4)).max(s.left + sc(4)), py()),
     }
 }
 
