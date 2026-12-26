@@ -13,8 +13,8 @@ pub(crate) fn sync_glass_charms() {
     LAST_BLUR.store(opt(Opt::WindowBlur) as u32, Relaxed); // part switches live in glass.txt (Glass & blur card)
     let want_on = opt(Opt::CharmsBar) != 0 || opt(Opt::CharmsSwitcher) != 0;
     let (cur, e, c) = winrust_common::style::charms();
-    if cur != want_on || (want_on && (!e || !c)) {
-        winrust_common::style::set_charms(want_on, want_on, want_on);
+    if cur != want_on {
+        winrust_common::style::set_charms(want_on, e, c); // preserve user edge/corner choices
     }
 }
 

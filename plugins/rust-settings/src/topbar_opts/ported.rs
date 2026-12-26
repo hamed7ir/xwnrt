@@ -19,6 +19,8 @@ pub(super) fn state(id: u8) -> bool {
         102 => g::accent_tint(),
         103 => g::part_on(g::Part::Panels),
         104 => g::part_on(g::Part::Menus),
+        105 => st::charms().2,
+        106 => st::charms().1,
         _ => false,
     }
 }
@@ -45,6 +47,8 @@ pub(super) fn toggle(id: u8) {
             g::set_part_on(g::Part::Menus, !g::part_on(g::Part::Menus));
             reload_topbar(0);
         }
+        105 => { let (on, e, c) = st::charms(); st::set_charms(on, e, !c); }
+        106 => { let (on, e, c) = st::charms(); st::set_charms(on, !e, c); }
         _ => {}
     }
 }
@@ -119,7 +123,13 @@ pub(crate) fn rows() -> Vec<Row> {
             t!("Windows 8.1 (весь экран плиток), Windows 10, Windows 11 или Windows 7. Применяется к нашему меню «Пуск» при следующем открытии.", "Windows 8.1 (full-screen tiles), Windows 10, Windows 11 or Windows 7. Applies to our Start menu on next open.")),
         super::sections::sw_h::<98>(
             t!("Панель чудо-кнопок и чармы", "Charms bar and system charms"),
-            t!("Win+C, жесты у краёв и углов, поиск и значки трея открывают чармы в стиле 8.1.", "Win+C, edge/corner gestures, Search and tray icons open 8.1-style charms.")),
+            t!("Win+C, поиск и значки трея открывают чармы в стиле 8.1. Жесты — ниже.", "Win+C, Search and tray icons open 8.1-style charms. Gestures are below.")),
+        super::sections::sw_h::<105>(
+            t!("Горячие углы экрана (чармы и переключатель)", "Hot corners (charms and switcher)"),
+            t!("Открывать чармы или переключатель при наведении курсора в угол монитора. По умолчанию удобно выключить на нескольких мониторах.", "Open charms or switcher when the pointer enters a monitor corner. Turning this off avoids surprise popups on multi-monitor setups.")),
+        super::sections::sw_h::<106>(
+            t!("Свайпы от краёв экрана (касание)", "Edge swipe gestures (touch)"),
+            t!("Свайп от правого края открывает чармы, от левого — список приложений.", "Swiping from the right screen edge opens charms; from the left opens the app list.")),
         super::sections::sw_h::<99>(
             t!("Переключатель приложений (Alt+Tab и «Просмотр задач»)", "App switcher (Alt+Tab and Task View)"),
             t!("Вкл: наш переключатель приложений. Выкл: штатные Alt+Tab и «Просмотр задач».", "On: our app switcher pane. Off: upstream Alt+Tab and Task View.")),

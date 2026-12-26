@@ -377,7 +377,9 @@ pub(crate) unsafe fn dismiss_outside(target: HWND) {
         w = GetWindow(GetAncestor(w, GA_ROOT), GW_OWNER);
     }
     let to_close = outside_close_mask(open_mask, inside_mask, modal);
-    winrust_common::trace::log("switcher", &format!("outside dismiss target=0x{:x} open=0x{:x} inside=0x{:x} modal={} close=0x{:x}", target as isize, open_mask, inside_mask, modal, to_close));
+    let cls_of = |w: HWND| { let mut b = [0u16; 64]; if w.is_null() { return String::new(); } let n = GetClassNameW(w, b.as_mut_ptr(), 64).max(0) as usize; String::from_utf16_lossy(&b[..n]) };
+    let root = GetAncestor(target, GA_ROOT);
+    winrust_common::trace::log("switcher", &format!("outside dismiss target=0x{:x} cls={} root=0x{:x} rcls={} open=0x{:x} inside=0x{:x} modal={} close=0x{:x}", target as isize, cls_of(target), root as isize, cls_of(root), open_mask, inside_mask, modal, to_close));
     if to_close & 1 != 0 {
         close(Pane::Charms);
     }
@@ -439,7 +441,8 @@ unsafe extern "system" fn msg_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             // the hook thread only watches; the corners switch (charms.txt, the settings) is read here
             let settings = config();
             let pane = if wp == 0 { Pane::Charms } else { Pane::Switcher };
-            if settings.on && settings.corners && open_pane().is_none() {
+            let opt_on = if wp == 0 { crate::opt(crate::Opt::CharmsBar) != 0 } else { crate::opt(crate::Opt::CharmsSwitcher) != 0 };
+            if settings.on && settings.corners && opt_on && open_pane().is_none() {
                 open(pane);
             }
             0

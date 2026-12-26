@@ -30,6 +30,7 @@ mod wheelrouter; // wheel routing to open Start/charms panes
 mod xbridge; // root bridges for charms
 mod xstart; // our fork Start family (Win8.1/10/11/7 tiles + live tiles), ported onto 0.9.0
 mod port_opts; // side effects and sync of the opt-in ported feature switches
+mod mon_info; // read-only --mon-info support dump (exits without touching the shell)
 mod app_icon; // the app-icon size rule, pure so it can be tested on any host
 mod clip;
 mod rec; // screen recording into an MP4 file
@@ -231,6 +232,11 @@ const WINX_POWER: [(&str, &str, &str, &str, &str, &str); 5] = [
 const WINX_KEYS: [&str; 21] = ["b", "f", "o", "v", "y", "m", "w", "k", "g", "i", "t", "n", "e", "r", "d", "", "", "us", "uh", "ur", "uu"];
 
 fn main() {
+    let cli: Vec<String> = winrust_common::launch::args().skip(1).collect();
+    if let Some(i) = cli.iter().position(|a| a == "--mon-info") {
+        mon_info::run(cli.get(i + 1).map(String::as_str));
+        return;
+    }
     winrust_common::launch::trust_env();
     winrust_common::crash::log_panics("topbar");
     if std::env::args().len() == 1 && winrust_common::launch::leave_job() {

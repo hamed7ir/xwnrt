@@ -493,13 +493,17 @@ unsafe extern "system" fn ll_mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
 
 /// 1 / 2 when `p` is in the right / left free corner of the main screen (its last two pixels).
 unsafe fn corner_at(p: POINT) -> u8 {
-    let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-    let edge_y = if TOP.load(Relaxed) { p.y <= 1 } else { p.y >= h - 2 };
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    let m = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFO = std::mem::zeroed();
+    if m.is_null() || GetMonitorInfoW(m, &mut mi) == 0 { return 0; }
+    let r = mi.rcMonitor;
+    let edge_y = if TOP.load(Relaxed) { p.y >= r.top && p.y <= r.top + 1 } else { p.y >= r.bottom - 2 && p.y < r.bottom };
     if !edge_y {
         0
-    } else if p.x >= w - 2 {
+    } else if p.x >= r.right - 2 && p.x < r.right {
         1
-    } else if p.x <= 1 {
+    } else if p.x >= r.left && p.x <= r.left + 1 {
         2
     } else {
         0
