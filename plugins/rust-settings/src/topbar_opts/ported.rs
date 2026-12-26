@@ -21,6 +21,7 @@ pub(super) fn state(id: u8) -> bool {
         104 => g::part_on(g::Part::Menus),
         105 => st::charms().2,
         106 => st::charms().1,
+        107 => g::part_on(g::Part::Taskbar),
         _ => false,
     }
 }
@@ -49,6 +50,7 @@ pub(super) fn toggle(id: u8) {
         }
         105 => { let (on, e, c) = st::charms(); st::set_charms(on, e, !c); }
         106 => { let (on, e, c) = st::charms(); st::set_charms(on, !e, c); }
+        107 => { g::set_part_on(g::Part::Taskbar, !g::part_on(g::Part::Taskbar)); reload_topbar(0); }
         _ => {}
     }
 }
@@ -92,6 +94,7 @@ pub(super) fn choose(id: u8, i: usize) {
                 if k != g::Glass::Solid {
                     // Picking a glass kind implies Start/panel glass on, so the choice is visible right away.
                     if !g::part_on(g::Part::Panels) { g::set_part_on(g::Part::Panels, true); }
+                    if !g::part_on(g::Part::Taskbar) { g::set_part_on(g::Part::Taskbar, true); }
                     if read_opt(BLUR_OPT_FILE) == 0 { write_opt(BLUR_OPT_FILE, 1, 0); }
                 }
             }
@@ -161,6 +164,9 @@ pub(crate) fn blur_rows() -> Vec<Row> {
             t!("Подкрашивать стекло цветом акцента", "Accent color tint"),
             t!("Подмешивает цвет акцента Windows в тонировку стекла.", "Mixes the Windows accent color into the glass tint.")),
         Row::Header(t!("Где включено стекло", "Where glass is on").into()),
+        super::sections::sw_h::<107>(
+            t!("Панель задач", "Taskbar"),
+            t!("Стекло и размытие на главной панели задач (иконки и текст остаются чёткими). Плотность фона задаётся уровнем тонировки выше.", "Glass and blur on the main taskbar (icons and text stay solid). Background density follows the tint level above.")),
         super::sections::sw_h::<103>(
             t!("Пуск и панели", "Start and panels"),
             t!("Стекло и размытие на меню «Пуск», панели чудо-кнопок, чармах поиска, параметров и переключателя.", "Glass and blur on Start, charms bar, Search and Settings charms, and the app switcher pane.")),

@@ -41,6 +41,7 @@ const M_PAGE: u16 = 60; // + 1 patterns, 2 background, 3 accent
 const M_PERSON_BACK: u16 = 70;
 const M_PERSON_CLOSE: u16 = 71;
 const M_DESKTOP_BG: u16 = 72;
+const M_BLUR_ONLY: u16 = 77; // "Blur only" glass Start screen background
 const M_CUSTOM_PATTERN: u16 = 73;
 const M_IMPORT_DLL: u16 = 74;
 const M_CUSTOM_BACKGROUND: u16 = 75;
@@ -385,6 +386,27 @@ thread_local! {
     static DLL_GEN: Cell<u32> = const { Cell::new(1) };
     static COLOR_WORK: Cell<u32> = const { Cell::new(0) }; // embedded RGB editor: uncommitted color and its active slider
     static COLOR_DRAG: Cell<Option<u8>> = const { Cell::new(None) };
+}
+
+/// "Blur only" background chosen in Start's Personalize > Start screen (or Charm Settings > Personalize).
+pub(crate) fn blur_only_bg() -> bool {
+    PERSON.get().blur_only
+}
+
+/// Per-pixel glass backdrop for 8.1 Start: global panel glass is see-through, or the user picked "Blur only".
+fn backdrop_glass() -> bool {
+    let _part = i18n::glass::scope(i18n::glass::Part::Panels);
+    i18n::glass::per_pixel_now() || PERSON.get().blur_only
+}
+
+/// Frosted glass-look thumbnail for the "Blur only" tile in Charm Settings' Personalize swatch grid.
+pub(crate) unsafe fn paint_blur_swatch(dc: HDC, area: RECT, _bg: u32, acc: u32) {
+    fill(dc, area, 0x00F2_ECE4, 0); // COLORREF pale blue-grey
+    let w = area.right - area.left;
+    let h = area.bottom - area.top;
+    fill_a(dc, RECT { left: area.left - w / 4, top: area.top - h / 4, right: area.left + w / 2, bottom: area.top + h }, acc, 70, w);
+    fill_a(dc, RECT { left: area.left + w / 3, top: area.top + h / 3, right: area.right + w / 5, bottom: area.bottom + h / 4 }, 0x00FF_D0A8, 90, w);
+    fill_a(dc, area, 0x00FF_F4F2, 70, 0);
 }
 
 pub(super) fn personalizing() -> bool {
@@ -2733,6 +2755,9 @@ fn drop_see_composed() {
 /// The background, drawn once into a cached screen-sized bitmap (the blurred wallpaper or the see-through desktop capture
 /// under a veil) and copied each paint; a solid fill when the tiles are not glass or there is no picture wallpaper.
 unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
+    if backdrop_glass() {
+        return; // per-pixel glass window: host already filled the snapshot base; DWM blur shows through matte
+    }
     let _profile = start_profile::span(start_profile::Phase::Background81);
     let p = PERSON.get();
     let live_desktop = see_through();
@@ -3382,7 +3407,7 @@ pub(super) unsafe fn tap_intercept(a: Act, _rc: RECT) -> bool {
 
 fn win81_blur_on() -> bool {
     let _part = i18n::glass::scope(i18n::glass::Part::Panels);
-    i18n::glass::per_pixel_now()
+    backdrop_glass()
 }
 
 /// Apps view backdrop: ONE BitBlt per paint. Blur on = cached pre-blurred wallpaper + darkened accent veil bitmap
@@ -3459,6 +3484,9 @@ unsafe fn apps_bg_bitmap(dc: HDC, cx: &Ctx, bgc: u32) -> isize {
 /// Blits the cached Apps background into `dst` (full screen rect for normal paints, exposed strip only for scroll-shift
 /// frames). `dc` already carries the paint's clip region so only dirty pixels are written.
 unsafe fn paint_apps_bg_rect(dc: HDC, cx: &Ctx, bgc: u32, dst: RECT, handle: isize) {
+    if backdrop_glass() {
+        return; // keep the per-pixel matte background glass, not the cached opaque wallpaper/veil
+    }
     if handle > 0 {
         let src = CreateCompatibleDC(dc);
         if !src.is_null() {
@@ -3940,6 +3968,7 @@ fn personalization_choice(mut p: i18n::style::Start81Personalization, n: u16) ->
         n if (M_BACKGROUND..=M_BACKGROUND + 15).contains(&n) => p.background = PERSON_COLORS[(n - M_BACKGROUND) as usize],
         n if (M_ACCENT..=M_ACCENT + 15).contains(&n) => p.accent = PERSON_COLORS[(n - M_ACCENT) as usize],
         M_DESKTOP_BG => p.desktop = !p.desktop,
+        M_BLUR_ONLY => p.blur_only = !p.blur_only,
         _ => return None,
     }
     Some(p)
@@ -4213,6 +4242,19 @@ unsafe fn paint_customization(dc: HDC, cx: &Ctx, f: &Fonts, hits: &mut Vec<(RECT
         text(dc, t!("Показывать фон рабочего стола", "Show my desktop background", ja: "デスクトップの背景を表示", pt: "Mostrar tela de fundo da área de trabalho", zh: "显示桌面背景"), RECT { left: check.right + sc(12), top: toggle.top, right: toggle.right, bottom: toggle.bottom }, WHITE, DT_LEFT | DT_WORDBREAK);
         hits.push((toggle, Act::Model(M_DESKTOP_BG)));
         focus.push(Act::Model(M_DESKTOP_BG));
+        let y2 = y + sc(60);
+        let btoggle = RECT { left: inner.left, top: y2, right: inner.right, bottom: (y2 + sc(52)).min(cx.h - sc(12)) };
+        if btoggle.bottom > btoggle.top + sc(20) {
+            lit(dc, cx, Act::Model(M_BLUR_ONLY), HK + 701, btoggle, 0);
+            let bcheck = RECT { left: btoggle.left, top: btoggle.top + sc(10), right: btoggle.left + sc(30), bottom: btoggle.top + sc(40) };
+            fill(dc, bcheck, if p.blur_only { p.accent } else { mix(p.background, WHITE, 0.16) }, 0);
+            SelectObject(dc, f.get(17, 400, true));
+            if p.blur_only { text(dc, "\u{E73E}", bcheck, ink_on(p.accent), DT_CENTER); }
+            SelectObject(dc, f.get(14, 400, false));
+            text(dc, t!("Только размытие (стекло без фона и узора)", "Blur only (glass, no pattern or color)", ja: "ぼかしのみ（背景・模様なし）", pt: "Só desfoque (sem padrão ou cor)", zh: "仅模糊（无图案或纯色背景）"), RECT { left: bcheck.right + sc(12), top: btoggle.top, right: btoggle.right, bottom: btoggle.bottom }, WHITE, DT_LEFT | DT_WORDBREAK);
+            hits.push((btoggle, Act::Model(M_BLUR_ONLY)));
+            focus.push(Act::Model(M_BLUR_ONLY));
+        }
         return;
     }
 
@@ -4598,7 +4640,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         // built identically below; only GDI icon/text/hover draws are skipped outside the exposed strip.
         let body_box = RECT { left: area.left, top: area.top, right: area.right, bottom: foot_top - sc(2) };
         let clip_covers_body = rect_covers(&paint_clip, &body_box);
-        let bg_h = apps_bg_bitmap(dc, cx, bgc);
+        let bg_h = if backdrop_glass() { 0 } else { apps_bg_bitmap(dc, cx, bgc) };
         let bg_key = (cx.w, cx.h, accent(), bgc, APPS_KEY.get());
         let plain_chrome = n > 0
             && !bar_open
@@ -4613,7 +4655,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             && voff == 0;
         let mut shift_strip: Option<RECT> = None;
         let mut shift_blt: Option<(i32, i32, i32)> = None; // (dst_x, src_x, w) at body_box.top..body_box.bottom
-        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body {
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && !backdrop_glass() {
             if let Some(prev) = APPS_SHIFT.get() {
                 let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
                 if prev.full
@@ -4861,7 +4903,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             && !super::livetile::turning_now();
         let mut shift_strip: Option<RECT> = None;
         let mut shift_blt: Option<(i32, i32, i32)> = None;
-        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body {
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && !backdrop_glass() {
             if let Some(prev) = HOME_SHIFT.get() {
                 let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
                 if prev.full && prev.key == lay.key && prev.geo == geo && prev.focus == cx.focus && prev.focus_mark == focus_shown() && prev.over == cx.over && prev.bgc == bgc && prev.accent == accent() {

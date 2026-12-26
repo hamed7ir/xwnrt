@@ -271,7 +271,7 @@ pub(crate) unsafe fn relook(moved: bool) {
 /// Bar transparency. Below 100 % only the background fades: the bar is then drawn with per-pixel alpha (see `present`).
 pub(crate) unsafe fn apply_opacity(hwnd: HWND) {
     // a window of Liquid Glass shows its frames with UpdateLayeredWindow itself (liquid.rs)
-    if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() {
+    if !GetPropW(hwnd, crate::wide("liquid").as_ptr()).is_null() || winrust_common::glass::is_per_pixel(hwnd) {
         return;
     }
     layer(hwnd, i18n::style::bar_opacity() < 100);

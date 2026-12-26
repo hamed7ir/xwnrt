@@ -733,6 +733,7 @@ enum SlotTile {
     Pattern(u16),  // built-in procedural pattern ID (0 = plain); painted with the user's background/accent
     Preview(u16),  // DLL catalog preview ID; pattern value comes from imported_pattern(preview)
     Wallpaper,     // current desktop wallpaper (sets p.desktop = true)
+    BlurOnly,      // real glass blur only (sets p.blur_only = true, no pattern or solid fill)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -746,7 +747,7 @@ struct PatGeom {
 /// Pure initial tab when Personalize opens: whatever kind the current pattern belongs to (so the selected style's tab is
 /// immediately visible without scrolling).
 fn initial_pat_tab(p: &Start81Personalization) -> u8 {
-    if p.desktop || p.pattern == 8 {
+    if p.blur_only || p.desktop || p.pattern == 8 {
         return 0;
     }
     // Imported pattern IDs are 30_000..31_999 (Win 8) and 32_000..=34_200 (8.1); art styles 34_300.. are in tab 0.
@@ -764,7 +765,7 @@ fn tab_tiles(tab: u8, p81: &[u16], pw8: &[u16]) -> Vec<SlotTile> {
     match tab {
         1 => p81.iter().map(|&pv| SlotTile::Preview(pv)).collect(),
         2 => pw8.iter().map(|&pv| SlotTile::Preview(pv)).collect(),
-        _ => DEFAULT_TAB_PATTERNS.iter().map(|&pat| SlotTile::Pattern(pat)).chain(std::iter::once(SlotTile::Wallpaper)).collect(),
+        _ => DEFAULT_TAB_PATTERNS.iter().map(|&pat| SlotTile::Pattern(pat)).chain([SlotTile::Wallpaper, SlotTile::BlurOnly]).collect(),
     }
 }
 
@@ -789,9 +790,10 @@ fn runtime_slot_page(m: &Model) -> (PatGeom, Vec<SlotTile>) {
 
 fn slot_selected(t: SlotTile, p: &Start81Personalization) -> bool {
     match t {
-        SlotTile::Wallpaper => p.desktop,
-        SlotTile::Pattern(pat) => !p.desktop && p.pattern == pat,
-        SlotTile::Preview(pv) => !p.desktop && start81::pattern_for_preview(pv) == Some(p.pattern),
+        SlotTile::BlurOnly => p.blur_only,
+        SlotTile::Wallpaper => !p.blur_only && p.desktop,
+        SlotTile::Pattern(pat) => !p.blur_only && !p.desktop && p.pattern == pat,
+        SlotTile::Preview(pv) => !p.blur_only && !p.desktop && start81::pattern_for_preview(pv) == Some(p.pattern),
     }
 }
 
@@ -801,8 +803,10 @@ fn slot_selected(t: SlotTile, p: &Start81Personalization) -> bool {
 fn apply_slot_tile(m: &mut Model, tile: SlotTile) -> Eff {
     let before = m.p;
     match tile {
-        SlotTile::Wallpaper => m.p.desktop = true,
+        SlotTile::BlurOnly => m.p.blur_only = true,
+        SlotTile::Wallpaper => { m.p.desktop = true; m.p.blur_only = false; },
         SlotTile::Pattern(pat) => {
+            m.p.blur_only = false;
             m.p.pattern = pat;
             m.p.desktop = false;
             // Art styles adopt their matching default (background, accent) pair like 8.1 styles; both stay editable.
@@ -814,6 +818,7 @@ fn apply_slot_tile(m: &mut Model, tile: SlotTile) -> Eff {
             }
         }
         SlotTile::Preview(pv) => {
+            m.p.blur_only = false;
             if let Some(pat) = start81::pattern_for_preview(pv) {
                 m.p.pattern = pat;
                 m.p.desktop = false;
@@ -1330,6 +1335,7 @@ unsafe fn thumb_strip(dc: HDC, side: i32, pg: PatGeom, tiles: &[SlotTile], bg: u
         let area = rc(i as i32 * side, 0, (i as i32 + 1) * side, side);
         match tiles.get(i) {
             Some(SlotTile::Wallpaper) => start81::paint_wallpaper_swatch(mdc, area, 0x002A_2A2A),
+            Some(SlotTile::BlurOnly) => start81::paint_blur_swatch(mdc, area, bg, acc),
             Some(SlotTile::Pattern(pat)) => start81::paint_swatch_pair(mdc, area, *pat, bg, acc),
             Some(SlotTile::Preview(pv)) => {
                 let (sbg, sacc) = if (20_000..=22_200).contains(pv) {
@@ -1799,6 +1805,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                         DeleteDC(src);
                     } else {
                         draw::fill(dc, r, style::mix(body_tint, p.accent, 0.2));
+                    }
+                    if matches!(page_tiles.get(i), Some(SlotTile::BlurOnly)) {
+                        draw::text(dc, lbl("Blur only", t!("Только размытие", "Blur only", ja: "ぼかしのみ", pt: "Só desfoque", zh: "仅模糊")), rc(r.left + l(2), r.top, r.right - l(2), r.bottom), 0x0018_2028, fonts.small, DT_CENTER);
                     }
                     let selected = page_tiles.get(i).is_some_and(|t| slot_selected(*t, p));
                     if selected {
@@ -3733,7 +3742,7 @@ mod tests {
                 if let Some(mut c) = glass::Canvas::new(screen_dc, w, h) {
                     draw::fill(c.dc, rc(0, 0, w, h), 0x0020_4060); // simulated blurred backdrop pre-matte
                     c.snapshot();
-                    let mut m = Model::from_person(Start81Personalization { pattern: start81::pattern_for_preview(22_001).unwrap(), background: 0x0063_162F, accent: 0x00B4_1746, desktop: false }, view);
+                    let mut m = Model::from_person(Start81Personalization { pattern: start81::pattern_for_preview(22_001).unwrap(), background: 0x0063_162F, accent: 0x00B4_1746, desktop: false, blur_only: false }, view);
                     m.custom_accent = custom_acc;
                     m.ctx = Ctx::Start;
                     if label == "personalize_glass" {
@@ -3799,7 +3808,7 @@ mod tests {
             let mut f = make_dib(w, h);
             draw::fill(f.dc, rc(0, 0, w, h), body_tint);
             draw::fill(f.dc, rc(0, 0, w, base_header_px), header_tint);
-            let m = Model::from_person(Start81Personalization { pattern: start81::pattern_for_preview(20_501).unwrap(), background: 0x0000_85BD, accent: 0x0000_C8F5, desktop: false }, View::Personalize);
+            let m = Model::from_person(Start81Personalization { pattern: start81::pattern_for_preview(20_501).unwrap(), background: 0x0000_85BD, accent: 0x0000_C8F5, desktop: false, blur_only: false }, View::Personalize);
             let mut items = Vec::new();
             paint_content(f.dc, w, h, scale, &m, Hit::None, 0, &mut items);
             GdiFlush();
@@ -4167,6 +4176,7 @@ mod phase4_tests {
                 background: 0x0063_162F,
                 accent,
                 desktop: false,
+                blur_only: false,
             };
 
             // Render pane premultiplied pixels for a given view/context (pure Canvas, no window).
@@ -4570,7 +4580,7 @@ mod k89c_preview_tests {
     unsafe fn render_settings_pane(view: View, scroll: i32, hot: Hit) -> (Vec<u32>, Vec<(RECT, Hit)>, Meta) {
         let scale = 1.5f32;
         let (w, h) = (486i32, 1080i32);
-        let person = Start81Personalization { pattern: start81::pattern_for_preview(22_001).unwrap_or(Start81Personalization::DEFAULT.pattern), background: 0x0063_162F, accent: 0x00B4_1746, desktop: false };
+        let person = Start81Personalization { pattern: start81::pattern_for_preview(22_001).unwrap_or(Start81Personalization::DEFAULT.pattern), background: 0x0063_162F, accent: 0x00B4_1746, desktop: false, blur_only: false };
         let mut m = Model::from_person(person, view);
         m.ctx = Ctx::Desktop;
         m.wifi_on = true;

@@ -1144,13 +1144,26 @@ pub(super) unsafe fn stroke_a(dc: HDC, r: RECT, c: u32, alpha: u8, rad: i32, w: 
 const GLASS_TILE_ALPHA: u8 = 150;
 
 thread_local! {
-    /// The glass tiles of this paint: (rect, accent colour, alpha). For a per-pixel-alpha window (fly.rs: snapshot / matte)
-    /// the core drains this list before `matte` and keeps the tile fill see-through there (see the notes of livetile).
+    /// The glass tiles of this paint: (rect, accent colour, alpha). `host::paint` drains this list before `matte_with_tiles`
+    /// on per-pixel glass windows so the tile fills stay see-through over the DWM blur.
     static GLASS_TILES: RefCell<Vec<(RECT, u32, u8)>> = const { RefCell::new(Vec::new()) };
+    static PER_PIXEL_TILES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// On a per-pixel canvas `tile` only records tile rects (host's matte paints their translucent fill); on an opaque DC it
+/// still fills them with GDI+ itself.
+pub(super) fn set_per_pixel_tiles(on: bool) {
+    PER_PIXEL_TILES.set(on);
+    if !on {
+        GLASS_TILES.take();
+    }
+}
+
+pub(super) fn glass_tile_rad() -> i32 {
+    tile_rad()
 }
 
 /// Takes the glass tiles painted since the last call.
-#[allow(dead_code)] // used once the core drains it (core request)
 pub(super) fn take_glass_tiles() -> Vec<(RECT, u32, u8)> {
     GLASS_TILES.take()
 }
@@ -1178,8 +1191,10 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
     let base = if tile_glass() {
         // one glass strength for every tile (strong enough for text over a bright wallpaper)
         let alpha = GLASS_TILE_ALPHA;
-        fill_a(dc, rc, accent, alpha, rad);
-        stroke_a(dc, rc, pal().text, 46, rad, 1.0);
+        if !PER_PIXEL_TILES.get() {
+            fill_a(dc, rc, accent, alpha, rad);
+            stroke_a(dc, rc, pal().text, 46, rad, 1.0);
+        }
         GLASS_TILES.with_borrow_mut(|g| {
             if g.len() >= 512 {
                 g.clear(); // (nobody drains it: the core does not use per-pixel glass here)

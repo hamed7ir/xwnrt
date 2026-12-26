@@ -196,7 +196,45 @@ pub(crate) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
 }
 
 /// Puts the back buffer on screen (plain copy or per-pixel `alpha`); `dim_amount > 0` darkens DIB pixels in place.
+/// Taskbar glass (Part::Taskbar): syncs the extended-frame per-pixel window mode and DWM accent blur with the glass
+/// settings, returning whether the bar should paint per-pixel glass this frame. Off restores normal WS_EX_LAYERED.
+pub(super) unsafe fn glass_bar_sync(hwnd: HWND) -> bool {
+    use winrust_common::glass as g;
+    let _part = g::scope(g::Part::Taskbar);
+    let on = !style().glass() && !vert() && g::per_pixel_now();
+    thread_local! {
+        static SIG: std::cell::Cell<(bool, u8, bool, u32)> = const { std::cell::Cell::new((false, 255, false, 0)) };
+    }
+    let sig = (on, g::glass() as u8, g::accent_tint(), pal().bg);
+    let prev = SIG.get();
+    // per_pixel is cheap and self-heals WS_EX_LAYERED if something re-added it since the last frame.
+    g::per_pixel(hwnd, on);
+    if prev.0 != on {
+        if !on {
+            layer(hwnd, bar_alpha() < 255);
+        }
+        InvalidateRect(hwnd, null(), 0);
+    }
+    if prev != sig {
+        SIG.set(sig);
+        g::apply(hwnd, pal().bg); // under Part::Taskbar scope: off/Solid applies accent state 0 (clears blur)
+        g::diag_note(&format!("bar glass sync hwnd=0x{:x} on={on} kind={} eff={:?} bar_a={} taskbar_part_on={} bar_opacity={}", hwnd as isize, g::glass().name(), g::effective(), g::bar_glass_alpha(), g::part_on(g::Part::Taskbar), i18n::style::bar_opacity()));
+    }
+    on
+}
+
 pub(crate) unsafe fn present(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, bg: &[u32], cr: RECT, alpha: u8, per_pixel: bool, dim_amount: u8) -> bool {
+    if i18n::glass::is_per_pixel(hwnd) {
+        // Non-layered extended-frame window: a 32-bpp BitBlt gives DWM per-pixel alpha over the accent blur (like glass::present).
+        if bits.is_null() || bg.len() < (cr.right * cr.bottom).max(0) as usize {
+            return false;
+        }
+        GdiFlush();
+        let px = std::slice::from_raw_parts_mut(bits, bg.len());
+        px.iter_mut().zip(bg).for_each(|(p, &b)| *p = composite_pixel(b, *p, alpha));
+        if dim_amount > 0 { crate::dim::darken_pixels(px, dim_amount); }
+        return BitBlt(wdc, 0, 0, cr.right, cr.bottom, dc, 0, 0, SRCCOPY) != 0;
+    }
     if !per_pixel || bits.is_null() {
         if !layer_matches(hwnd, false) {
             reset_layered(hwnd);

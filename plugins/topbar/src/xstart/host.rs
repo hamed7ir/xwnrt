@@ -670,6 +670,24 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     if msg == i18n::style::msg() {
         i18n::style::reload();
         start81::reload_person_from_store();
+        if FLY.get() == Some(Kind::Start) && start::model() == i18n::style::StartMenu::Win81 {
+            // Live "Blur only" / glass toggle from either Personalize pane: switch per-pixel mode without closing Start.
+            let _part = i18n::glass::scope(i18n::glass::Part::Panels);
+            let blur_only = start81::blur_only_bg();
+            let want_pp = i18n::glass::per_pixel_now() || blur_only;
+            if want_pp != i18n::glass::is_per_pixel(hw) {
+                i18n::glass::per_pixel(hw, want_pp);
+                if !want_pp {
+                    SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+                }
+            }
+            if blur_only {
+                i18n::glass::apply_win_blur(hw, i18n::glass::glass() == i18n::glass::Glass::Acrylic, card());
+            } else {
+                i18n::glass::apply(hw, card());
+            }
+            InvalidateRect(hw, null(), 0);
+        }
         if crate::opt(crate::Opt::TileStart) != 0 && open_sig() != OPEN_SIG.with(|c| c.load(Relaxed)) {
             close_now(); // model or glass changed in Settings: next open uses it cleanly
         }
@@ -1131,6 +1149,10 @@ unsafe fn paint(hw: HWND, k: Kind) {
             BG.set(Some((key, d, b, o)));
         }
     }
+    if k == Kind::Start && start::fullscreen() && canvas.is_some() {
+        // Per-pixel full-screen Start: a clean flat base under the glass; start81 skips its opaque wallpaper background.
+        fill(dc, cr, card(), 0);
+    }
     if let Some(c) = canvas.as_mut() {
         c.snapshot(); // what is still this background at the end is glass
     }
@@ -1150,7 +1172,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
         Kind::Start => {
             // winrust-rt: the chosen model paints itself and lays out its hit rects (start.rs)
             let fonts = start::Fonts::new(f_txt, f_small, f_glyph, f_title, f_big, f_semi, f_head, f_label);
+            start::set_per_pixel_tiles(canvas.is_some());
             start::paint(dc, cr, &fonts);
+            start::set_per_pixel_tiles(false);
             SelectObject(dc, f_txt); // a model's extra font may be selected: put a base font back before Fonts drops it
         }
         _ => {}
@@ -1163,7 +1187,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     let present = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Present)).flatten();
     match canvas.as_mut() {
         Some(c) => {
-            c.matte(i18n::glass::panel_glass_alpha());
+            let tiles = start::take_glass_tiles();
+            i18n::glass::diag_note(&format!("start paint model={:?} fullscreen={} pp=true glass_eff={:?} panel_a={} tiles={} tint_lvl={}", start::model(), start::fullscreen(), i18n::glass::effective(), i18n::glass::panel_glass_alpha(), tiles.len(), i18n::style::bar_opacity()));
+            c.matte_with_tiles(i18n::glass::panel_glass_alpha(), &tiles, start::glass_tile_rad());
             let fade = if hw == GHOST.get().0 { GFADE.get() } else if hw == FH.get() { PFADE.get() } else { 255 };
             i18n::glass::present(wdc, c, fade);
         }
@@ -1261,16 +1287,20 @@ pub(crate) unsafe fn open_start_window() {
         let hw = CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP, x + off_x(), fy + rise(k), w, h, null_mut(), null_mut(), GetModuleHandleW(null()), null());
         // winrust-rt: see-through glass draws the panel per pixel (solid text over the blur, glass.rs); else one alpha
         let _part = i18n::glass::scope(if k == Kind::Menu { i18n::glass::Part::Menus } else { i18n::glass::Part::Panels });
-        // (the full-screen Start screen is opaque: a per-pixel picture of the whole screen is too slow on a Tegra)
-        let pp = i18n::glass::per_pixel_now() && !(k == Kind::Start && start::fullscreen());
+        // Per-pixel glass for every model when its glass kind is see-through (full-screen 8.1 included: Tegra stays solid).
+        let blur_only = k == Kind::Start && start::model() == i18n::style::StartMenu::Win81 && start81::blur_only_bg();
+        let pp = i18n::glass::per_pixel_now() || blur_only;
         i18n::glass::per_pixel(hw, pp);
-        PFADE.set(0);
+        PFADE.set(if fullscreen_start { 255 } else { 0 }); // full-screen 8.1 per-pixel shows at once (no 4K fade loop)
         if !pp && !fullscreen_start {
             SetLayeredWindowAttributes(hw, 0, 0, LWA_ALPHA); // starts invisible, anim_step fades it in
         }
-        if !(k == Kind::Start && start::fullscreen()) {
-            i18n::glass::apply(hw, card()); // winrust-rt: this Windows' glass behind the panel (not under the opaque 8.1 screen)
+        if blur_only {
+            i18n::glass::apply_win_blur(hw, i18n::glass::glass() == i18n::glass::Glass::Acrylic, card());
+        } else {
+            i18n::glass::apply(hw, card()); // winrust-rt: this Windows' glass behind the panel
         }
+        i18n::glass::diag_note(&format!("open host model={:?} fullscreen={fullscreen_start} pp={pp} glass={} eff={:?} panels_on={}", start::model(), i18n::glass::glass().name(), i18n::glass::effective(), i18n::glass::part_on(i18n::glass::Part::Panels)));
         if k == Kind::Start {
             // accept file drops (an app dragged onto the panel is added to Start); the bar may be elevated, so lift UIPI for them
             DragAcceptFiles(hw, 1);

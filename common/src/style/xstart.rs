@@ -196,6 +196,8 @@ pub struct Start81Personalization {
     pub background: u32, // COLORREF, 0x00BBGGRR
     pub accent: u32,     // COLORREF, deliberately independent of the desktop / taskbar accent
     pub desktop: bool,   // use the desktop wallpaper / see-through background instead of the ornament set
+    /// "Blur only" Start screen background: real glass blur behind Start, no pattern, image, desktop picture or solid fill.
+    pub blur_only: bool,
 }
 
 impl Start81Personalization {
@@ -208,7 +210,7 @@ impl Start81Personalization {
     pub const ART_PATTERN_LAST: u16 = 34_307;
     /// `Gemini_Generated_Image (2)` purple waves: the default 8.1 Start style matching the violet theme.
     pub const ART_PATTERN_VIOLET_WAVES: u16 = 34_300;
-    pub const DEFAULT: Self = Self { pattern: Self::ART_PATTERN_VIOLET_WAVES, background: Self::DEFAULT_BG_VIOLET, accent: Self::DEFAULT_ACCENT_VIOLET, desktop: false };
+    pub const DEFAULT: Self = Self { pattern: Self::ART_PATTERN_VIOLET_WAVES, background: Self::DEFAULT_BG_VIOLET, accent: Self::DEFAULT_ACCENT_VIOLET, desktop: false, blur_only: false };
     /// Highest valid pattern ID (bundled art styles end at 34_307; imported IDs 30_000..=34_200 fit below it).
     pub const MAX_PATTERN: u16 = 34_307;
 }
@@ -249,6 +251,7 @@ fn start81_personalization_in(s: &str) -> Start81Personalization {
             "background" => p.background = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.background),
             "accent" => p.accent = u32::from_str_radix(value.trim_start_matches('#'), 16).ok().filter(|c| *c <= 0x00FF_FFFF).unwrap_or(p.accent),
             "desktop" => p.desktop = value != "0",
+            "blur_only" => p.blur_only = value == "1",
             _ => {}
         }
     }
@@ -262,7 +265,7 @@ pub fn start81_personalization() -> Start81Personalization {
 pub fn set_start81_personalization(p: Start81Personalization) {
     if let Some(f) = start81_personalization_file() {
         let _ = std::fs::create_dir_all(f.parent().unwrap());
-        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\n", p.pattern.min(Start81Personalization::MAX_PATTERN), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8);
+        let text = format!("pattern={}\nbackground={:06X}\naccent={:06X}\ndesktop={}\nblur_only={}\n", p.pattern.min(Start81Personalization::MAX_PATTERN), p.background & 0x00FF_FFFF, p.accent & 0x00FF_FFFF, p.desktop as u8, p.blur_only as u8);
         let _ = std::fs::write(f, text);
     }
     unsafe { PostMessageW(HWND_BROADCAST, msg(), 0, 0) };

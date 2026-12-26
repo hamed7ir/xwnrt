@@ -32,7 +32,7 @@
 //! controls stays solid under those kinds. Under Clear (no blur) `bands` keep a solid rect for them. `window` (one alpha
 //! for the whole window) is the fallback.
 //! Our own blur paints an opaque window instead. The glass can take the accent colour ("tint=accent").
-//! The choice: %ProgramData%\WinRust\glass.txt ("kind=...", "strength=1..4", "tint=theme|accent", "off=part,part";
+//! The choice: %ProgramData%\WinRust\winrust-glass.txt ("kind=...", "strength=1..4", "tint=theme|accent", "off=part,part";
 //! an old file holds just the kind's name, or "windows=0" for all app windows off). Changing it broadcasts the style message, so every WinRust window takes it at once.
 #![allow(unsafe_op_in_unsafe_fn)]
 use std::{
@@ -207,8 +207,56 @@ fn format_config(c: Config) -> String {
     format!("kind={}\nstrength={}\ntint={}\noff={}\n", c.kind.name(), c.strength, if c.accent { "accent" } else { "theme" }, off.join(","))
 }
 
+/// Our glass config lives in winrust-glass.txt, NOT glass.txt: upstream Oxid's GlassCfg (common/src/style/glass.rs)
+/// stores liquid/tint/clarity in glass.txt, and sharing that file wiped both sides' settings.
 fn file() -> Option<PathBuf> {
-    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("glass.txt"))
+    std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("winrust-glass.txt"))
+}
+
+fn read_config_file() -> Option<String> {
+    if let Some(s) = file().and_then(|f| std::fs::read_to_string(f).ok()) {
+        return Some(s);
+    }
+    // One-time read of an old glass.txt from before the split (only when it clearly holds our keys, never Oxid's).
+    let legacy = std::env::var_os("ProgramData").map(|p| PathBuf::from(p).join("WinRust").join("glass.txt"))?;
+    let s = std::fs::read_to_string(legacy).ok()?;
+    let ours = s.lines().any(|l| l.trim().starts_with("kind=")) || ALL.iter().any(|g| g.name() == s.trim());
+    ours.then_some(s)
+}
+
+/// Appends a deduplicated line to diag-glass.log (ProgramData, else LOCALAPPDATA) and the switcher trace channel, so a
+/// plain `collect.cmd` log bundle shows which glass kind and window mode every window actually got (no WINRUST_DIAG needed).
+pub fn diag_note(text: &str) {
+    static LAST: Mutex<Option<String>> = Mutex::new(None);
+    {
+        let mut g = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        if g.as_deref() == Some(text) {
+            return;
+        }
+        *g = Some(text.to_string());
+    }
+    crate::trace::log("switcher", &format!("glass {text}"));
+    let line = format!("{}
+", format_args!("{} {}", now_ms(), text));
+    for v in ["ProgramData", "LOCALAPPDATA"] {
+        if let Some(d) = std::env::var_os(v) {
+            let dir = PathBuf::from(d).join("WinRust");
+            let path = dir.join("diag-glass.log");
+            if std::fs::metadata(&path).map(|m| m.len() > 256 * 1024).unwrap_or(false) {
+                if std::fs::write(&path, &line).is_ok() {
+                    return;
+                }
+            }
+            use std::io::Write;
+            if std::fs::create_dir_all(&dir).is_ok() {
+                if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                    if f.write_all(line.as_bytes()).is_ok() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn now_ms() -> u64 {
@@ -221,7 +269,7 @@ static CFG: Mutex<(Option<Config>, u64)> = Mutex::new((None, 0));
 pub fn config() -> Config {
     let mut g = CFG.lock().unwrap_or_else(|e| e.into_inner());
     if g.0.is_none() || now_ms().saturating_sub(g.1) > 1000 {
-        let c = file().and_then(|f| std::fs::read_to_string(f).ok()).map_or_else(Config::default, |s| parse_config(&s));
+        let c = read_config_file().map_or_else(Config::default, |s| parse_config(&s));
         *g = (Some(c), now_ms());
     }
     g.0.unwrap_or_default()
@@ -440,6 +488,23 @@ pub fn per_pixel_now() -> bool {
     effective().see_through()
 }
 
+/// Direct Windows blur (or acrylic) behind a window for a forced-blur background choice like 8.1 Start's "Blur only",
+/// even when the global glass kind is WinRust's own opaque wallpaper blur. Used with `per_pixel(hwnd, true)` + `Canvas`.
+pub unsafe fn apply_win_blur(hwnd: HWND, acrylic: bool, tint: u32) {
+    let tint = tint_color(tint, crate::style::pal().accent);
+    let (state, flags, color) = if acrylic {
+        (4, 2, 0x9900_0000 | (tint & 0x00FF_FFFF))
+    } else {
+        (3, 0, 0)
+    };
+    if build() >= 10240 {
+        let (res, err) = accent(hwnd, state, flags, color);
+        diag_note(&format!("apply win_blur hwnd=0x{:x} state={state} flags={flags} color=0x{color:08x} set_res={res} err={err}", hwnd as isize));
+    } else {
+        diag_note(&format!("apply win_blur hwnd=0x{:x} pre-10 unsupported, kept opaque", hwnd as isize));
+    }
+}
+
 /// Our own blur: how strongly the window's colour covers the blurred wallpaper (0..255), from the level.
 pub fn tint_alpha(light: bool) -> u8 {
     let base = if light { 150 } else { 165 };
@@ -460,7 +525,10 @@ unsafe fn apply_kind(hwnd: HWND, g: Glass, tint: u32) {
         _ => (0, 0, 0),
     };
     if build() >= 10240 {
-        accent(hwnd, state, flags, color);
+        let (res, err) = accent(hwnd, state, flags, color);
+        diag_note(&format!("apply hwnd=0x{:x} kind={} state={state} flags={flags} color=0x{color:08x} set_res={res} err={err}", hwnd as isize, g.name()));
+    } else {
+        diag_note(&format!("apply hwnd=0x{:x} kind={} state={state} (pre-10)", hwnd as isize, g.name()));
     }
     if build() < 9200 {
         use windows_sys::Win32::Graphics::Dwm::{DWM_BB_ENABLE, DWM_BLURBEHIND, DwmEnableBlurBehindWindow};
@@ -606,7 +674,7 @@ unsafe fn setup(hwnd: HWND, kind: Glass, tint: u32, alpha: u8) -> bool {
 }
 
 /// SetWindowCompositionAttribute(WCA_ACCENT_POLICY): looked up at run time (user32 has no import library entry for it).
-unsafe fn accent(hwnd: HWND, state: i32, flags: i32, color: u32) {
+unsafe fn accent(hwnd: HWND, state: i32, flags: i32, color: u32) -> (i32, u32) {
     #[repr(C)]
     struct Policy {
         state: i32,
@@ -624,17 +692,19 @@ unsafe fn accent(hwnd: HWND, state: i32, flags: i32, color: u32) {
     let m = GetModuleHandleW(wide("user32.dll").as_ptr());
     if m.is_null() {
         crate::trace::log("settings", "accent user32 module missing");
-        return;
+        return (-1, 0);
     }
     let Some(f) = GetProcAddress(m, b"SetWindowCompositionAttribute\0".as_ptr()) else {
         crate::trace::log("settings", "accent SetWindowCompositionAttribute missing");
-        return;
+        return (-2, 0);
     };
     let f: unsafe extern "system" fn(HWND, *mut Data) -> i32 = std::mem::transmute(f);
     let mut p = Policy { state, flags, color, anim: 0 };
     let mut d = Data { attr: 19, data: (&mut p as *mut Policy).cast(), size: size_of::<Policy>() };
     let result = f(hwnd, &mut d);
-    crate::trace::log("settings", &format!("accent hwnd=0x{:x} state={state} flags={flags} color=0x{color:08x} result={result} error={}", hwnd as isize, windows_sys::Win32::Foundation::GetLastError()));
+    let err = windows_sys::Win32::Foundation::GetLastError();
+    crate::trace::log("settings", &format!("accent hwnd=0x{:x} state={state} flags={flags} color=0x{color:08x} result={result} error={err}", hwnd as isize));
+    (result, err)
 }
 
 // ---------------------------------------------------------------- per-pixel glass: solid text over see-through glass
@@ -710,12 +780,20 @@ impl Canvas {
     /// Per-pixel alpha: pixels still as the snapshot left them become glass (their colour, tinted with the accent when
     /// the user picked that, at alpha `a`, premultiplied); everything painted since stays solid.
     pub unsafe fn matte(&mut self, a: u8) {
+        self.matte_with_tiles(a, &[], 0);
+    }
+
+    /// Like `matte`, then turns the still-glass pixels inside `tiles` (rect, COLORREF colour, alpha) into tile glass of
+    /// their own colour and alpha, so accent glass tiles stay see-through over the DWM blur instead of going solid.
+    pub unsafe fn matte_with_tiles(&mut self, a: u8, tiles: &[(RECT, u32, u8)], rad: i32) {
         windows_sys::Win32::Graphics::Gdi::GdiFlush();
         let snap = std::mem::take(&mut self.snap);
         let a = a as u32;
         let tint = config().accent.then(|| crate::style::pal().accent);
         // the picture's pixels are 0x00RRGGBB: the tint's red and blue swap places
-        let tint = tint.map(|c| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF));
+        let to_rgb = |c: u32| (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF);
+        let tint = tint.map(to_rgb);
+        let (w, h) = (self.w, self.h);
         for (i, p) in self.px().iter_mut().enumerate() {
             let rgb = *p & 0x00FF_FFFF;
             if snap.get(i).is_some_and(|s| s & 0x00FF_FFFF == rgb) {
@@ -723,6 +801,38 @@ impl Canvas {
                 *p = a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255;
             } else {
                 *p = 0xFF00_0000 | rgb;
+            }
+        }
+        if !tiles.is_empty() {
+            let px = self.px();
+            let rad = if crate::style::style().square() { 0 } else { rad.max(0) } as f32;
+            for (rc, col, ta) in tiles {
+                let ta = (*ta as u32).clamp(30, 250);
+                let cr = to_rgb(*col);
+                let (x0, y0, x1, y1) = (rc.left.max(0), rc.top.max(0), rc.right.min(w), rc.bottom.min(h));
+                if x1 <= x0 || y1 <= y0 {
+                    continue;
+                }
+                let r = (rad / 2.0).min(((x1 - x0) as f32 / 2.0).min((y1 - y0) as f32 / 2.0));
+                for y in y0..y1 {
+                    let py = y as f32 + 0.5;
+                    for x in x0..x1 {
+                        let i = (y * w + x) as usize;
+                        // Only pixels still matte glass (alpha == a, never 255 content): later tiles overlap earlier ones cleanly.
+                        if px[i] >> 24 != a {
+                            continue;
+                        }
+                        if r >= 0.5 {
+                            let (l, t, rr, b) = (x0 as f32 + r, y0 as f32 + r, x1 as f32 - r, y1 as f32 - r);
+                            let (pxo, pyo) = (x as f32 + 0.5, py);
+                            let (cx, cy) = (pxo.clamp(l, rr), pyo.clamp(t, b));
+                            if (cx - pxo).powi(2) + (cy - pyo).powi(2) > r * r {
+                                continue;
+                            }
+                        }
+                        px[i] = ta << 24 | ((cr >> 16 & 255) * ta / 255) << 16 | ((cr >> 8 & 255) * ta / 255) << 8 | (cr & 255) * ta / 255;
+                    }
+                }
             }
         }
         if crate::trace::enabled("settings") {
@@ -835,10 +945,14 @@ pub unsafe fn present(wdc: windows_sys::Win32::Graphics::Gdi::HDC, c: &mut Canva
 pub unsafe fn per_pixel(hwnd: HWND, on: bool) {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
     let prop = wide("WinRustPerPixel");
-    if (!GetPropW(hwnd, prop.as_ptr()).is_null()) == on {
+    // Early out only when both the property and the real WS_EX_LAYERED bit agree (apply_opacity / external style
+    // changes can re-add WS_EX_LAYERED behind us; re-checking every paint keeps the window truly per-pixel).
+    let layered_bit = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0;
+    if (!GetPropW(hwnd, prop.as_ptr()).is_null()) == on && layered_bit != on {
         return;
     }
     let ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+    diag_note(&format!("per_pixel hwnd=0x{:x} on={on} ex=0x{ex:x}", hwnd as isize));
     if on {
         SetWindowLongW(hwnd, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
         extend_frame(hwnd, -1);
