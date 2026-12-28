@@ -1,5 +1,7 @@
 //! Placa de video: imagens prontas viram retangulos e pecas 3D. O Direct2D pinta as imagens so quando algo nelas muda.
 use crate::{cover::Pic, gfx::Gfx};
+use std::{ffi::c_void, ptr::null_mut, sync::OnceLock};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32};
 use windows::{Win32::{Foundation::*, Graphics::{Direct2D::{Common::*, *}, Direct3D::*, Direct3D11::*, DirectComposition::*, Dxgi::{Common::*, *}}}, core::*};
 
 /// Um canto: lugar ja projetado, ponto da imagem e um valor livre.
@@ -35,11 +37,32 @@ pub struct Gpu {
 
 fn made<T>(f: impl FnOnce(Option<*mut Option<T>>) -> Result<()>) -> Result<T> { let mut o = None; f(Some(&mut o))?; o.ok_or_else(Error::empty) }
 
+type CreateDevice = unsafe extern "system" fn(
+    *mut c_void, D3D_DRIVER_TYPE, HMODULE, D3D11_CREATE_DEVICE_FLAG, *const D3D_FEATURE_LEVEL,
+    u32, u32, *mut Option<ID3D11Device>, *mut D3D_FEATURE_LEVEL, *mut Option<ID3D11DeviceContext>,
+) -> HRESULT;
+
+fn d3d_create_device() -> Result<CreateDevice> {
+    static CREATE: OnceLock<Result<CreateDevice>> = OnceLock::new();
+    CREATE.get_or_init(|| unsafe {
+        // The module stays loaded for the lifetime of the cached entry point.
+        let module = LoadLibraryExW(w!("d3d11.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let entry = GetProcAddress(module, s!("D3D11CreateDevice")).ok_or_else(Error::from_thread)?;
+        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, CreateDevice>(entry))
+    }).clone()
+}
+
 impl Gpu {
     pub fn new(w: u32, h: u32) -> Result<Gpu> {
         unsafe {
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS;
-            let open = |kind, flags| { let (mut d, mut c) = (None, None); D3D11CreateDevice(None, kind, HMODULE::default(), flags, None, D3D11_SDK_VERSION, Some(&mut d), None, Some(&mut c)).map(|_| (d.unwrap(), c.unwrap())) };
+            let create = d3d_create_device()?;
+            let open = |kind, flags| -> Result<_> {
+                let (mut device, mut context) = (None, None);
+                create(null_mut(), kind, HMODULE::default(), flags, std::ptr::null(), 0,
+                    D3D11_SDK_VERSION, &mut device, null_mut(), &mut context).ok()?;
+                Ok((device.ok_or_else(Error::empty)?, context.ok_or_else(Error::empty)?))
+            };
             // sem placa de video (maquina virtual, por exemplo), o Windows desenha pelo processador
             let (dev, ctx) = open(D3D_DRIVER_TYPE_HARDWARE, flags | D3D11_CREATE_DEVICE_VIDEO_SUPPORT).or_else(|_| open(D3D_DRIVER_TYPE_HARDWARE, flags)).or_else(|_| open(D3D_DRIVER_TYPE_WARP, flags))?;
             let _ = ctx.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true); // o video decodifica em outra tarefa

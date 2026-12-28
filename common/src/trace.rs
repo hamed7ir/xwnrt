@@ -18,13 +18,29 @@ fn dirs() -> Vec<PathBuf> {
 }
 
 pub fn start(channel: &'static str) {
+    start_mode(channel, false);
+}
+
+/// Starts a diagnostic channel shared by several shell processes, retaining each process's header and earlier records.
+pub fn start_shared(channel: &'static str) {
+    start_mode(channel, true);
+}
+
+fn start_mode(channel: &'static str, append: bool) {
     if DIAGNOSTIC_KIT { let _ = DEFAULT_CHANNEL.set(channel); }
     if !enabled(channel) { return; }
     let exe = std::env::current_exe().map_or_else(|_| "?".into(), |p| p.display().to_string());
     let header = format!("--- diag-{channel} pid={} exe={exe}\r\n", std::process::id());
     for d in dirs() {
         let _ = std::fs::create_dir_all(&d);
-        if std::fs::write(d.join(format!("diag-{channel}.log")), &header).is_ok() { return; }
+        let path = d.join(format!("diag-{channel}.log"));
+        let written = if append {
+            std::fs::OpenOptions::new().create(true).append(true).open(path)
+                .and_then(|mut f| f.write_all(header.as_bytes()))
+        } else {
+            std::fs::write(path, &header)
+        };
+        if written.is_ok() { return; }
     }
 }
 

@@ -124,6 +124,7 @@ pub struct Menu {
     entries: Vec<Entry>,
     shell: Option<Shell>,
     hide_verbs: Vec<String>,
+    ctxitems_mask: Option<u64>,
     hide_labels: Vec<String>,
     intercept: Vec<String>,
 }
@@ -167,6 +168,28 @@ impl Menu {
         self.entries.push(Entry::Sep);
     }
 
+    /// Removes leading, trailing, and consecutive separators (used after filtering items).
+    pub fn clean_seps(&mut self) {
+        let mut out = Vec::with_capacity(self.entries.len());
+        for e in self.entries.drain(..) {
+            if matches!(e, Entry::Sep) {
+                if !out.is_empty() && !matches!(out.last(), Some(Entry::Sep)) {
+                    out.push(e);
+                }
+            } else {
+                out.push(e);
+            }
+        }
+        while matches!(out.last(), Some(Entry::Sep)) {
+            out.pop();
+        }
+        self.entries = out;
+    }
+
+    pub fn has_items(&self) -> bool {
+        self.entries.iter().any(|e| !matches!(e, Entry::Sep))
+    }
+
     /// A header row (not pickable): an icon or glyph, a title and a dim subtitle, like the bar's app menus.
     pub fn head(&mut self, icon: Icon, title: &str, subtitle: &str) {
         self.entries.push(Entry::Head(icon, title.to_string(), subtitle.to_string()));
@@ -184,6 +207,10 @@ impl Menu {
     pub fn hide_verbs(&mut self, verbs: &[&str]) -> &mut Self {
         self.hide_verbs.extend(verbs.iter().map(|v| v.to_ascii_lowercase()));
         self
+    }
+
+    pub fn ctxitems_mask(&mut self, mask: u64) {
+        self.ctxitems_mask = Some(mask);
     }
 
     /// Leaves out shell rows with this label (at any depth; '&' and case ignored).
@@ -391,6 +418,11 @@ fn tidy(v: Vec<Row>) -> Vec<Row> {
     out
 }
 
+fn hidden_shell_verb(filters: &[String], verb: &str) -> bool {
+    let verb = verb.to_ascii_lowercase();
+    filters.iter().any(|f| f.strip_suffix('*').map_or(verb == *f, |prefix| verb.starts_with(prefix)))
+}
+
 struct Filters {
     verbs: Vec<String>,
     labels: Vec<String>,
@@ -436,7 +468,7 @@ unsafe fn hmenu_rows(sh: Option<&Shell>, m: HMENU, f: &Filters) -> Vec<Row> {
         }
         if let Some(sh) = sh {
             // winrust-rt: submenu rows too (the shell's "New" row has a verb; rust-explorer shows its own New)
-            if !f.verbs.is_empty() && Shell::owns(id) && f.verbs.contains(&sh.verb(id).to_ascii_lowercase()) {
+            if !f.verbs.is_empty() && Shell::owns(id) && hidden_shell_verb(&f.verbs, &sh.verb(id)) {
                 continue;
             }
         }
@@ -466,8 +498,8 @@ unsafe fn hmenu_rows(sh: Option<&Shell>, m: HMENU, f: &Filters) -> Vec<Row> {
         let check = if checked && (owner_bitmap || !matches!(icon, RIcon::Bitmap(_) | RIcon::Mono(_))) { if mi.fType & MFT_RADIOCHECK != 0 { 2 } else { 1 } } else { 0 };
         let act = if sub {
             Act::None
-        } else if sh.is_some() {
-            if Shell::owns(id) { Act::Shell(id) } else { Act::None }
+        } else if let Some(sh) = sh {
+            if Shell::owns(id) { Act::Shell(id) } else if sh.host_ids { Act::Ours(id) } else { Act::None }
         } else {
             Act::Ours(id)
         };
@@ -756,7 +788,13 @@ pub fn cancel() {
 /// Shows `menu` and waits until a row is picked or the menu is closed. One menu at a time per thread (a second call while
 /// one is open returns Pick::None).
 pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
+    popup_impl(owner, menu, at, true)
+}
+
+fn popup_impl(owner: HWND, menu: Menu, at: At, invoke_shell: bool) -> Pick {
+    let has_shell = menu.shell.is_some();
     if S.with_borrow(|s| s.is_some()) {
+        crate::trace::log("menu", &format!("menu popup rejected=busy shell={has_shell} owner=0x{:x}", owner as isize));
         return Pick::None;
     }
     unsafe {
@@ -792,10 +830,25 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
             mi.rcWork.bottom = mi.rcWork.top + th;
         }
         let filters = Filters { verbs: menu.hide_verbs.clone(), labels: menu.hide_labels.clone() };
+        // Native TrackPopupMenuEx initializes the root Shell menu too; extensions may fill it before its rows are read.
+        if let Some(sh) = &menu.shell {
+            sh.msg(WM_INITMENUPOPUP, sh.hmenu() as usize, 0);
+        }
         let rows = our_rows(&menu, menu.shell.as_ref(), &filters);
+        if let Some(mask) = menu.ctxitems_mask {
+            crate::trace::log("menu", &format!(
+                "win11_ctx disabled={mask:#011x} hidden_verbs={:?} hidden_labels={:?} rows={}",
+                filters.verbs, filters.labels, rows.len(),
+            ));
+        }
         if rows.is_empty() {
+            if let Some(sh) = &menu.shell {
+                sh.msg(WM_UNINITMENUPOPUP, sh.hmenu() as usize, 0);
+            }
+            crate::trace::log("menu", &format!("menu popup rejected=empty shell={has_shell} owner=0x{:x}", owner as isize));
             return Pick::None;
         }
+        let row_count = rows.len();
         let Menu { shell, intercept, .. } = menu;
         // keyboard and mouse capture need the owner's thread in front (as TrackPopupMenu does)
         let mut fg = GetForegroundWindow();
@@ -829,11 +882,20 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
         open_level(rows, pt, None, keys);
         let root = S.with_borrow(|s| s.as_ref().and_then(|s| s.levels.first().map(|l| l.hwnd))).unwrap_or(null_mut());
         if root.is_null() {
+            S.with_borrow(|s| {
+                if let Some(s) = s.as_ref() {
+                    if let Some(sh) = &s.shell {
+                        sh.msg(WM_UNINITMENUPOPUP, sh.hmenu() as usize, 0);
+                    }
+                }
+            });
+            crate::trace::log("menu", &format!("menu popup failed=create-root shell={has_shell} owner=0x{:x} error={}", owner as isize, GetLastError()));
             S.set(None);
             return Pick::None;
         }
         SetCapture(root);
-        SetTimer(root, T_TICK, 120, None);
+        SetTimer(root, T_TICK, 40, None);
+        crate::trace::log("menu", &format!("menu root shown shell={has_shell} owner=0x{:x} root=0x{:x} rows={row_count} visible={} capture=0x{:x}", owner as isize, root as isize, IsWindowVisible(root), GetCapture() as isize));
         let mut msg: MSG = std::mem::zeroed();
         loop {
             if S.with_borrow(|s| s.as_ref().is_none_or(|s| s.done.is_some())) {
@@ -875,9 +937,12 @@ pub fn popup(owner: HWND, menu: Menu, at: At) -> Pick {
         let shell = s.shell.take();
         let (done, at) = (s.done.unwrap_or(Done::Cancel), s.pick_pt);
         drop(s);
+        let result = match done { Done::Cancel => "cancel".to_string(), Done::Ours(id) => format!("ours:{id}"), Done::Shell(id) => format!("shell:{id}") };
+        crate::trace::log("menu", &format!("menu closed shell={has_shell} root=0x{:x} result={result}", root as isize));
         match done {
             Done::Cancel => Pick::None,
             Done::Ours(id) => Pick::Item(id),
+            Done::Shell(id) if !invoke_shell => Pick::Item(id),
             Done::Shell(id) => {
                 let Some(sh) = shell else { return Pick::None };
                 let verb = sh.verb(id);
@@ -898,6 +963,17 @@ pub fn track(owner: HWND, m: HMENU, x: i32, y: i32) -> u32 {
     let rows = unsafe { hmenu_rows(None, m, &Filters { verbs: vec![], labels: vec![] }) };
     let menu = Menu { entries: vec![Entry::Rows(rows)], ..Menu::default() };
     match popup(owner, menu, At::Point(x, y)) {
+        Pick::Item(id) => id,
+        _ => 0,
+    }
+}
+
+/// Custom presentation of an existing Shell HMENU, returning either a Shell command ID or the host's own ID without
+/// invoking it. Dynamic submenus and owner-draw callbacks still go through the borrowed IContextMenu handlers.
+pub fn track_shell(owner: HWND, shell: Shell, x: i32, y: i32) -> u32 {
+    let mut menu = Menu::new();
+    menu.shell(shell);
+    match popup_impl(owner, menu, At::Point(x, y), false) {
         Pick::Item(id) => id,
         _ => 0,
     }
@@ -972,8 +1048,8 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
         if hwnd.is_null() {
             return null_mut();
         }
-        // Windows 11 rounds and outlines it itself; before that a window region gives the corners
-        let pref: i32 = if style::style().square() { 1 } else { 3 }; // DWMWCP_DONOTROUND / DWMWCP_ROUNDSMALL
+        // Windows 11 rounds and outlines it itself (DWMWCP_ROUND = 2 gives 8px Win11 context-menu corners); before that a window region gives the corners
+        let pref: i32 = if style::style().square() { 1 } else { 2 }; // DWMWCP_DONOTROUND / DWMWCP_ROUND
         let dwm_round = DwmSetWindowAttribute(hwnd, 33, &pref as *const i32 as _, 4) >= 0;
         if dwm_round {
             let border = pal().line;
@@ -988,6 +1064,7 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
         // winrust-rt: the chosen glass, like the bar's menus (Hamed after ui kit 11: the blur on the whole ui). Under
         // Windows' see-through kinds the popup is drawn per pixel (glass.rs Canvas): text and icons stay solid, only the
         // background lets the blur through (Hamed after ui kit 12: "on windows blur only the darker area is readable").
+        let _part = crate::glass::scope(crate::glass::Part::Menus);
         let own = if crate::glass::per_pixel_now() {
             crate::glass::per_pixel(hwnd, true);
             crate::glass::apply(hwnd, pal().bg);
@@ -1001,6 +1078,7 @@ unsafe fn open_level(rows: Vec<Row>, pt: POINT, from: Option<(usize, HMENU)>, li
     if !hwnd.is_null() {
         // winrust-rt: WinRust's live blur: what is behind this level (the other WinRust windows and the level it came
         // from too), captured before it shows; its paint uses that capture
+        let _part = crate::glass::scope(crate::glass::Part::Menus);
         let mut r: RECT = std::mem::zeroed();
         GetWindowRect(hwnd, &mut r);
         crate::glass::live_pin(hwnd, r);
@@ -1286,6 +1364,7 @@ unsafe fn handle(msg: &MSG) -> bool {
             })
         });
         if outside {
+            crate::trace::log("menu", "menu cancel=outside-pointer");
             finish(Done::Cancel);
             return true;
         }
@@ -1295,6 +1374,7 @@ unsafe fn handle(msg: &MSG) -> bool {
     if m == WM_CANCELMODE || m == WM_CAPTURECHANGED {
         let root = S.with_borrow(|s| s.as_ref().and_then(|s| s.levels.first().map(|l| l.hwnd)));
         if Some(msg.hwnd) == root && (m != WM_CAPTURECHANGED || msg.lParam as HWND != msg.hwnd) {
+            crate::trace::log("menu", &format!("menu cancel=capture message=0x{m:04x} new_capture=0x{:x}", msg.lParam as isize));
             finish(Done::Cancel);
             return true;
         }
@@ -1396,7 +1476,10 @@ unsafe fn mouse(msg: &MSG) {
             }
         }
         WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_LBUTTONDBLCLK | WM_RBUTTONDBLCLK | WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCMBUTTONDOWN => match h {
-            Hit::Outside => finish(Done::Cancel), // a click elsewhere closes the menu and is not passed on, like Windows menus
+            Hit::Outside => {
+                crate::trace::log("menu", &format!("menu cancel=outside-mouse message=0x{m:04x}"));
+                finish(Done::Cancel); // a click elsewhere closes the menu and is not passed on, like Windows menus
+            }
             Hit::Arrow(li, d) => {
                 let step = S.with_borrow(|s| s.as_ref().map_or(0, |s| s.row_h()));
                 scroll_by(li, d * step);
@@ -2174,6 +2257,31 @@ pub fn debug_snapshot(menu: &Menu, scale: f32, hot_row: Option<usize>, path: &st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_filter_matches_exact_verbs_and_explicit_prefixes() {
+        let filters = vec!["open".into(), "windows.terminal.*".into()];
+        assert!(super::hidden_shell_verb(&filters, "Open"));
+        assert!(super::hidden_shell_verb(&filters, "Windows.Terminal.OpenHere"));
+        assert!(!super::hidden_shell_verb(&filters, "openwith"));
+        assert!(!super::hidden_shell_verb(&filters, "Windows.TerminalPreview"));
+    }
+
+    #[test]
+    fn stacked_separators_and_empty_filtered_groups_are_cleaned() {
+        let mut menu = super::Menu::new();
+        menu.sep();
+        let filters = super::Filters { verbs: vec![], labels: vec![] };
+        assert!(super::our_rows(&menu, None, &filters).is_empty());
+        menu.item(1, "", "First");
+        menu.sep();
+        menu.sep();
+        menu.item(2, "", "Last");
+        menu.sep();
+        let rows = super::our_rows(&menu, None, &filters);
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].kind == super::Kind::Sep);
+    }
 
     #[test]
     fn scrolling_replaces_outer_padding_with_the_arrow_bands() {

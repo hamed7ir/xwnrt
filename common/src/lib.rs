@@ -27,6 +27,7 @@ pub mod assoc;
 pub mod backbuf;
 pub mod bar_displays;
 pub mod barmenu;
+pub mod ctxitems;
 pub mod brightness;
 pub mod bt;
 pub mod calm;

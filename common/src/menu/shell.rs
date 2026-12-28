@@ -140,11 +140,15 @@ pub struct Shell {
     cm2: Option<Com>,
     cm3: Option<Com>,
     dir: Vec<u16>, // the folder, for commands of a background menu ("" for items)
+    owns_menu: bool,
+    pub(super) host_ids: bool, // a borrowed Explorer HMENU also contains its caller's custom commands
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        unsafe { DestroyMenu(self.menu) };
+        if self.owns_menu {
+            unsafe { DestroyMenu(self.menu) };
+        }
     }
 }
 
@@ -215,6 +219,28 @@ impl Shell {
         (hr >= 0 && !cm.is_null()).then(|| Self::query(Com(cm), wide(&dir.to_string_lossy()))).flatten()
     }
 
+    /// Borrows an already populated HMENU and its IContextMenu, adding COM references but leaving menu ownership with
+    /// the caller. This lets a host keep its existing command dispatch and Shell extensions instead of rebuilding the menu.
+    ///
+    /// # Safety
+    /// `cm` must be a valid IContextMenu pointer in this COM apartment and `menu` must stay alive while this value is used.
+    pub unsafe fn borrowed(menu: HMENU, cm: *mut c_void) -> Option<Shell> {
+        if menu.is_null() || cm.is_null() {
+            return None;
+        }
+        let cm = Com(cm);
+        unsafe { (cm.vt::<UnkVt>().add_ref)(cm.0) };
+        Some(Shell {
+            menu,
+            cm2: cm.query(&IID_ICONTEXTMENU2),
+            cm3: cm.query(&IID_ICONTEXTMENU3),
+            cm,
+            dir: Vec::new(), // invocation stays with the host, which knows the menu target's directory
+            owns_menu: false,
+            host_ids: true,
+        })
+    }
+
     unsafe fn query(cm: Com, dir: Vec<u16>) -> Option<Shell> {
         unsafe {
             let menu = CreatePopupMenu();
@@ -223,7 +249,7 @@ impl Shell {
             }
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
             let flags = CMF_NORMAL | if shift { CMF_EXTENDEDVERBS } else { 0 };
-            let s = Shell { menu, cm2: cm.query(&IID_ICONTEXTMENU2), cm3: cm.query(&IID_ICONTEXTMENU3), cm, dir };
+            let s = Shell { menu, cm2: cm.query(&IID_ICONTEXTMENU2), cm3: cm.query(&IID_ICONTEXTMENU3), cm, dir, owns_menu: true, host_ids: false };
             let hr = (s.cm.vt::<CmVt>().query_context_menu)(s.cm.0, menu, 0, FIRST, LAST, flags);
             (hr >= 0).then_some(s)
         }
