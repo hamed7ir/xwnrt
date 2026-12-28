@@ -271,6 +271,9 @@ pub(crate) fn run_loop(app: Rc<App>, show: bool) {
         }
     })
     .unwrap();
+    // Install custom client_frame AFTER nwg's raw event handler so caption buttons (-, [], X) and NC hits run first.
+    unsafe { winrust_common::client_frame::init(hwnd as _, (app.scale * 96.0).round() as i32); }
+    app.apply_theme();
     if show {
         // Show only after theme and paint/GATHERED handlers are bound so the first frame paints immediately
         // while tick 1 runs in the background (#2298).

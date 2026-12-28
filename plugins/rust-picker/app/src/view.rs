@@ -69,6 +69,7 @@ enum Hit {
     Type,
     Ok,
     Cancel,
+    WindowsDialog,
     Ctl(usize),
     Radio(usize, usize),
     Yes,
@@ -141,9 +142,8 @@ pub struct App {
 /// winrust-rt: the glass bands [left, top, right, bottom] under Windows' glass: the title bar, and the places pane as far
 /// as the address box (a real edit control) leaves it. The toolbar's boxes, the list and the rows below with the file
 /// name box stay solid: GDI draws edit controls without alpha.
-fn glass_bands(a: &App) -> [i32; 4] {
-    let addr = PILLS.with_borrow(|v| v.iter().find(|p| p.0 == a.addr).map(|p| p.1.left));
-    [a.pane_px().min(addr.unwrap_or(i32::MAX)), a.sc(TITLE_H), 0, 0]
+fn glass_bands(_a: &App) -> [i32; 4] {
+    [-1; 4]
 }
 
 thread_local! {
@@ -339,11 +339,18 @@ unsafe fn layout(a: &mut App) {
     if show_type {
         hits.push((RECT { left: wd - s(12) - type_w, top: name_box.top, right: wd - s(12), bottom: name_box.bottom }, Hit::Type));
     }
-    // buttons (right), prominent controls (left of them)
+    // buttons (right), prominent controls (left of them), optional Windows dialog fallback (far left)
     let cancel = RECT { left: wd - s(12) - s(BTN_W), top: btn_row.top + s(8), right: wd - s(12), bottom: btn_row.bottom - s(10) };
     let ok = RECT { left: cancel.left - s(10) - s(BTN_W), right: cancel.left - s(10), ..cancel };
     hits.push((ok, Hit::Ok));
     hits.push((cancel, Hit::Cancel));
+    if !a.proxy.is_null() {
+        let win_w = s(146);
+        let win_r = RECT { left: s(12), top: cancel.top, right: (s(12) + win_w).min(ok.left - s(16)), bottom: cancel.bottom };
+        if win_r.right - win_r.left >= s(80) {
+            hits.push((win_r, Hit::WindowsDialog));
+        }
+    }
     let mut px = ok.left - s(16);
     for &i in prominent.iter().rev() {
         let cw = ctl_w(i);
@@ -622,7 +629,7 @@ unsafe fn paint(a: &App, wdc: HDC) {
     let pw = a.pane_px();
     if blurred {
         winrust_common::glass::veil(dc, RECT { left: 0, top: body_top, right: pw, bottom: ht }, p.bg, 60); // the places pane: a little apart
-    } else {
+    } else if !a.glass {
         fill(dc, RECT { left: 0, top: body_top, right: pw, bottom: ht }, p.bg);
     }
     for (r, h) in &a.hits {
@@ -641,8 +648,8 @@ unsafe fn paint(a: &App, wdc: HDC) {
     }
     // the list
     let list = RECT { left: pw, top: body_top, right: wd, bottom: a.rows_rc.bottom };
-    if !blurred {
-        fill(dc, list, listbg()); // (with our own blur the list shows it, like the file manager's)
+    if !blurred && !a.glass {
+        fill(dc, list, listbg()); // (with our own blur or Windows glass the list shows it, like Settings and Task Manager)
     }
     let head = RECT { left: list.left, top: list.top, right: list.right - s(SB_W), bottom: list.top + s(HEAD_H) };
     let c = cols(a, &head);
@@ -800,6 +807,11 @@ unsafe fn paint(a: &App, wdc: HDC) {
                 round(dc, *r, if a.hot == Hit::Cancel { style::mix(pill(), p.text, 0.10) } else { pill() }, s(12));
                 let label = if a.req.cancel.is_empty() { t!("Отмена", "Cancel", ja: "キャンセル", pt: "Cancelar", zh: "取消").to_string() } else { a.req.cancel.replace('&', "") };
                 text(dc, a.fonts.text, &label, *r, p.text, DT_CENTER);
+            }
+            Hit::WindowsDialog => {
+                round(dc, *r, if a.hot == Hit::WindowsDialog { style::mix(pill(), p.text, 0.10) } else { pill() }, s(12));
+                let label = t!("Диалог Windows", "Windows dialog", ja: "Windows ダイアログ", pt: "Diálogo do Windows", zh: "Windows 对话框");
+                text(dc, a.fonts.small, label, *r, p.dim, DT_CENTER);
             }
             _ => {}
         }
@@ -1145,6 +1157,21 @@ unsafe fn finish(result: Option<Vec<String>>) {
         }
     }
     DestroyWindow(hwnd);
+}
+
+unsafe fn fallback_windows() {
+    let (proxy, hwnd, apppid) = APP.with_borrow(|o| {
+        o.as_ref().map(|a| (a.proxy, a.hwnd, a.req.apppid)).unwrap_or((null_mut(), null_mut(), 0))
+    });
+    if !proxy.is_null() {
+        if apppid != 0 {
+            AllowSetForegroundWindow(apppid);
+        }
+        send(proxy, proto::MSG_FALLBACK, "");
+    }
+    if !hwnd.is_null() {
+        DestroyWindow(hwnd);
+    }
 }
 
 /// The last folder per program (%LOCALAPPDATA%\WinRust\picker-folders.txt): where the next picker of it opens.
@@ -1889,6 +1916,7 @@ unsafe fn mouse_up(x: i32, y: i32) {
     }
     match h {
         Hit::Close | Hit::Cancel => finish(None),
+        Hit::WindowsDialog => fallback_windows(),
         Hit::Ok => ok(),
         Hit::Back => history(true),
         Hit::Fwd => history(false),
@@ -1968,7 +1996,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
     let x = (lp & 0xFFFF) as u16 as i16 as i32;
     let y = ((lp >> 16) & 0xFFFF) as u16 as i16 as i32;
     match m {
-        WM_NCCALCSIZE if wp != 0 => 0, // the whole window is ours: no Windows frame
+        WM_NCCALCSIZE => 0, // the whole window is ours: no Windows frame (both wp == 0 and wp != 0)
+        WM_NCPAINT => 0,
+        WM_NCACTIVATE => if IsIconic(h) != 0 { DefWindowProcW(h, m, wp, lp) } else { 1 },
         WM_NCHITTEST => {
             let mut p = POINT { x, y };
             ScreenToClient(h, &mut p);
@@ -2232,7 +2262,7 @@ pub unsafe fn create_window() -> HWND {
         ..std::mem::zeroed()
     };
     RegisterClassW(&wc);
-    CreateWindowExW(WS_EX_APPWINDOW | if offscreen() { WS_EX_NOACTIVATE } else { 0 }, cls.as_ptr(), w("").as_ptr(), WS_POPUP | WS_THICKFRAME | WS_SYSMENU | WS_CLIPCHILDREN, 0, 0, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null())
+    CreateWindowExW(WS_EX_APPWINDOW | if offscreen() { WS_EX_NOACTIVATE } else { 0 }, cls.as_ptr(), w("").as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, 0, 0, 100, 100, null_mut(), null_mut(), GetModuleHandleW(null()), null())
 }
 
 unsafe fn make_edit(parent: HWND, text: &str, font: HFONT) -> HWND {
@@ -2346,7 +2376,14 @@ pub unsafe fn show(hwnd: HWND, mut req: Req, proxy: HWND) {
     SetWindowTextW(hwnd, w(&title).as_ptr());
     // Topmost so the picker never lands below a topmost 8.1 Start (also when the owner is gone or non-topmost).
     SetWindowPos(hwnd, if offscreen() { null_mut() } else { HWND_TOPMOST }, if offscreen() { -20000 } else { x }, y, ww, wh, (if offscreen() { SWP_NOZORDER } else { 0 }) | SWP_FRAMECHANGED | if offscreen() { SWP_NOACTIVATE } else { 0 });
-    winrust_common::frame::set(hwnd);
+    // Suppress stock DWM non-client frame on Win11 (matching Settings, Explorer, and Task Manager) so Blur/Acrylic/Mica composites cleanly.
+    if winrust_common::glass::build() >= 22000 {
+        let policy: i32 = 1; // DWMNCRP_DISABLED
+        let _ = DwmSetWindowAttribute(hwnd, 2 /* DWMWA_NCRENDERING_POLICY */, &policy as *const i32 as _, 4);
+        SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+    let dark: i32 = (!style::style().light()) as i32;
+    let _ = DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark as *const i32 as _, 4);
     navigate(start, false);
     with(|a| {
         layout(a);

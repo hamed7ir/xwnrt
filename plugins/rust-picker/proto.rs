@@ -19,6 +19,7 @@ pub const MSG_EVENT: usize = 0x5752_5003;
 pub const MSG_STATE: usize = 0x5752_5004;
 pub const MSG_RESULT: usize = 0x5752_5005;
 pub const MSG_CANCEL: usize = 0x5752_5006;
+pub const MSG_FALLBACK: usize = 0x5752_5007;
 
 // custom control kinds (IFileDialogCustomize)
 pub const CTL_MENU: u32 = 1;

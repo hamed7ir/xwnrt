@@ -191,7 +191,29 @@ pub(crate) unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: L
                     if !crate::glassbg::paint(nm.hdc, part, nm.rc.left, nm.rc.top) {
                         fill_rect_solid(nm.hdc, &nm.rc, pal().bg); // the bar behind the columns too
                     }
-                    CDRF_NOTIFYITEMDRAW as isize
+                    (CDRF_NOTIFYITEMDRAW | CDRF_NOTIFYPOSTPAINT) as isize
+                }
+                CDDS_POSTPAINT => {
+                    // Paint over SysHeader32's default DarkMode_ItemsView trailing strip to the right of the last column.
+                    let mut hcr: RECT = std::mem::zeroed();
+                    GetClientRect(hdr, &mut hcr);
+                    let count = SendMessageW(hdr, HDM_GETITEMCOUNT, 0, 0) as i32;
+                    let mut tail_left = 0;
+                    for i in 0..count {
+                        let mut item_r: RECT = std::mem::zeroed();
+                        if SendMessageW(hdr, HDM_GETITEMRECT, i as usize, &mut item_r as *mut _ as isize) != 0 {
+                            tail_left = tail_left.max(item_r.right);
+                        }
+                    }
+                    if tail_left < hcr.right {
+                        let tail = rc(tail_left, hcr.top, hcr.right, hcr.bottom);
+                        let hm = crate::glassbg::rect_of(hdr);
+                        let part = rc(hm.left + tail.left, hm.top + tail.top, hm.left + tail.right, hm.top + tail.bottom);
+                        if !crate::glassbg::paint(nm.hdc, part, tail.left, tail.top) {
+                            fill_rect_solid(nm.hdc, &tail, pal().bg);
+                        }
+                    }
+                    0
                 }
                 CDDS_ITEMPREPAINT => {
                     let (dc, r, i) = (nm.hdc, nm.rc, nm.dwItemSpec);

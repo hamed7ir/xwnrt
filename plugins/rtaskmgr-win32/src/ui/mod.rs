@@ -72,9 +72,28 @@ pub fn theme_fixed_note() -> &'static str {
     winrust_common::t!("Цвета задаёт стиль Windows 98", "The Windows 98 style sets the colors", ar: "نمط Windows 98 يحدد الألوان", ja: "色は Windows 98 スタイルで決まります", pt: "As cores são definidas pelo estilo Windows 98", zh: "颜色由 Windows 98 风格决定", es: "Los colores los define el estilo Windows 98", de: "Die Farben legt der Windows 98-Stil fest", fr: "Les couleurs sont définies par le style Windows 98", tr: "Renkleri Windows 98 stili belirler", tw: "色彩由 Windows 98 風格決定", ko: "색상은 Windows 98 스타일이 정합니다", uk: "Кольори задає стиль Windows 98")
 }
 
-/// What the window wears.
+/// What the window wears. Blends the active WinRust style palette so Task Manager's glass/blur
+/// tint matches Settings and File Explorer instead of staying neutral grey.
 pub fn current_theme(dark: bool) -> Theme {
-    if theme_fixed() { win98_theme() } else { theme(dark) }
+    if theme_fixed() {
+        return win98_theme();
+    }
+    let mut th = theme(dark);
+    let p = winrust_common::style::pal();
+    let pal_light = winrust_common::style::style().light();
+    let rgb = |c: u32| Rgb((c & 0xFF) as u8, ((c >> 8) & 0xFF) as u8, ((c >> 16) & 0xFF) as u8);
+    if pal_light == !dark {
+        th.bg = rgb(p.bg);
+        th.nav = rgb(p.bg).lerp(rgb(p.text), if dark { 0.04 } else { 0.03 });
+        th.panel = rgb(p.bg).lerp(rgb(p.text), if dark { 0.07 } else { 0.02 });
+        th.border = rgb(p.line);
+        th.sel = rgb(p.active);
+        th.hover = rgb(p.hover);
+        th.accent = rgb(p.accent);
+    } else {
+        th.accent = rgb(p.accent);
+    }
+    th
 }
 
 pub fn theme(dark: bool) -> Theme {

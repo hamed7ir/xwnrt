@@ -104,12 +104,12 @@ enum Own {
 fn own_page(uri: &str) -> Option<Own> {
     match uri.trim().to_ascii_lowercase().as_str() {
         "ms-settings:" => Some(Own::Home),
-        "ms-settings:display" | "ms-settings:nightlight" => Some(Own::Page("display")),
-        "ms-settings:sound" => Some(Own::Page("sound")),
+        "ms-settings:display" | "ms-settings:nightlight" | "ms-settings:project" => Some(Own::Page("display")),
+        "ms-settings:sound" | "ms-settings:apps-volume" => Some(Own::Page("sound")),
         "ms-settings:personalization" | "ms-settings:colors" | "ms-settings:personalization-colors" | "ms-settings:themes" => Some(Own::Page("personalization")),
         "ms-settings:lockscreen" => Some(Own::Page("lockscreen")),
         "ms-settings:powersleep" | "ms-settings:storagesense" | "ms-settings:batterysaver" => Some(Own::Page("power")),
-        "ms-settings:network" | "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some(Own::Page("network")),
+        "ms-settings:network" | "ms-settings:network-status" | "ms-settings:network-wifi" | "ms-settings:network-wifisettings" | "ms-settings:network-ethernet" | "ms-settings:network-vpn" | "ms-settings:network-proxy" | "ms-settings:network-mobilehotspot" => Some(Own::Page("network")),
         "ms-settings:bluetooth" | "ms-settings:network-airplanemode" => Some(Own::Page("bluetooth")),
         "ms-settings:appsfeatures" => Some(Own::Page("apps")),
         "ms-settings:windowsupdate" => Some(Own::Page("update")),

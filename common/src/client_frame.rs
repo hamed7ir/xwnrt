@@ -497,14 +497,23 @@ unsafe fn fill(dc: HDC, rect: RECT, color: u32) {
 }
 
 pub unsafe fn paint(hwnd: HWND, dc: HDC, width: i32, window_height: i32, font: isize) {
+    paint_glass(hwnd, dc, width, window_height, font, false);
+}
+
+pub unsafe fn paint_glass(hwnd: HWND, dc: HDC, width: i32, window_height: i32, font: isize, glass: bool) {
     if height(hwnd) == 0 { return; }
     let palette = pal();
-    let face = mix(palette.bg, palette.text, 0.06);
+    let face = if glass { palette.bg } else { mix(palette.bg, palette.text, 0.06) };
     let ink = if GetActiveWindow() == hwnd { palette.text } else { mix(palette.text, face, 0.24) };
-    fill(dc, RECT { left: 0, top: 0, right: width, bottom: height(hwnd) }, face);
-    let border = CreateSolidBrush(palette.accent);
-    FrameRect(dc, &RECT { left: 0, top: 0, right: width, bottom: window_height }, border);
-    DeleteObject(border);
+    if !glass {
+        fill(dc, RECT { left: 0, top: 0, right: width, bottom: height(hwnd) }, face);
+    }
+    if IsZoomed(hwnd) == 0 {
+        let border_col = if glass { mix(palette.bg, palette.text, if crate::style::style().light() { 0.2 } else { 0.32 }) } else { palette.accent };
+        let border = CreateSolidBrush(border_col);
+        FrameRect(dc, &RECT { left: 0, top: 0, right: width, bottom: window_height }, border);
+        DeleteObject(border);
+    }
 
     let icon = GetClassLongPtrW(hwnd, GCLP_HICON);
     let mut title_left = scale(hwnd, 14);

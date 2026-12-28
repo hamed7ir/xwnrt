@@ -196,6 +196,7 @@ struct Control {
 enum Outcome {
     Ok,
     Cancel,
+    Windows,
     Closed(i32), // the program called Close(hr) during an event
 }
 
@@ -1139,6 +1140,11 @@ unsafe extern "system" fn proxy_wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM)
                     reenable(sess);
                     1
                 }
+                proto::MSG_FALLBACK => {
+                    sess.outcome.set(Some(Outcome::Windows));
+                    reenable(sess);
+                    1
+                }
                 _ => 0,
             }
         })
@@ -1282,6 +1288,11 @@ fn show(core: &Core, me: IFileDialog, owner: HWND) -> HRESULT {
         Some(Outcome::Cancel) => {
             log(&format!("{kind}: cancelled ({ms} ms)"));
             HRESULT::from_win32(ERROR_CANCELLED.0)
+        }
+        Some(Outcome::Windows) => {
+            log(&format!("{kind}: user chose windows' dialog ({ms} ms)"));
+            core.st.borrow_mut().ours_shown = false;
+            show_real(core, owner)
         }
         Some(Outcome::Closed(hr)) => {
             log(&format!("{kind}: closed by the program 0x{hr:x}"));

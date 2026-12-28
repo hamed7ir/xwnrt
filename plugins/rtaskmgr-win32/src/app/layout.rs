@@ -24,12 +24,13 @@ impl App {
     pub fn compute_layout(&self, g: &G, ui: &Ui, d: &Data, w: i32, h: i32) -> Lay {
         let s = g.s;
         let px = |v: f64| (v * s).round() as i32;
+        let top = self.win.handle.hwnd().map_or(0, |h| winrust_common::client_frame::height(h as _));
         let nav_w = px(if ui.nav_open { NAV_W_OPEN } else { NAV_W });
-        let nav = R::new(0, 0, nav_w, h);
-        let nav_toggle = R::new(0, px(6.0), px(NAV_W), px(6.0 + 44.0));
-        let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, px(56.0 + i as f64 * 44.0), nav_w, px(56.0 + i as f64 * 44.0 + 44.0))).collect();
-        let band = R::new(nav_w, 0, w, px(BAND_H));
-        let title = R::new(band.l + px(20.0), 0, band.l + px(320.0), band.b);
+        let nav = R::new(0, top, nav_w, h);
+        let nav_toggle = R::new(0, top + px(6.0), px(NAV_W), top + px(6.0 + 44.0));
+        let nav_items: Vec<R> = (0..NAV.len()).map(|i| R::new(0, top + px(56.0 + i as f64 * 44.0), nav_w, top + px(56.0 + i as f64 * 44.0 + 44.0))).collect();
+        let band = R::new(nav_w, top, w, top + px(BAND_H));
+        let title = R::new(band.l + px(20.0), top, band.l + px(320.0), band.b);
         // кнопки справа налево
         let mut buttons = vec![];
         let mut right = band.r - px(12.0);
@@ -48,7 +49,7 @@ impl App {
             fit_buttons(&mut widths, px(ICON_BTN_W), room);
         }
         for ((btn, label, glyph), bw) in all.into_iter().zip(widths).rev() {
-            let r = R::new(right - bw, px(10.0), right, px(10.0 + 32.0));
+            let r = R::new(right - bw, top + px(10.0), right, top + px(10.0 + 32.0));
             buttons.push((r, btn, label, glyph));
             right -= bw + px(4.0);
         }
@@ -56,7 +57,7 @@ impl App {
         let btn_left = buttons.first().map_or(band.r, |b| b.0.l);
         let sw = px(SEARCH_MAX_LOGICAL).max(need_search).min((btn_left - px(12.0) - search_l).max(px(SEARCH_MIN_LOGICAL)));
         let sx = ((band.l + btn_left) / 2 - sw / 2 + px(60.0)).min(btn_left - px(12.0) - sw).max(search_l);
-        let search = R::new(sx, px(10.0), sx + sw, px(10.0 + 32.0));
+        let search = R::new(sx, top + px(10.0), sx + sw, top + px(10.0 + 32.0));
         let search_cue = search_cue_for_width(sw, cue_w, s, lang!());
         let body = R::new(nav_w, band.b, w, h);
         let mut lay = Lay {
@@ -232,6 +233,7 @@ impl App {
                 self.draw_overlay(&g, ui, lay.client);
                 self.draw_run_dialog(&g, ui, lay);
                 self.keep_looks(&g, ui, &d);
+                winrust_common::client_frame::paint_glass(hwnd as _, mem as _, w, h, self.fonts.get(Font::Ui) as isize, canvas.is_some());
                 if let Some(c) = canvas.as_mut() {
                     let m = material::bands(self, w, h);
                     glass::bands(hwnd as _, m);

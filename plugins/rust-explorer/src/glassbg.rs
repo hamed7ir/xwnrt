@@ -171,9 +171,13 @@ pub unsafe fn list_mode(list: HWND) {
             SetWindowLongW(list, GWL_EXSTYLE, (ex_style | WS_EX_LAYERED) as i32);
             SetPropW(list, prop.as_ptr(), 1usize as _);
             SetLayeredWindowAttributes(list, 0, 255, LWA_ALPHA);
+            // Force immediate NC frame / dark scrollbar paint so the scrollbar never flashes white until first click.
+            SetWindowPos(list, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            RedrawWindow(list, std::ptr::null(), std::ptr::null_mut(), RDW_FRAME | RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
         } else if !GetPropW(list, prop.as_ptr()).is_null() {
             SetWindowLongW(list, GWL_EXSTYLE, (ex_style & !WS_EX_LAYERED) as i32);
             RemovePropW(list, prop.as_ptr());
+            SetWindowPos(list, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         }
         let ex = LVS_EX_TRANSPARENTBKGND as usize;
         if OWN.get() {

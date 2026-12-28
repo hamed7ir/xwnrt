@@ -555,7 +555,7 @@ unsafe fn apply_kind(hwnd: HWND, g: Glass, tint: u32) {
         let dark: i32 = (!crate::style::style().light()) as i32;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, (&dark as *const i32).cast(), size_of::<i32>() as u32);
     }
-    if b >= 22000 && g == Glass::Mica {
+    if b >= 22000 && matches!(g, Glass::Mica | Glass::Blur | Glass::Acrylic) {
         let def = DWMWA_COLOR_DEFAULT;
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, (&def as *const u32).cast(), size_of::<u32>() as u32);
         let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, (&def as *const u32).cast(), size_of::<u32>() as u32);
@@ -903,6 +903,14 @@ impl Canvas {
     /// the user picked that, at alpha `a`, premultiplied); everything painted since stays solid.
     pub unsafe fn matte(&mut self, a: u8) {
         self.matte_with_tiles(a, &[], 0);
+    }
+
+    /// Marks every pixel in the canvas fully opaque (`alpha = 255`) without touching RGB or snapshot state.
+    pub unsafe fn opaque(&mut self) {
+        windows_sys::Win32::Graphics::Gdi::GdiFlush();
+        for p in self.px().iter_mut() {
+            *p |= 0xFF00_0000;
+        }
     }
 
     /// Like `matte`, then turns the still-glass pixels inside `tiles` (rect, COLORREF colour, alpha) into tile glass of

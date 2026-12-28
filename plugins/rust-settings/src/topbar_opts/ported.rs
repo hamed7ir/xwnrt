@@ -9,6 +9,44 @@ use winrust_common::style as st;
 const BLUR_OPT_FILE: &str = "topbar-window-blur.txt";
 const EXPLORER_MENUS_FILE: &str = "topbar-explorer-menus.txt";
 const START_GPU_FILE: &str = "topbar-start-gpu.txt";
+const START_GPU_ADAPTER_FILE: &str = "topbar-start-gpu-adapter.txt";
+
+fn gpu_adapter_options() -> Vec<(String, String)> {
+    let mut out = vec![(
+        "auto".to_string(),
+        t!("Авто (энергосберегающая / GPU 0)", "Auto (Power saving / GPU 0)").to_string(),
+    )];
+    let mut found = false;
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let p = std::path::PathBuf::from(local).join("WinRust").join("gpu-adapters.txt");
+        if let Ok(text) = std::fs::read_to_string(p) {
+            for line in text.lines() {
+                if let Some((idx, name)) = line.split_once('=') {
+                    let idx = idx.trim();
+                    let name = name.trim();
+                    if !idx.is_empty() && !name.is_empty() {
+                        out.push((idx.to_string(), format!("GPU {idx}: {name}")));
+                        found = true;
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        out.push(("0".to_string(), t!("GPU 0 (интегрированная / основная)", "GPU 0 (Integrated / primary)").to_string()));
+        out.push(("1".to_string(), t!("GPU 1 (дискретная / дополнительная)", "GPU 1 (Discrete / secondary)").to_string()));
+        out.push(("2".to_string(), "GPU 2".to_string()));
+    }
+    out
+}
+
+fn read_gpu_adapter_pref() -> String {
+    super::appdata_dir()
+        .and_then(|d| std::fs::read_to_string(d.join(START_GPU_ADAPTER_FILE)).ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "auto".to_string())
+}
 fn start_gpu_enabled() -> bool {
     super::appdata_dir().and_then(|d| super::read_opt_in(&d, START_GPU_FILE))
         .map_or_else(|| g::build() >= 22000, |value| value != 0)
@@ -117,6 +155,12 @@ pub(super) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
             let cur = OPACITY_LEVELS.iter().position(|&v| v == now).or_else(|| OPACITY_LEVELS.iter().rposition(|&v| v >= now));
             (OPACITY_LEVELS.iter().map(|v| format!("{v}%")).collect(), cur)
         }
+        127 => {
+            let opts = gpu_adapter_options();
+            let cur_val = read_gpu_adapter_pref();
+            let cur = opts.iter().position(|(k, _)| k == &cur_val).or(Some(0));
+            (opts.into_iter().map(|(_, label)| label).collect(), cur)
+        }
         _ => (Vec::new(), None),
     }
 }
@@ -149,6 +193,16 @@ pub(super) fn choose(id: u8, i: usize) {
                 reload_topbar(0);
             }
         }
+        127 => {
+            let opts = gpu_adapter_options();
+            if let Some((val, _)) = opts.get(i) {
+                if let Some(dir) = super::appdata_dir() {
+                    let _ = std::fs::write(dir.join(START_GPU_ADAPTER_FILE), val);
+                }
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, st::msg(), 0, 0) };
+                reload_topbar(0);
+            }
+        }
         _ => {}
     }
 }
@@ -168,6 +222,9 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::sw_h::<125>(
             t!("GPU-вывод меню «Пуск»", "GPU rendering for Start"),
             t!("Только непрозрачный полноэкранный «Пуск» Windows 8.1 без попиксельного стекла: прежние GDI-рисовалки, вывод через D3D11/D2D. Выкл: обычный GDI-вывод. При любой ошибке GPU кадр сразу выводится через GDI; вид размытия не меняется. Применяется при следующем открытии.", "Opaque fullscreen Windows 8.1 Start only, without per-pixel glass: existing GDI painters presented through D3D11/D2D. Off: normal GDI presentation. Any GPU error falls back to GDI for that frame; blur kinds never change. Applies on next open.")),
+        super::sections::ch_h::<127>(
+            t!("Видеокарта для GPU-вывода «Пуска»", "GPU adapter for Start"),
+            t!("По умолчанию выбирается энергосберегающая встроенная видеокарта (GPU 0), чтобы не будить дискретную видеокарту и вентиляторы. Применяется при следующем открытии «Пуска».", "Defaults to the low-power integrated GPU (GPU 0) so hybrid laptops do not wake the discrete GPU or spin fans. Applies on the next Start open.")),
         super::sections::sw_h::<98>(
             t!("Панель чудо-кнопок и чармы", "Charms bar and system charms"),
             t!("Win+C, поиск и значки трея открывают чармы в стиле 8.1. Жесты — ниже.", "Win+C, Search and tray icons open 8.1-style charms. Gestures are below.")),

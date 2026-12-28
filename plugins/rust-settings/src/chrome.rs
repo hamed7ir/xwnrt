@@ -34,18 +34,37 @@ fn within(r: &RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-/// WM_NCCALCSIZE: the client area keeps Windows' side and bottom borders (they resize) and takes the caption's place.
+/// WM_NCCALCSIZE: when normal, the client area owns the full window rect (no classic NC borders under DWMNCRP_DISABLED);
+/// when maximized, preserve native insets so the window never extends past the monitor work area.
 unsafe fn calc_size(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
-        if wp == 0 {
-            return DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
+        if IsZoomed(hwnd) == 0 {
+            return 0;
         }
-        let r = &mut (*(lp as *mut NCCALCSIZE_PARAMS)).rgrc[0];
+        let r = &mut *(lp as *mut RECT); // valid for both wp == 0 (RECT*) and wp != 0 (NCCALCSIZE_PARAMS.rgrc[0])
         let top = r.top;
         let res = DefWindowProcW(hwnd, WM_NCCALCSIZE, wp, lp);
-        // a maximized window hangs over the screen's edges by its border
-        r.top = top + if IsZoomed(hwnd) != 0 { GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER) } else { 0 };
+        r.top = top + GetSystemMetrics(SM_CYSIZEFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
         res
+    }
+}
+
+fn resize_edge(x: i32, y: i32, cw: i32, ch: i32, ex: i32, ey: i32) -> Option<u32> {
+    if cw <= 0 || ch <= 0 || x < 0 || y < 0 || x >= cw || y >= ch {
+        return None;
+    }
+    let (left, right) = (x < ex, x >= cw - ex);
+    let (top, bottom) = (y < ey, y >= ch - ey);
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(HTTOPLEFT),
+        (_, true, true, _) => Some(HTTOPRIGHT),
+        (true, _, _, true) => Some(HTBOTTOMLEFT),
+        (_, true, _, true) => Some(HTBOTTOMRIGHT),
+        (true, ..) => Some(HTLEFT),
+        (_, true, ..) => Some(HTRIGHT),
+        (_, _, true, _) => Some(HTTOP),
+        (.., true) => Some(HTBOTTOM),
+        _ => None,
     }
 }
 
@@ -60,7 +79,20 @@ unsafe fn hit(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let mut rc: RECT = std::mem::zeroed();
         GetClientRect(hwnd, &mut rc);
         let zoomed = IsZoomed(hwnd) != 0;
-        APP.with_borrow(|a| hit_at(a, pt.x, pt.y, rc.right, zoomed)) as LRESULT
+        let h = APP.with_borrow(|a| hit_at(a, pt.x, pt.y, rc.right, zoomed));
+        // Keep caption buttons clickable at top/right corners before checking resize edges.
+        if matches!(h, HTMINBUTTON | HTMAXBUTTON | HTCLOSE) {
+            return h as LRESULT;
+        }
+        if !zoomed && GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME != 0 {
+            let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+            let ex = (GetSystemMetrics(SM_CXSIZEFRAME) + pad).max(4);
+            let ey = (GetSystemMetrics(SM_CYSIZEFRAME) + pad).max(4);
+            if let Some(edge) = resize_edge(pt.x, pt.y, rc.right, rc.bottom, ex, ey) {
+                return edge as LRESULT;
+            }
+        }
+        h as LRESULT
     }
 }
 
@@ -92,6 +124,16 @@ pub(super) unsafe fn message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Op
     unsafe {
         match msg {
             WM_NCCALCSIZE => Some(calc_size(hwnd, wp, lp)),
+            WM_NCACTIVATE => {
+                // Forward minimized windows to DefWindowProcW per Win32 contract.
+                if IsIconic(hwnd) != 0 {
+                    return None;
+                }
+                // Suppress DefWindowProcW's classic non-client border/caption repaint under DWMNCRP_DISABLED.
+                InvalidateRect(hwnd, null(), 0);
+                Some(1)
+            }
+            WM_NCPAINT => Some(0),
             WM_NCHITTEST => Some(hit(hwnd, wp, lp)),
             WM_GETMINMAXINFO => {
                 let dpi = APP.with(|a| a.try_borrow().map_or(96, |a| a.dpi.max(96)));
@@ -257,5 +299,22 @@ mod tests {
         assert_eq!((at(500, 2), at(500, 50), at(500, HEAD + 5)), (HTTOP, HTCAPTION, HTCLIENT));
         assert_eq!((at(40, 40), at(SIDE - 8, 40), at(60, 105)), (HTCLIENT, HTCAPTION, HTCLIENT)); // the logo, beside it, the search
         assert_eq!(hit_at(&a, 950, 1, 1010, true), HTMAXBUTTON); // maximized: the top edge belongs to the buttons
+    }
+
+    #[test]
+    fn full_client_frame_reports_all_eight_resize_edges() {
+        let e = |x, y| resize_edge(x, y, 1000, 700, 6, 6);
+        assert_eq!(e(0, 0), Some(HTTOPLEFT));
+        assert_eq!(e(999, 0), Some(HTTOPRIGHT));
+        assert_eq!(e(0, 699), Some(HTBOTTOMLEFT));
+        assert_eq!(e(999, 699), Some(HTBOTTOMRIGHT));
+        assert_eq!(e(2, 350), Some(HTLEFT));
+        assert_eq!(e(998, 350), Some(HTRIGHT));
+        assert_eq!(e(500, 2), Some(HTTOP));
+        assert_eq!(e(500, 698), Some(HTBOTTOM));
+        assert_eq!(e(500, 350), None);
+        assert_eq!(e(-1, 350), None);
+        assert_eq!(e(1001, 350), None);
+        assert_eq!(resize_edge(0, 0, 0, 0, 6, 6), None);
     }
 }

@@ -226,6 +226,15 @@ pub unsafe fn attach(h: HWND) {
     if !wanted() || h.is_null() {
         return;
     }
+    attach_force(h);
+}
+
+/// Attaches WinRust's custom dark scrollbar to `h` unconditionally (even on Win10 1809+ / Win11),
+/// replacing native `WS_VSCROLL` so `WS_EX_LAYERED` lists never flash white scrollbars or arrow buttons.
+pub unsafe fn attach_force(h: HWND) {
+    if h.is_null() || active(h) {
+        return;
+    }
     let kind = match class_of(h).as_str() {
         "syslistview32" => Kind::List,
         "systreeview32" => Kind::Tree,

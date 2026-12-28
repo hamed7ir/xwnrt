@@ -286,12 +286,12 @@ pub(crate) fn choice_value<const ID: u8>() -> String {
 }
 
 pub(crate) fn choices(id: u8) -> (Vec<String>, Option<usize>) {
-    if matches!(id, 80..=84) { return enhancements::choices(id); } if matches!(id, 110..=113) { return ported::choices(id); }
+    if matches!(id, 80..=84) { return enhancements::choices(id); } if matches!(id, 110..=113 | 127) { return ported::choices(id); }
     sections::choices(id)
 }
 
 pub(crate) fn choose(id: u8, i: usize) {
-    if matches!(id, 80..=84) { return enhancements::choose(id, i); } if matches!(id, 110..=113) { return ported::choose(id, i); }
+    if matches!(id, 80..=84) { return enhancements::choose(id, i); } if matches!(id, 110..=113 | 127) { return ported::choose(id, i); }
     sections::choose(id, i);
 }
 

@@ -62,6 +62,11 @@ unsafe fn paint_sidebar(hwnd: HWND, dc: HDC, rc: RECT, update: RECT) -> bool {
                 sidebar::paint(mem, a, &t, rc.bottom, searching, &mut ink);
                 ink.flush(mem, update, a);
             });
+            if IsZoomed(hwnd) == 0 {
+                let border = CreateSolidBrush(mix(t.bg, t.fg, if t.light { 0.2 } else { 0.32 }));
+                FrameRect(mem, &rc, border);
+                DeleteObject(border as _);
+            }
         }
         let copied = clipped && BitBlt(dc, 0, 0, update.right, update.bottom, mem, 0, 0, SRCCOPY) != 0;
         SelectObject(mem, old);
@@ -167,6 +172,11 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             }
             chrome::paint_buttons(mem, a, &t, cw, IsZoomed(hwnd) != 0, &mut ink);
             ink.flush(mem, rc, a);
+            if IsZoomed(hwnd) == 0 {
+                let border = CreateSolidBrush(mix(t.bg, t.fg, if t.light { 0.2 } else { 0.32 }));
+                FrameRect(mem, &rc, border);
+                DeleteObject(border as _);
+            }
             paint_bar(mem, a, &t, cw, ch);
             paint_pick(mem, a, &t, cw, ch);
         });

@@ -142,9 +142,13 @@ pub fn cut_border(h: winapi::shared::windef::HWND) {
 /// Тёмная/светлая рамка и заголовок окна.
 pub fn set_titlebar(h: winapi::shared::windef::HWND, th: crate::ui::Theme) {
     // Windows 10 keeps the dark/light fallback when the Windows 11 colour attributes are unsupported.
+    // Under see-through Windows materials on Win11, leave caption color as DWM default so Blur/Acrylic/Mica isn't painted over.
+    const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+    let see_through = winrust_common::glass::build() >= 22000 && winrust_common::glass::effective().see_through();
+    let caption = if see_through { DWMWA_COLOR_DEFAULT } else { th.bg.c() };
     for (attr, value) in [
         (20, th.dark as u32), // DWMWA_USE_IMMERSIVE_DARK_MODE
-        (35, th.bg.c()),      // DWMWA_CAPTION_COLOR
+        (35, caption),        // DWMWA_CAPTION_COLOR
         (36, th.text.c()),    // DWMWA_TEXT_COLOR
     ] {
         unsafe { DwmSetWindowAttribute(h, attr, std::ptr::from_ref(&value).cast(), 4) };

@@ -9,40 +9,40 @@ use std::{
     sync::atomic::{AtomicU8, Ordering::Relaxed},
 };
 
-const NO_AURORA_FILE: &str = "settings-no-aurora.txt";
+const AURORA_FILE: &str = "settings-aurora.txt";
 static AURORA_CACHE: AtomicU8 = AtomicU8::new(u8::MAX); // 0 = off, 1 = on, MAX = unread
 
 fn settings_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("WinRust"))
 }
 
-/// Parses `settings-no-aurora.txt`: `"1"` disables Aurora; absent or any other content keeps it enabled.
+/// Parses `settings-aurora.txt`: `"1"` enables Aurora; absent or any other content keeps it disabled (default OFF).
 pub(super) fn parse_aurora_enabled(text: Option<&str>) -> bool {
-    text.map(str::trim) != Some("1")
+    text.map(str::trim) == Some("1")
 }
 
 /// Reads the Aurora preference from `dir` without touching the in-process cache or `%APPDATA%`.
 pub(super) fn aurora_enabled_in(dir: Option<&Path>) -> bool {
-    let text = dir.and_then(|d| std::fs::read_to_string(d.join(NO_AURORA_FILE)).ok());
+    let text = dir.and_then(|d| std::fs::read_to_string(d.join(AURORA_FILE)).ok());
     parse_aurora_enabled(text.as_deref())
 }
 
-/// Persists the Aurora preference in `dir` atomically (removing the flag file when re-enabled).
+/// Persists the Aurora preference in `dir` atomically (removing the flag file when disabled).
 pub(super) fn set_aurora_enabled_in(dir: Option<&Path>, on: bool) -> io::Result<()> {
     let dir = dir.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA"))?;
-    let path = dir.join(NO_AURORA_FILE);
+    let path = dir.join(AURORA_FILE);
     if on {
+        style::write_atomic_bytes(&path, b"1")
+    } else {
         match std::fs::remove_file(&path) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
         }
-    } else {
-        style::write_atomic_bytes(&path, b"1")
     }
 }
 
-/// Whether the Aurora gradient backdrop is enabled in Settings (default: `true`).
+/// Whether the Aurora gradient backdrop is enabled in Settings (default: `false`).
 pub(crate) fn aurora_enabled() -> bool {
     match AURORA_CACHE.load(Relaxed) {
         0 => false,
@@ -303,25 +303,25 @@ mod tests {
     fn aurora_preference_round_trips_in_temp_dir() {
         let dir = std::env::temp_dir().join(format!("winrust-settings-aurora-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(aurora_enabled_in(Some(&dir)), "missing file defaults to aurora ON");
-        assert!(aurora_enabled_in(None));
-        assert!(set_aurora_enabled_in(None, false).is_err());
-
-        set_aurora_enabled_in(Some(&dir), false).unwrap();
-        assert!(!aurora_enabled_in(Some(&dir)));
-        assert_eq!(std::fs::read_to_string(dir.join(NO_AURORA_FILE)).unwrap(), "1");
+        assert!(!aurora_enabled_in(Some(&dir)), "missing file defaults to aurora OFF");
+        assert!(!aurora_enabled_in(None));
+        assert!(set_aurora_enabled_in(None, true).is_err());
 
         set_aurora_enabled_in(Some(&dir), true).unwrap();
         assert!(aurora_enabled_in(Some(&dir)));
-        assert!(!dir.join(NO_AURORA_FILE).exists());
-        // Calling set(true) again when already absent stays idempotent.
-        set_aurora_enabled_in(Some(&dir), true).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join(AURORA_FILE)).unwrap(), "1");
 
-        assert!(parse_aurora_enabled(None));
-        assert!(parse_aurora_enabled(Some("0")));
-        assert!(parse_aurora_enabled(Some("")));
-        assert!(!parse_aurora_enabled(Some("1")));
-        assert!(!parse_aurora_enabled(Some(" 1\r\n")));
+        set_aurora_enabled_in(Some(&dir), false).unwrap();
+        assert!(!aurora_enabled_in(Some(&dir)));
+        assert!(!dir.join(AURORA_FILE).exists());
+        // Calling set(false) again when already absent stays idempotent.
+        set_aurora_enabled_in(Some(&dir), false).unwrap();
+
+        assert!(!parse_aurora_enabled(None));
+        assert!(!parse_aurora_enabled(Some("0")));
+        assert!(!parse_aurora_enabled(Some("")));
+        assert!(parse_aurora_enabled(Some("1")));
+        assert!(parse_aurora_enabled(Some(" 1\r\n")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

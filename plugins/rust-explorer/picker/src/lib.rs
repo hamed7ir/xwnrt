@@ -185,9 +185,23 @@ unsafe fn run(h: HWND,v: &View,folder: PathBuf, filters:&[(&str,&str)], host:HWN
     Choice::Windows
 }
 
+/// True when the xwnrt custom COM file picker (`rust-picker.exe` / `winrust_picker.dll`) is registered
+/// via `TreatAs` on `CLSID_FileOpenDialog`. When active, `choose` delegates straight to the native
+/// COM/commdlg fallback so WinRust Settings, Explorer, and Task Manager open our custom `rust-picker`
+/// instead of the older embedded `winrust-picker` dialog.
+fn custom_com_picker_active() -> bool {
+    const OPEN_TREAT_AS: &str = r"HKLM\SOFTWARE\Classes\CLSID\{DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7}\TreatAs";
+    const CLSID_WINRUST_OPEN: &str = "{6e2a1d3c-5b84-4f2e-9c71-0a3d8e5f4b21}";
+    winrust_common::reg::get_text(OPEN_TREAT_AS, "")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case(CLSID_WINRUST_OPEN))
+}
+
 /// Keep the last folder in this UI thread only. Do not feed an explicit switch
 /// to the Windows dialog back into the companion.
 pub fn choose(owner: HWND, spec: &str, fallback: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if custom_com_picker_active() {
+        return fallback();
+    }
     thread_local! { static LAST: RefCell<Option<PathBuf>> = const { RefCell::new(None) }; }
     let start=LAST.with_borrow(Clone::clone);
     let file=match open(owner,start.as_deref(),spec,false) {

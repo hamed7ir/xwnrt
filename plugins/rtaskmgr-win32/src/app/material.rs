@@ -32,7 +32,11 @@ pub(crate) fn reglass(app: &App) {
     let controls = control_mask(app);
     CONTROLS.set(controls);
     let tint = app.ui.borrow().th.bg.c();
-    let look = unsafe { winrust_common::glass::window_look(h as _, tint, controls != 0) };
+    let look = unsafe { winrust_common::glass::window_look(h as _, tint, false) };
+    if look == Look::Glass {
+        unsafe { winrust_common::glass::bands(h as _, [-1; 4]) };
+    }
+    crate::sys::set_titlebar(h, app.ui.borrow().th);
     LOOK.set(match look { Look::Solid => 0, Look::Own => 1, Look::Glass => 2 });
     for edit in [app.search.handle.hwnd(), app.run_input.handle.hwnd()].into_iter().flatten() {
         unsafe { winrust_common::glass::solid_child(edit as _, look == Look::Glass) };
