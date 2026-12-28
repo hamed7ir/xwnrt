@@ -1,4 +1,4 @@
-#![allow(unsafe_op_in_unsafe_fn)]
+﻿#![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use super::WM_MOUSELEAVE;
 use windows_sys::Win32::{UI::Input::KeyboardAndMouse::{TRACKMOUSEEVENT, TME_LEAVE, TrackMouseEvent}};
@@ -41,6 +41,28 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
         layout(r.right, ST.with(|c| c.try_borrow().map_or(1, |s| s.tabs.len())))
     };
     match m {
+        WM_NCHITTEST => {
+            let mut pt = POINT { x, y };
+            ScreenToClient(h, &mut pt);
+            let mut cr: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut cr);
+            let parent = GetParent(h);
+            if !parent.is_null() && IsZoomed(parent) == 0 && GetWindowLongW(parent, GWL_STYLE) as u32 & WS_THICKFRAME != 0 {
+                let pad = GetSystemMetrics(SM_CXPADDEDBORDER);
+                let edge_x = (GetSystemMetrics(SM_CXSIZEFRAME) + pad).max(1);
+                let edge_y = (GetSystemMetrics(SM_CYSIZEFRAME) + pad).max(1);
+                if pt.y < edge_y || pt.x < edge_x || pt.x >= cr.right - edge_x {
+                    return HTTRANSPARENT as isize;
+                }
+            }
+            if pt.y < sc(44) && TABDRAG.get().is_none() {
+                let l = layout_now();
+                if hit(&l, pt.x, pt.y) == NONE && crumb_at(pt.x, pt.y).is_none() && !inside(&l.pill, pt.x, pt.y) {
+                    return HTTRANSPARENT as isize;
+                }
+            }
+            return HTCLIENT as isize;
+        }
         WM_PAINT => paint_chrome(h),
         WM_ERASEBKGND => return 1,
         WM_SIZE => { hide_tip(h); place_edit(h); InvalidateRect(h, ptr::null(), 0); } // the pill and the tabs re-flow: repaint it all
@@ -103,6 +125,13 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let l = layout_now();
             let k = hit(&l, x, y);
             if k == NONE {
+                if y < sc(44) && m == WM_LBUTTONDOWN && crumb_at(x, y).is_none() && !inside(&l.pill, x, y) {
+                    // the empty tab row is the title bar: drag the window (the frame hit-tests it as the caption)
+                    let mut point = POINT { x, y };
+                    ClientToScreen(h, &mut point);
+                    SendMessageW(GetParent(h), WM_NCLBUTTONDOWN, HTCAPTION as usize, ((point.y as u16 as isize) << 16) | point.x as u16 as isize);
+                    return 0;
+                }
                 if let Some(i) = crumb_at(x, y) {
                     if m == WM_MBUTTONDOWN { // as on a folder in the list
                         if let Some(p) = crumb_path(i) { crate::tab_open(p); }
@@ -134,6 +163,7 @@ pub unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
             let k = if k == MORE { overflow(GetParent(h), &l) } else { k };
             if k == 0 { return 0; } // dismissed the overflow menu
             let (act, idx) = match k {
+                MIN => (40, 0), MAX => (41, 0), EXIT => (42, 0),
                 k if (CMD..CMD_END).contains(&k) => (k as usize - CMD as usize + 10, 0), NEW => (24, 0), BACK => (4, 0), FWD => (5, 0), UP => (6, 0), RELOAD => (7, 0), SEARCH => (9, 0), VIEW => (8, 0), MORE => (23, 0), SCOPE => (25, 0), SIDE => (26, 0), PLUS => (3, 0),
                 k if k >= CLOSE => (2, (k - CLOSE) as isize),
                 k => (if m == WM_MBUTTONDOWN { 2 } else { 1 }, (k - TAB) as isize), // middle click on a tab closes it

@@ -226,6 +226,16 @@ pub(crate) unsafe extern "system" fn list_sub(h: HWND, m: u32, wp: WPARAM, lp: L
     }
     if m == WM_LBUTTONDOWN {
         if let Some(res) = range_sel::on_lbutton_down(h, wp, lp) { return res; }
+        if custom_rows(h) || grid_view(h) {
+            let pt = POINT { x: lp as i16 as i32, y: (lp >> 16) as i16 as i32 };
+            let mut cr = RECT::default();
+            GetClientRect(h, &mut cr);
+            let on_item = if custom_rows(h) { point_on_row(h, cr, pt) } else { point_on_grid(h, cr, pt) };
+            if !on_item {
+                start_margin_drag(h, pt);
+                return 0;
+            }
+        }
     }
     if m == WM_KEYDOWN {
         if let Some(res) = range_sel::on_key_down(h, wp, lp) { return res; }

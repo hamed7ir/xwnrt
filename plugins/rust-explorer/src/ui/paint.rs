@@ -1,4 +1,4 @@
-#![allow(unsafe_op_in_unsafe_fn)]
+﻿#![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 use windows_sys::Win32::{UI::Input::KeyboardAndMouse::{GetFocus}};
 
@@ -104,7 +104,7 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     let snap = ST.with(|c| c.try_borrow().ok().map(|s| (s.tabs.iter().map(|t| label(&t.dir)).collect::<Vec<_>>(), s.active, s.hist.pos > 0 || searching(), s.hist.pos + 1 < s.hist.v.len(), s.thumbs, s.edit, s.dir.clone(), s.tabs.iter().map(|t| labels::color(&t.dir)).collect::<Vec<_>>())));
     let Some((labels, active, can_back, can_fwd, thumbs, edit, dir, colors)) = snap else { EndPaint(hwnd, &ps); return };
     thread_local!(static FRAME: winrust_common::backbuf::BackBuffer = const { winrust_common::backbuf::BackBuffer::new() });
-    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, IsWindowVisible(edit) == 0);
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, true);
     let dc = if let Some(c) = &canvas { c.dc } else { FRAME.with(|f| f.get(wdc, cr.right, cr.bottom)) };
     if dc.is_null() { EndPaint(hwnd, &ps); return; }
     BUSY.set(false);
@@ -168,6 +168,13 @@ pub(crate) unsafe fn paint_chrome(hwnd: HWND) {
     glow(dc, PLUS, l.plus, pal().bg, pal().hover, sc(6), hot == PLUS);
     SelectObject(dc, f_small);
     text(dc, "\u{E710}", l.plus, pal().dim, DT_CENTER);
+
+    // Windows 10 caption buttons (same painter as WinRust Settings / Task Manager via client_frame), on the tab row
+    let maximized = IsZoomed(GetParent(hwnd)) != 0;
+    let face = mix(pal().bg, pal().text, 0.06);
+    for (k, r, kind) in [(MIN, l.min, 0u8), (MAX, l.max, 1u8), (EXIT, l.exit, 2u8)] {
+        winrust_common::client_frame::paint_caption_button(dc, kind, r, hot == k, PRESS.get().0 == k && hot == k, maximized, sc(96), face, pal().text);
+    }
 
     // toolbar buttons
     SelectObject(dc, f_glyph);

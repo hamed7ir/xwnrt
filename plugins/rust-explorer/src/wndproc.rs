@@ -117,9 +117,18 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 let list = ST.with_borrow(|st| st.list);
                 let (cw, ch) = ((lp & 0xFFFF) as i32, ((lp >> 16) & 0xFFFF) as i32);
                 if desk() {
+                    if wp == SIZE_MINIMIZED as usize {
+                        desktop::trace_event(h, "size_minimized", wp, lp);
+                        if PostMessageW(h, wm::WM_DESK_RECOVER, 0, 0) == 0 {
+                            desktop::trace_event(h, "recover_post_failed", 0, 0);
+                            ShowWindow(h, SW_SHOWNOACTIVATE);
+                        }
+                        return 0;
+                    }
                     place_desk_list(list);
                     desk::size_workerw(cw, ch);
                     desk::check_live(h, list);
+                    desk_alpha::request_render(list);
                 } else {
                     static WAS_MINIMIZED: AtomicBool = AtomicBool::new(false);
                     ui::layout_children(cw, ch);
@@ -182,6 +191,16 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                 let wp = &mut *(lp as *mut WINDOWPOS);
                 wp.hwndInsertAfter = HWND_BOTTOM;
                 wp.flags |= SWP_NOACTIVATE;
+                0
+            }
+            WM_SYSCOMMAND if desk() && (wp & 0xFFF0) == SC_MINIMIZE as usize => {
+                desktop::trace_event(h, "syscommand_minimize_blocked", wp, lp);
+                0
+            }
+            wm::WM_DESK_RECOVER if desk() => {
+                desktop::trace_event(h, "recover_before", wp, lp);
+                ShowWindow(h, SW_SHOWNOACTIVATE);
+                desktop::trace_event(h, "recover_after", wp, lp);
                 0
             }
             WM_DRAWITEM | WM_MEASUREITEM if menu::message(h, m, lp) => 1,
@@ -347,11 +366,6 @@ pub(crate) unsafe extern "system" fn proc(h: HWND, m: u32, wp: WPARAM, lp: LPARA
                     DefWindowProcW(h, m, wp, lp)
                 }
             }
-            // a left press in the list margins starts the drag in the list, like a drag inside the list
-            WM_LBUTTONDOWN if !desk() => {
-                if ui::forward_margin_press(h, wp, lp) { 0 } else { DefWindowProcW(h, m, wp, lp) }
-            }
-            // the list margins belong to the window, not the list: right-clicking them opens the folder's own menu
             WM_RBUTTONUP if !desk() => {
                 let mut at = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
                 ClientToScreen(h, &mut at);

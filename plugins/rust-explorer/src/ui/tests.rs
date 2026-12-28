@@ -1,4 +1,4 @@
-#![allow(unsafe_op_in_unsafe_fn)]
+﻿#![allow(unsafe_op_in_unsafe_fn)]
 use super::*;
 
 #[cfg(test)]
@@ -407,6 +407,25 @@ mod tip_tests {
     }
 
     #[test]
+    fn caption_buttons_share_the_tab_row_and_never_overlap_tabs_at_any_dpi() {
+        for dpi in [96, 120, 144] {
+            set_dpi(dpi);
+            for (cw, n) in [(sc(1200), 1), (sc(900), 4), (sc(500), 8)] {
+                let l = layout(cw, n);
+                assert_eq!(l.exit.right, cw, "close sits on the right edge");
+                assert!(l.min.right == l.max.left && l.max.right == l.exit.left, "min/max/close are adjacent");
+                assert_eq!((l.min.top, l.min.bottom, l.min.right - l.min.left), (sc(6), sc(38), sc(46)));
+                assert!(l.tabs.iter().all(|t| t.right <= l.min.left), "tabs never run under the buttons ({dpi} dpi, cw {cw}, n {n})");
+                if n == 1 { assert!(l.plus.right <= l.min.left); }
+                assert_eq!(hit(&l, l.exit.left + 2, 10), EXIT);
+                assert_eq!(hit(&l, l.max.left + 2, 10), MAX);
+                assert_eq!(hit(&l, l.min.left + 2, 10), MIN);
+            }
+        }
+        set_dpi(96);
+    }
+
+    #[test]
     fn toolbar_keys_map_to_their_boxes() {
         let l = layout(1200, 1);
         let box_of = |r: Option<RECT>| r.map(|r| (r.left, r.top, r.right, r.bottom));
@@ -527,16 +546,16 @@ mod new_button_tests {
 mod wheel_area_tests {
     use super::{in_list_area, RECT};
     #[test]
-    fn ctrl_wheel_area_includes_the_list_and_its_left_margin() {
+    fn ctrl_wheel_area_stops_at_the_list_edges() {
         let r = RECT { left: 100, top: 50, right: 500, bottom: 400 };
-        assert!(in_list_area(r, 100, 50, 14));
-        assert!(in_list_area(r, 499, 399, 14));
-        assert!(in_list_area(r, 90, 200, 14), "the left margin strip belongs to the folder area");
-        assert!(in_list_area(r, 86, 200, 14));
-        assert!(!in_list_area(r, 85, 200, 14));
-        assert!(!in_list_area(r, 500, 200, 14));
-        assert!(!in_list_area(r, 200, 400, 14));
-        assert!(!in_list_area(r, 200, 49, 14));
+        assert!(in_list_area(r, 100, 50));
+        assert!(in_list_area(r, 499, 399));
+        assert!(!in_list_area(r, 90, 200), "the sidebar is outside the folder area");
+        assert!(!in_list_area(r, 86, 200));
+        assert!(!in_list_area(r, 85, 200));
+        assert!(!in_list_area(r, 500, 200));
+        assert!(!in_list_area(r, 200, 400));
+        assert!(!in_list_area(r, 200, 49));
     }
 }
 

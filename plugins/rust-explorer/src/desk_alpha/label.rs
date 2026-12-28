@@ -156,6 +156,7 @@ pub unsafe fn invalidate_wallpaper(list: HWND) { mark_surface_dirty(); request_r
 
 pub unsafe fn request_render(list: HWND) {
     if list.is_null() || !ATTACHED.get() || SUPPRESS_POST.get() { return; }
+    if super::root_minimized(list) { RERENDER.set(true); return; }
     let post = STATE.with_borrow_mut(|s| if s.pending { false } else { s.pending = true; true });
     if post && PostMessageW(list, WM_DESK_RENDER, 0, 0) == 0 {
         // Message queue full or window gone: never leave `pending` stuck true (that swallowed every later render until a

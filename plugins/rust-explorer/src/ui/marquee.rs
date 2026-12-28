@@ -2,56 +2,14 @@
 use super::*;
 use std::cell::{RefCell};
 
-/// True when the point (x, y) is inside list rectangle `r` or within `margin` pixels left of it.
-pub(crate) fn in_list_area(r: RECT, x: i32, y: i32, margin: i32) -> bool {
-    x >= r.left - margin && x < r.right && y >= r.top && y < r.bottom
+pub(crate) fn in_list_area(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
-/// True when a wheel message at the screen point in `lp` lies over the folder area: the list itself, its empty space
-/// and its margins (the strip left of the list belongs to the parent window).
 pub unsafe fn over_list_area(list: HWND, lp: LPARAM) -> bool {
     if list.is_null() { return false; }
-    let mut r: RECT = std::mem::zeroed();
-    if GetWindowRect(list, &mut r) == 0 { return false; }
-    let margin = if desk() { 0 } else { sc(LIST_MARGIN) };
-    in_list_area(r, lp as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32, margin)
-}
-
-/// A left press in the list margins (the gap left of the list and the strip right of the last column) is sent to the
-/// list, so a drag from a margin selects rows the same way as a drag inside the list.
-pub unsafe fn forward_margin_press(h: HWND, wp: WPARAM, lp: LPARAM) -> bool {
-    let list = ST.with(|c| c.try_borrow().ok().map_or(ptr::null_mut(), |s| s.list));
-    if list.is_null() { return false; }
-    let mut pt = POINT { x: lp as i16 as i32, y: ((lp >> 16) & 0xFFFF) as i16 as i32 };
-    MapWindowPoints(h, list, &mut pt as *mut POINT, 1);
-    let mut cr: RECT = std::mem::zeroed();
-    GetClientRect(list, &mut cr);
-    if pt.y < 0 || pt.y >= cr.bottom { return false; }
-    let grid = grid_view(list);
-    if !grid {
-        // the header band beside the margins is not part of the row area
-        let hdr: HWND = SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND;
-        if !hdr.is_null() {
-            let mut hr: RECT = std::mem::zeroed();
-            if GetWindowRect(hdr, &mut hr) != 0 && pt.y < hr.bottom - hr.top { return false; }
-        }
-    }
-    if custom_rows(list) {
-        if point_on_row(list, cr, pt) { return false; }
-        start_margin_drag(list, pt);
-        return true;
-    }
-    if grid {
-        if point_on_grid(list, cr, pt) { return false; }
-        start_margin_drag(list, pt);
-        return true;
-    }
-    let left_margin = pt.x < 0;
-    let right_margin = pt.x >= columns_right(cr.right) && pt.x < cr.right;
-    if !left_margin && !right_margin { return false; }
-    let l = (((pt.y & 0xFFFF) as isize) << 16) | ((pt.x & 0xFFFF) as isize);
-    SendMessageW(list, WM_LBUTTONDOWN, wp | 1, l);
-    true
+    let mut r = RECT::default();
+    GetWindowRect(list, &mut r) != 0 && in_list_area(r, lp as i16 as i32, (lp >> 16) as i16 as i32)
 }
 
 pub(crate) struct Marquee {
@@ -129,20 +87,7 @@ pub(crate) unsafe fn invalidate_marquee(h: HWND, r: RECT) {
     if (r.right > r.left || r.bottom > r.top) && r.right >= r.left && r.bottom >= r.top {
         let d = RECT { left: r.left - 2, top: r.top - 2, right: r.right + 2, bottom: r.bottom + 2 };
         InvalidateRect(h, &d, 0);
-        // the strip left of the list belongs to the main window: repaint the part of the box that lies in it
-        let parent = GetParent(h);
-        if !parent.is_null() {
-            let mut o = POINT { x: 0, y: 0 };
-            MapWindowPoints(h, parent, &mut o, 1);
-            let mut m = r;
-            MapWindowPoints(h, parent, &mut m as *mut RECT as *mut POINT, 2);
-            let strip = rc(o.x - sc(LIST_MARGIN), m.top, o.x, m.bottom);
-            let inter = rc(m.left.max(strip.left), m.top.max(strip.top), m.right.min(strip.right), m.bottom.min(strip.bottom));
-            if inter.right > inter.left && inter.bottom > inter.top {
-                let ir = RECT { left: inter.left - 2, top: inter.top - 2, right: inter.right + 2, bottom: inter.bottom + 2 };
-                InvalidateRect(parent, &ir, 0);
-            }
-        }
+
     }
 }
 

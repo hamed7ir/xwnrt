@@ -5,6 +5,8 @@ use super::*;
 
 mod background;
 pub(super) use background::*;
+mod telemetry;
+pub(crate) use telemetry::event as trace_event;
 
 mod app_menu;
 mod menu;

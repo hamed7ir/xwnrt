@@ -205,7 +205,11 @@ pub(super) unsafe extern "system" fn desk_list_sub(h: HWND, m: u32, wp: WPARAM, 
         WM_PRINTCLIENT if !LIVE_MODE.get() => { if !(wp as HDC).is_null() { render_core(h, None, Some(wp as HDC)); } return 0; }
         WM_DESK_RENDER => { STATE.with_borrow_mut(|s| s.pending = false); render_core(h, None, None); return 0; }
         WM_TIMER if wp == super::rename::BLINK_TIMER_ID => { super::rename::blink_tick(h); return 0; }
-        WM_SIZE => { let r = DefSubclassProc(h, m, wp, lp); mark_surface_dirty(); render_core(h, None, None); return r; }
+        WM_SIZE => {
+            let r = DefSubclassProc(h, m, wp, lp);
+            if !super::root_minimized(h) { mark_surface_dirty(); render_core(h, None, None); }
+            return r;
+        }
         WM_LBUTTONDOWN => {
             crate::fences::clear_selections(); let hit = hit_item(h, pt); // clicking the desktop or one of its icons cancels fence highlights
             if hit < 0 {

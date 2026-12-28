@@ -2,54 +2,12 @@
 use super::*;
 use winrust_common::{tf};
 
-/// Repaints the strip left of the list. The main window draws it, with a piece of the header when the list shows details,
-/// so a list that changes its view leaves the old piece there.
-pub(crate) unsafe fn margin_dirty(list: HWND) {
-    let parent = GetParent(list);
-    let mut r: RECT = std::mem::zeroed();
-    if parent.is_null() || GetClientRect(list, &mut r) == 0 { return; }
-    MapWindowPoints(list, parent, &mut r as *mut RECT as *mut POINT, 2);
-    InvalidateRect(parent, &rc(r.left - sc(LIST_MARGIN), r.top, r.left, r.bottom), 0);
-}
-
 /// Item / selection counts and the sort order, along the bottom edge.
 pub unsafe fn paint_status(h: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let wdc = BeginPaint(h, &mut ps);
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
-    // The window paints the left margin. The list and its header paint the right one, before the scrollbar.
-    let (top, bottom) = (chrome_height(cr.right), cr.bottom - sc(STATUS_H));
-    let nav = NAVWND.get() as HWND;
-    let mut nw = if cr.right > sc(760) { sc(clamp_nav_w(nav_w_vis().round() as i32, cr.right, SCALE.get())) } else { 0 };
-    if !nav.is_null() {
-        let mut nr: RECT = std::mem::zeroed();
-        if GetWindowRect(nav, &mut nr) != 0 {
-            let mut p = POINT { x: nr.right, y: 0 };
-            ScreenToClient(h, &mut p);
-            nw = p.x.max(0);
-        }
-    }
-    if bottom > top {
-        let right = nw + sc(LIST_MARGIN);
-        let margin = rc(nw, top, right, bottom);
-        if !crate::glassbg::paint(wdc, margin, margin.left, margin.top) { fill(wdc, margin, listbg(), 0); }
-        let list = ST.with(|c| c.try_borrow().ok().map_or(ptr::null_mut(), |s| s.list));
-        let hdr: HWND = if list.is_null() { ptr::null_mut() } else { SendMessageW(list, LVM_GETHEADER, 0, 0) as HWND };
-        let mut hr: RECT = std::mem::zeroed();
-        if !hdr.is_null() && IsWindowVisible(hdr) != 0 && GetClientRect(hdr, &mut hr) != 0 && hr.bottom > 0 {
-            let hg = rc(nw, top, right, (top + hr.bottom).min(bottom));
-            if !crate::glassbg::paint(wdc, hg, hg.left, hg.top) { fill(wdc, hg, pal().bg, 0); }
-            winrust_common::style::backdrop(wdc, hg, sc(100) as f32 / 100.0);
-        }
-        // the drag box of a margin drag also covers the margin strip between the pane and the list
-        if let Some(mr) = marquee_rect_for(list) {
-            let mut m = mr;
-            MapWindowPoints(list, h, &mut m as *mut RECT as *mut POINT, 2);
-            draw_marquee(wdc, rc(nw, top, right, bottom), m);
-        }
-    }
-
     let strip = rc(0, cr.bottom - sc(STATUS_H), cr.right, cr.bottom);
     let mut canvas = crate::glassbg::canvas(wdc, cr.right, strip.bottom - strip.top, true);
     let (dc, s) = match &canvas {

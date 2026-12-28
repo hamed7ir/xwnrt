@@ -47,6 +47,7 @@ pub(crate) const WM_PREVIEW: u32 = WM_APP + 47; // details preview worker -> pan
 pub(crate) const WM_FENCE_PROBE: u32 = WM_APP + 51; // fence hang watchdog -> desktop: answer the liveness probe
 pub(crate) const WM_FENCE_RENAME: u32 = WM_APP + 52; // fence menu -> fence: open the inline sheet-name box
 pub(crate) const WM_FENCE_EDIT_KILL: u32 = WM_APP + 53; // fence name box lost focus: commit on the next loop turn
+pub(crate) const WM_DESK_RECOVER: u32 = WM_APP + 54; // desktop was minimized directly: restore without activation
 
 /// Typed handle for a `WM_APP` message whose `WPARAM` carries an owned `Box<T>`.
 pub(crate) struct Msg<T> {

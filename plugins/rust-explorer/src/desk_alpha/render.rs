@@ -128,6 +128,12 @@ pub(super) unsafe fn render_core(list: HWND, dirty_opt: Option<RECT>, paint_dc: 
     }
     let _clear_pending = ClearPendingOnExit;
     if list.is_null() || IsWindowVisible(list) == 0 { return; }
+    if super::root_minimized(list) {
+        RERENDER.set(true);
+        let root = GetAncestor(list, GA_ROOT);
+        crate::desktop::trace_event(if root.is_null() { list } else { root }, "render_skipped_minimized", 0, 0);
+        return;
+    }
     if RENDERING.replace(true) { RERENDER.set(true); return; }
     {
     let _guard = RenderGuard;

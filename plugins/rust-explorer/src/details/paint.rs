@@ -182,7 +182,7 @@ pub(super) unsafe fn dragged_width(h: HWND, start_w: i32, start_x: i32, cur_x: i
         nw = (nr.right - nr.left).max(0);
     }
     let want_px = start_w + (start_x - cur_x);
-    let avail = (pr.right - nw - ui::list_margin()).max(0);
+    let avail = (pr.right - nw).max(0);
     let px = clamp_pane_px(want_px, avail, sc(MIN_W_DIP), sc(MAX_W_DIP), sc(LIST_MIN_DIP));
     ((px as f32 / ui::scale().max(0.01)).round() as i32).clamp(MIN_W_DIP, MAX_W_DIP)
 }

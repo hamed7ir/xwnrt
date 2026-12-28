@@ -42,11 +42,17 @@ unsafe fn show_inline(hwnd: HWND, target: &MenuTarget, extra: &[(u32, &str)], pt
         strip_system_zip(menu);
         if extra.iter().any(|&(id, _)| id == crate::MENU_PIN) { hide_shell_pins(&cm, menu); }
         insert_extra_items(menu, extra, target.extra_at_bottom());
-        if themed { popup.apply_shell_theme(); }
-        let msg = if crate::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
+        let custom = crate::menu::custom_enabled(); if themed && !custom { popup.apply_shell_theme(); }
+        let msg = if custom || crate::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
         let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
         let _ = SetForegroundWindow(hwnd);
-        let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0;
+        if custom { winrust_common::trace::log("menu", &format!("explorer shell route=inline owner=0x{:x} pt={},{}", hwnd.0 as isize, pt.x, pt.y)); }
+        let id = if custom {
+            crate::menu::custom_shell_track(hwnd, menu, &cm, pt)
+        } else {
+            TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, hwnd, None).0
+        };
+        if custom { winrust_common::trace::log("menu", &format!("explorer shell route=inline returned id={id}")); }
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         drop(_guard);
         if id == 0 || extra.iter().any(|e| e.0 as i32 == id) {
@@ -205,13 +211,19 @@ pub(super) fn show_target(h: *mut c_void, target: MenuTarget, extra: &[(u32, &st
             strip_system_zip(menu);
             if extra_owned.iter().any(|&(id, _)| id == crate::MENU_PIN) { hide_shell_pins(&cm, menu); }
             insert_extra_items(menu, &extra_owned, target.extra_at_bottom());
-            if themed { popup.apply_shell_theme(); }
-            let msg = if crate::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
+            let custom = crate::menu::custom_enabled(); if themed && !custom { popup.apply_shell_theme(); }
+            let msg = if custom || crate::menu::themed_shell_active() { cm.cast::<IContextMenu3>().ok().map(MenuMessages::Themed) } else { None };
             let _guard = MenuMessagesGuard::set(msg.or_else(|| cm.cast::<IContextMenu2>().ok().map(MenuMessages::Native)));
 
             ready_w.store(true, Relaxed);
             let _ = SetForegroundWindow(host);
-            let id = TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, host, None).0;
+            if custom { winrust_common::trace::log("menu", &format!("explorer shell route=worker owner=0x{:x} pt={},{}", host.0 as isize, pt.x, pt.y)); }
+            let id = if custom {
+                crate::menu::custom_shell_track(host, menu, &cm, pt)
+            } else {
+                TrackPopupMenuEx(menu, TPM_RETURNCMD.0 | TPM_RIGHTBUTTON.0, pt.x, pt.y, host, None).0
+            };
+            if custom { winrust_common::trace::log("menu", &format!("explorer shell route=worker returned id={id}")); }
             let _ = PostMessageW(Some(host), WM_NULL, WPARAM(0), LPARAM(0));
             drop(_guard);
 

@@ -198,8 +198,22 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
     });
     // Windows' menu waits for every extension before it shows. It comes first only when there is nothing of ours to offer
     // (a phone, a running job), with Shift, which asks for its extended verbs, or when the user prefers it (#1425).
-    let picked = if extra.is_empty() || unsafe { GetKeyState(0x10) } < 0 || (full_menu_marker().exists() && !menu::custom_enabled()) {
+    // When switch 124 (`menu::custom_enabled`) is ON, show our pre-0.9.0 Win11-style menu (top quick-action icon tiles +
+    // inline Shell items + active blur) unless Shift or the explicit full-Windows-only marker overrides it.
+    let mut custom_share = Vec::new();
+    let picked = if extra.is_empty() || unsafe { GetKeyState(0x10) } < 0 || full_menu_marker().exists() {
         sh::show(h, paths, extra, at, true)
+    } else if menu::custom_enabled() {
+        let (choice, share_entries) = unsafe { menu::win11_ctx::item_menu(h, dir, paths, extra, can_make_shortcuts(paths, dir), at.unwrap()) };
+        custom_share = share_entries;
+        match choice {
+            None => return,
+            Some(sh::MenuChoice::Custom(id)) if share::is_share_id(id) => {
+                share::execute(h, id, &custom_share, paths);
+                return;
+            }
+            Some(c) => Ok(c),
+        }
     } else {
         let (id, share_entries) = quick_menu(h, paths, extra, can_make_shortcuts(paths, dir), at);
         match id {
@@ -212,6 +226,7 @@ pub(super) fn item_menu(h: HWND, dir: &Path, paths: &[PathBuf], at: Option<POINT
             id => Ok(sh::MenuChoice::Custom(id)),
         }
     };
+    let _ = custom_share;
     match picked {
         Ok(sh::MenuChoice::Custom(MENU_OPEN)) => unsafe { open_all(h, paths.iter().map(|p| (p.clone(), p.is_dir())).collect(), false) },
         Ok(sh::MenuChoice::Custom(MENU_OPEN_TAB)) => if let [p] = paths { tab_open(p.clone()); },

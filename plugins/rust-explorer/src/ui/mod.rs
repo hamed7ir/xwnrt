@@ -1,4 +1,4 @@
-//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
+﻿//! The look of the file manager window, in the same palette as topbar: the top part (tabs, back / forward / up / reload,
 //! address pill) and the status line are painted by hand (double buffered, eased hover, click flash); the file list is the
 //! native list themed dark with taller rows. Its metrics follow the window DPI.
 #![allow(unsafe_op_in_unsafe_fn)]
@@ -45,7 +45,7 @@ pub(crate) use groups::*;
 pub use columns::{drive_columns, fit_browser_columns, fit_columns, folder_size_fits, measure_columns};
 pub(crate) use columns::*;
 pub(crate) use column_drag::*;
-pub use marquee::{forward_margin_press, over_list_area};
+pub use marquee::over_list_area;
 pub(crate) use marquee::*;
 pub(crate) use range_sel::{finish_pending_shift, trim_pending_shift};
 pub use list_proc::{row_hot};
@@ -54,7 +54,6 @@ pub use layout::{clear_remote_tab_drag, new_menu_anchor, place_edit, remote_tab_
 pub(crate) use layout::*;
 pub use paint::{gdiplus_start};
 pub(crate) use paint::*;
-pub(crate) use status::margin_dirty;
 pub use status::{paint_status, status_dirty};
 pub use tips::{dismiss_tip};
 pub(crate) use tips::*;
@@ -81,7 +80,7 @@ pub fn off() -> u32 { mix(pal().dim, pal().bg, 0.45) }
 
 pub const CHROME_H: i32 = 88;
 pub const STATUS_H: i32 = 26;
-pub(crate) const LIST_MARGIN: i32 = 32; // before Name and after Size, inside the scrollbar
+pub(crate) const LIST_MARGIN: i32 = 32; // after Size, inside the scrollbar
 
 pub(crate) const WM_MOUSELEAVE: u32 = 0x02A3; // not exported under the enabled features
 
@@ -101,6 +100,9 @@ pub(crate) const SIDE: i32 = 16; // the details pane on / off
 pub(crate) const CMD: i32 = 30; // + 0..7: cut, copy, paste, rename, delete (Windows 11 command buttons), PowerShell, PowerShell as administrator
 pub(crate) const CMD_GLYPHS: [&str; 7] = ["\u{E8C6}", "\u{E8C8}", "\u{E77F}", "\u{E8AC}", "\u{E74D}", "\u{E756}", "\u{E7EF}"];
 pub(crate) const CMD_END: i32 = CMD + CMD_GLYPHS.len() as i32;
+pub(crate) const MIN: i32 = 300; // caption buttons (the 0.0.8 title bar: tabs and min/max/close share one row)
+pub(crate) const MAX: i32 = 301;
+pub(crate) const EXIT: i32 = 302;
 pub(crate) const TAB: i32 = 100; // + index
 pub(crate) const CLOSE: i32 = 200; // + index
 pub(crate) const CRUMB: i32 = 400; // + index: a part of the path in the address pill
@@ -196,7 +198,6 @@ pub fn set_dpi(dpi: u32) {
 
 pub fn sc(v: i32) -> i32 { (v as f32 * SCALE.get()).round() as i32 }
 /// The gap between the navigation pane and the file list (and after the last column), in pixels.
-pub(crate) fn list_margin() -> i32 { sc(LIST_MARGIN) }
 /// The window's DPI scale factor (1.0 at 96 DPI).
 pub(crate) fn scale() -> f32 { SCALE.get() }
 
@@ -261,21 +262,18 @@ pub(crate) fn kept_font(px: i32, weight: i32, face: &'static str) -> isize {
     KEPT.with_borrow_mut(|k| *k.entry((height, weight, face)).or_insert_with(|| font_px(height, weight, face)))
 }
 
-/// The address box is a real control: the chrome and left pane stay solid while it is visible.
-pub(crate) unsafe fn typing() -> bool {
-    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
-    !edit.is_null() && IsWindowVisible(edit) != 0
-}
-
 /// Under Windows glass, the navigation pane, chrome and status line are transparent bands; the list stays opaque.
 pub unsafe fn glass_bands(main: HWND) {
-    if !crate::glassbg::glass() { return; }
     let nav = NAVWND.get() as HWND;
     let mut nr: RECT = std::mem::zeroed();
     let shown = !nav.is_null() && GetWindowLongW(nav, GWL_STYLE) as u32 & WS_VISIBLE != 0;
     let nw = if shown && GetWindowRect(nav, &mut nr) != 0 { nr.right - nr.left } else { 0 };
-    let typing = typing();
-    crate::glassbg::set_bands(main, [if typing { 0 } else { nw }, if typing { 0 } else { chrome_height(main_width(main)) }, 0, sc(STATUS_H)]);
+    let edit = ST.with(|c| c.try_borrow().map_or(ptr::null_mut(), |s| s.edit));
+    let glass = crate::glassbg::glass();
+    winrust_common::glass::solid_child(edit, glass);
+    if glass {
+        crate::glassbg::set_bands(main, [nw, chrome_height(main_width(main)), 0, sc(STATUS_H)]);
+    }
 }
 
 fn main_width(main: HWND) -> i32 {

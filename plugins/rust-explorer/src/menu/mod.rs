@@ -8,7 +8,8 @@ use windows_sys::Win32::{Foundation::*, Graphics::Gdi::*, UI::{Controls::*, Wind
 pub(crate) mod assets;
 mod chrome; // custom frame padding and rounded-region trim
 mod custom; // optional xwnrt popup presentation of these same HMENUs
-pub(crate) use custom::enabled as custom_enabled;
+pub(crate) mod win11_ctx; // opt-in pre-0.9.0 Win11-style quick-tile + inline-Shell blurred context menus
+pub(crate) use custom::{enabled as custom_enabled, track_shell as custom_shell_track};
 
 mod draw;
 pub use draw::message;

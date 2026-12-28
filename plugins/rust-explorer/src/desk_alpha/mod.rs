@@ -196,6 +196,12 @@ mod label;
 mod rename;
 mod render;
 pub use label::{clear_label_cache, set_live, invalidate_wallpaper, request_render, set_drag_ghost, attach};
+/// Whether the top-level window owning this desktop child is minimized. Layout and compositing
+/// must not run against the 0x0 icon client until the host restores the desktop.
+pub(super) unsafe fn root_minimized(h: HWND) -> bool {
+    let root = GetAncestor(h, GA_ROOT);
+    IsIconic(if root.is_null() { h } else { root }) != 0
+}
 pub(crate) use font::{label_font_px, label_max_width, wrap_label};
 pub(crate) use rename::{begin_rename, reset_blink};
 #[cfg(test)]

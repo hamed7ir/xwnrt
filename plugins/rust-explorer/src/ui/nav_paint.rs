@@ -15,7 +15,7 @@ pub(crate) unsafe fn paint_nav(hwnd: HWND) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut cr);
     thread_local!(static FRAME: BackBuffer = const { BackBuffer::new() });
-    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, !super::typing());
+    let mut canvas = crate::glassbg::canvas(wdc, cr.right, cr.bottom, true);
     let dc = if let Some(c) = &canvas { c.dc } else { FRAME.with(|f| f.get(wdc, cr.right, cr.bottom)) };
     if dc.is_null() { EndPaint(hwnd, &ps); return; }
     BUSY.set(false);
