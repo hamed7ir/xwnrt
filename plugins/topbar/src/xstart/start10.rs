@@ -125,15 +125,16 @@ fn push_clipped(v: &mut Vec<(RECT, Act)>, r: RECT, area: RECT, a: Act) {
     }
 }
 
-unsafe fn clip(dc: HDC, area: RECT) -> HRGN {
-    let rg = CreateRectRgn(area.left, area.top, area.right, area.bottom);
-    SelectClipRgn(dc, rg);
-    rg
+unsafe fn clip(dc: HDC, area: RECT) -> i32 {
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    saved
 }
 
-unsafe fn unclip(dc: HDC, rg: HRGN) {
-    SelectClipRgn(dc, null_mut());
-    DeleteObject(rg as _);
+unsafe fn unclip(dc: HDC, saved: i32) {
+    if saved != 0 {
+        RestoreDC(dc, saved);
+    }
 }
 
 fn visible(r: RECT, area: RECT) -> bool {
@@ -555,6 +556,9 @@ fn layout10(d: &Data, more: bool, preview: Option<&G10Preview>) -> (Ctx10, Vec<G
 
 fn snapshots(d: &Data, gs: &[Group]) -> Vec<G10GroupSnap> {
     let mut out = Vec::new();
+    let rad_px = |diam: i32| if style().square() { 0.0 } else { diam as f32 * 0.5 };
+    let t_glass = tile_glass();
+    let t_names = crate::opt(crate::Opt::TileNames);
     for (gi, g) in gs.iter().enumerate() {
         let mut tiles = Vec::new();
         for p in &g.items {
@@ -816,7 +820,10 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
         let mut colh = [0i32; 3]; // logical px
         let mut geo_groups: Vec<Geo10Group> = Vec::with_capacity(gs.len());
         let mut lay_groups: Vec<G10GroupSnap> = Vec::with_capacity(gs.len());
-        for (gi, g) in gs.iter().enumerate() {
+        let rad_px = |diam: i32| if style().square() { 0.0 } else { diam as f32 * 0.5 };
+    let t_glass = tile_glass();
+    let t_names = crate::opt(crate::Opt::TileNames);
+    for (gi, g) in gs.iter().enumerate() {
             let c = (0..ncols as usize).min_by_key(|&col| colh[col]).unwrap_or(0);
             let gx = x0 + sc(c as i32 * (gw + GROUP_GAP));
             let gy = top + sc(colh[c]);
@@ -1001,8 +1008,411 @@ unsafe fn rail(dc: HDC, cx: &Ctx, f: &Fonts, v: &mut Vec<(RECT, Act)>, focus: &m
     pw
 }
 
+fn gpu_hash_act10(a: Option<Act>) -> u64 {
+    match a {
+        None => 0,
+        Some(Act::User) => 1,
+        Some(Act::PowerMenu) => 2,
+        Some(Act::Place(p)) => 10 + p as u64,
+        Some(Act::Model(m)) => 100 + m as u64,
+        Some(Act::Item(l, i)) => 1000 + (l as u64) * 100_000 + i as u64,
+        _ => 9999,
+    }
+}
+
+unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act)>, Vec<Act>, usize)> {
+    use super::gpu::panel::{render_panel, PanelScene, PanelSprite, PanelViewport};
+    use super::gpu::tiles::{hash_bytes, hash_words};
+
+    let alpha_glass = super::host::alpha_gpu_steady();
+    let opaque_gpu = super::host::has_opaque_gpu();
+    if (!opaque_gpu && !alpha_glass)
+        || !d.query.is_empty()
+        || cx.power
+        || cx.user
+        || alphabet_open()
+        || group_pick_active()
+        || lifted().is_some()
+        || OPEN.get()
+        || d.pinned.iter().all(|&k| k == DESKTOP_PIN_IDX)
+    {
+        return None;
+    }
+
+    let mut v: Vec<(RECT, Act)> = Vec::new();
+    let mut focus: Vec<Act> = Vec::new();
+    let hover_col = pal().text;
+
+    // ---- Viewport 1: Right pinned tiles (built first to keep exact focus order: tiles -> list -> rail)
+    enum Tile10Item {
+        GroupCap(usize, String, String),
+        Tile(usize, TileSize),
+    }
+    let tile_area = rc(sc(RAIL + LIST_W), 0, cx.w, cx.h - sc(STRIP));
+    let tile_scroll = scroll_area(1, tile_area, false);
+    let x0 = tile_area.left + sc(PAD);
+    let top = tile_area.top + sc(16) - tile_scroll;
+    let more_tiles = crate::charms::settings::tiles_flags().more_tiles;
+    let gw = group_w(more_tiles);
+    let ncols = (((tile_area.right - tile_area.left) * 100 / sc(100).max(1) - 2 * PAD + GROUP_GAP) / (gw + GROUP_GAP)).clamp(1, 3);
+    let base = focus.len();
+    let pin_idx: Vec<usize> = (0..d.pinned.len()).filter(|&k| d.pinned[k] != DESKTOP_PIN_IDX).collect();
+    let ctx = ctx10(d, more_tiles);
+    let preview = DRAG10.with_borrow(|slot| slot.as_ref().and_then(|st| st.preview.clone()));
+    let gs = compute_layout10(&ctx.sizes, &ctx.ranges, &ctx.pin_idx, ctx.cols, preview.as_ref(), &|k| saved10(d, k));
+    let mut colh = [0i32; 3];
+    let mut geo_groups: Vec<Geo10Group> = Vec::with_capacity(gs.len());
+    let mut lay_groups: Vec<G10GroupSnap> = Vec::with_capacity(gs.len());
+    let mut tile_items: Vec<Tile10Item> = Vec::new();
+    let mut tile_sprites: Vec<PanelSprite> = Vec::new();
+
+    let rad_px = |diam: i32| if style().square() { 0.0 } else { diam as f32 * 0.5 };
+    let t_glass = tile_glass();
+    let t_names = crate::opt(crate::Opt::TileNames);
+    for (gi, g) in gs.iter().enumerate() {
+        let c = (0..ncols as usize).min_by_key(|&col| colh[col]).unwrap_or(0);
+        let gx = x0 + sc(c as i32 * (gw + GROUP_GAP));
+        let gy = top + sc(colh[c]);
+        let gh = GROUP_CAP + g.rows * (CELL + GAP) - GAP;
+        colh[c] += gh + GROUP_SKIP;
+        let title = ctx.meta.get(gi).map(|m| m.2.as_str()).unwrap_or("");
+        let fallback = group_title(gi, gs.len());
+        let cap = rc(gx, gy, gx + sc(gw), gy + sc(GROUP_CAP));
+        if visible(cap, tile_area) {
+            let act_g = Act::Model(M_GROUP + gi as u16);
+            let idx = tile_items.len();
+            tile_items.push(Tile10Item::GroupCap(gi, title.to_string(), fallback.clone()));
+            let key = hash_words(&[
+                101, gi as u64, hash_bytes(0, title.as_bytes()), hash_bytes(0, fallback.as_bytes()),
+                (cap.right - cap.left) as u64, (cap.bottom - cap.top) as u64,
+                pal().text as u64, (cx.over == Some(act_g)) as u64,
+            ]);
+            tile_sprites.push(PanelSprite {
+                key, idx, x: cap.left, y: cap.top, w: cap.right - cap.left, h: cap.bottom - cap.top,
+                hover_alpha: 0.0, hover_color: hover_col, hover_rad: 0.0, focus_ring: false, opaque: false,
+            });
+            push_clipped(&mut v, cap, tile_area, act_g);
+        }
+        let tile_top = gy + sc(GROUP_CAP);
+        let content_top = tile_top + tile_scroll;
+        geo_groups.push(Geo10Group {
+            group: gi, left: gx, top: content_top, right: gx + sc(gw), bottom: content_top + sc(g.rows * (CELL + GAP) - GAP),
+        });
+        let mut snap_tiles: Vec<G10TileSnap> = Vec::new();
+        for p in &g.items {
+            let (tw, th) = p.size.cells();
+            let (px, py) = (gx + sc(p.col * (CELL + GAP)), tile_top + sc(p.row * (CELL + GAP)));
+            let r = rc(px, py, px + sc(tw * (CELL + GAP) - GAP), py + sc(th * (CELL + GAP) - GAP));
+            let a = Act::Item(LIST_PINNED, p.k);
+            keep_in_view(cx, base + p.k, r, 1);
+            let Some(app) = d.item(LIST_PINNED, p.k) else { continue };
+            snap_tiles.push(G10TileSnap { id: p.k, path: Data::path_of(app), w: tw, h: th, col: p.col, row: p.row });
+            if visible(r, tile_area) {
+                let idx = tile_items.len();
+                tile_items.push(Tile10Item::Tile(p.k, p.size));
+                let ipx = match p.size { TileSize::Small => sc(24), TileSize::Large => sc(48), _ => sc(36) };
+                let has_ic = !icon(&app.1, ipx).is_null();
+                let key = hash_words(&[
+                    102, p.k as u64, p.size as u64, has_ic as u64, t_glass as u64, t_names as u64,
+                    hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
+                    (r.right - r.left) as u64, (r.bottom - r.top) as u64,
+                    pal().accent as u64, pal().bg as u64, pal().text as u64, tile_rad() as u64,
+                ]);
+                tile_sprites.push(PanelSprite {
+                    key, idx, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top,
+                    hover_alpha: if cx.over == Some(a) { 0.14 } else { 0.0 },
+                    hover_color: hover_col, hover_rad: rad_px(tile_rad()),
+                    focus_ring: focus_shown() && cx.focus == base + p.k,
+                    opaque: false,
+                });
+                push_clipped(&mut v, r, tile_area, a);
+            }
+        }
+        if !snap_tiles.is_empty() {
+            lay_groups.push(G10GroupSnap { group: gi, tiles: snap_tiles });
+        }
+    }
+    GEO10.set(Some(Geo10 { groups: geo_groups, step: sc(CELL + GAP), gap: sc(GAP), area: tile_area }));
+    LAY10.set(Some(Lay10Snap { cols: ctx.cols, groups: lay_groups }));
+    for &k in &pin_idx {
+        focus.push(Act::Item(LIST_PINNED, k));
+    }
+    let tile_len = sc(16) + sc(colh.iter().copied().max().unwrap_or(0));
+    scroll_content(1, tile_len + sc(8));
+
+    // ---- Viewport 0: Left A-Z app list
+    enum List10Item {
+        AddedCap,
+        UsedCap,
+        AddedRow(usize),
+        UsedRow(usize),
+        Letter(char),
+        AllRow(usize),
+    }
+    let list_area = rc(sc(RAIL), 0, sc(RAIL + LIST_W), cx.h);
+    let added_n = if start_opt("recently-added") { d.added.len() } else { 0 };
+    let used_n = if start_opt("most-used") { d.used.len().min(USED_MAX) } else { 0 };
+    if let Some(letter) = JUMP.take() {
+        let start = sc(8) + [added_n, used_n].into_iter().filter(|&n| n > 0).map(|n| sc(CAP) + n as i32 * sc(ROW)).sum::<i32>();
+        if let Some(position) = jump_position(d.apps.iter().map(|app| letter_of(&app.0)), letter, start, sc(ROW), sc(HEAD), sc(8), cx.h) {
+            scroll_to(0, position);
+        }
+    }
+    let mut hi = 0u16;
+    let list_scroll = scroll_area(0, list_area, false);
+    let (l, r) = (list_area.left, list_area.right - sc(4));
+    let mut y = list_area.top + sc(8) - list_scroll;
+    let mut list_items: Vec<List10Item> = Vec::new();
+    let mut list_sprites: Vec<PanelSprite> = Vec::new();
+
+    if added_n > 0 {
+        if y + sc(CAP) > list_area.top && y < list_area.bottom {
+            let idx = list_items.len();
+            list_items.push(List10Item::AddedCap);
+            list_sprites.push(PanelSprite {
+                key: hash_words(&[103, (r - l) as u64, sc(CAP) as u64, pal().dim as u64]),
+                idx, x: l, y, w: r - l, h: sc(CAP),
+                hover_alpha: 0.0, hover_color: hover_col, hover_rad: 0.0, focus_ring: false, opaque: false,
+            });
+        }
+        y += sc(CAP);
+        for i in 0..added_n {
+            let row = rc(l, y, r, y + sc(ROW));
+            let a = Act::Item(LIST_ADDED, i);
+            keep_in_view(cx, focus.len(), row, 0);
+            if visible(row, list_area) {
+                if let Some(app) = d.item(LIST_ADDED, i) {
+                    let idx = list_items.len();
+                    list_items.push(List10Item::AddedRow(i));
+                    let has_ic = !icon(&app.1, sc(32)).is_null();
+                    list_sprites.push(PanelSprite {
+                        key: hash_words(&[104, i as u64, has_ic as u64, hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()), (r - l) as u64, sc(ROW) as u64, pal().text as u64]),
+                        idx, x: row.left, y: row.top, w: row.right - row.left, h: row.bottom - row.top,
+                        hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                        hover_color: hover_col, hover_rad: rad_px(sc(4)),
+                        focus_ring: focus_shown() && cx.focus == focus.len(),
+                        opaque: false,
+                    });
+                    push_clipped(&mut v, row, list_area, a);
+                }
+            }
+            focus.push(a);
+            y += sc(ROW);
+        }
+    }
+    if used_n > 0 {
+        if y + sc(CAP) > list_area.top && y < list_area.bottom {
+            let idx = list_items.len();
+            list_items.push(List10Item::UsedCap);
+            list_sprites.push(PanelSprite {
+                key: hash_words(&[105, (r - l) as u64, sc(CAP) as u64, pal().dim as u64]),
+                idx, x: l, y, w: r - l, h: sc(CAP),
+                hover_alpha: 0.0, hover_color: hover_col, hover_rad: 0.0, focus_ring: false, opaque: false,
+            });
+        }
+        y += sc(CAP);
+        for i in 0..used_n {
+            let row = rc(l, y, r, y + sc(ROW));
+            let a = Act::Item(LIST_USED, i);
+            keep_in_view(cx, focus.len(), row, 0);
+            if visible(row, list_area) {
+                if let Some(app) = d.item(LIST_USED, i) {
+                    let idx = list_items.len();
+                    list_items.push(List10Item::UsedRow(i));
+                    let has_ic = !icon(&app.1, sc(32)).is_null();
+                    list_sprites.push(PanelSprite {
+                        key: hash_words(&[106, i as u64, has_ic as u64, hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()), (r - l) as u64, sc(ROW) as u64, pal().text as u64]),
+                        idx, x: row.left, y: row.top, w: row.right - row.left, h: row.bottom - row.top,
+                        hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                        hover_color: hover_col, hover_rad: rad_px(sc(4)),
+                        focus_ring: focus_shown() && cx.focus == focus.len(),
+                        opaque: false,
+                    });
+                    push_clipped(&mut v, row, list_area, a);
+                }
+            }
+            focus.push(a);
+            y += sc(ROW);
+        }
+    }
+    let mut last = '\0';
+    for (i, app) in d.apps.iter().enumerate() {
+        let ltr = letter_of(&app.0);
+        if ltr != last {
+            last = ltr;
+            let head = rc(l, y, r, y + sc(HEAD));
+            if visible(head, list_area) {
+                let ha = Act::Model(A_HEAD + hi);
+                let idx = list_items.len();
+                list_items.push(List10Item::Letter(ltr));
+                list_sprites.push(PanelSprite {
+                    key: hash_words(&[107, ltr as u64, (r - l) as u64, sc(HEAD) as u64, pal().text as u64]),
+                    idx, x: head.left, y: head.top, w: head.right - head.left, h: head.bottom - head.top,
+                    hover_alpha: if cx.over == Some(ha) { 0.08 } else { 0.0 },
+                    hover_color: hover_col, hover_rad: rad_px(sc(4)), focus_ring: false, opaque: false,
+                });
+                push_clipped(&mut v, head, list_area, ha);
+            }
+            hi += 1;
+            y += sc(HEAD);
+        }
+        let row = rc(l, y, r, y + sc(ROW));
+        let a = Act::Item(LIST_ALL, i);
+        keep_in_view(cx, focus.len(), row, 0);
+        if visible(row, list_area) {
+            let idx = list_items.len();
+            list_items.push(List10Item::AllRow(i));
+            let has_ic = !icon(&app.1, sc(32)).is_null();
+            list_sprites.push(PanelSprite {
+                key: hash_words(&[108, i as u64, has_ic as u64, hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()), (r - l) as u64, sc(ROW) as u64, pal().text as u64]),
+                idx, x: row.left, y: row.top, w: row.right - row.left, h: row.bottom - row.top,
+                hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                hover_color: hover_col, hover_rad: rad_px(sc(4)),
+                focus_ring: focus_shown() && cx.focus == focus.len(),
+                opaque: false,
+            });
+            push_clipped(&mut v, row, list_area, a);
+        }
+        focus.push(a);
+        y += sc(ROW);
+    }
+    scroll_content(0, y + list_scroll + sc(8) - list_area.top);
+
+    // Rail hit rects (collapsed rail: 48 px)
+    let rw = sc(RAIL);
+    let bh = sc(RAIL);
+    v.push((rc(0, sc(4), rw, sc(4) + bh), Act::Model(A_RAIL)));
+    let rail_acts = [Act::PowerMenu, Act::Place(PLACE_SETTINGS), Act::Place(PLACE_PICS), Act::Place(PLACE_DOCS), Act::User];
+    for (idx_b, a) in rail_acts.iter().enumerate() {
+        let by = cx.h - sc(4) - (idx_b as i32 + 1) * bh;
+        v.push((rc(0, by, rw, by + bh), *a));
+        focus.push(*a);
+    }
+
+    let strip_left = sc(RAIL + LIST_W + PAD);
+    let rail_over = match cx.over {
+        Some(a @ (Act::User | Act::PowerMenu | Act::Place(_) | Act::Model(A_RAIL))) => Some(a),
+        _ => None,
+    };
+    let chrome_key = hash_words(&[
+        100, cx.w as u64, cx.h as u64, alpha_glass as u64,
+        hash_bytes(0, cx.note.as_bytes()), hash_bytes(0, user_name().as_bytes()),
+        gpu_hash_act10(rail_over), super::host::panel_bg_key(),
+        pal().bg as u64, pal().text as u64, pal().accent as u64, pal().line as u64,
+    ]);
+
+    let scene = PanelScene {
+        screen_w: cx.w,
+        screen_h: cx.h,
+        chrome_key,
+        focus_color: pal().accent,
+        focus_stroke: sc(2) as f32,
+        viewports: vec![
+            PanelViewport {
+                clip: (list_area.left, list_area.top, list_area.right, list_area.bottom),
+                sprites: list_sprites,
+                thumb: None,
+            },
+            PanelViewport {
+                clip: (tile_area.left, tile_area.top, tile_area.right, tile_area.bottom),
+                sprites: tile_sprites,
+                thumb: None,
+            },
+        ],
+    };
+
+    let clean_cx = Ctx { w: cx.w, h: cx.h, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
+    let res = super::host::with_gpu(|p| {
+        render_panel(
+            p,
+            &scene,
+            |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                if !alpha_glass {
+                    if !super::host::blit_panel_bg(sdc, sw, sh) {
+                        fill(sdc, rc(0, 0, sw, sh), pal().bg, 0);
+                    }
+                }
+                SetBkMode(sdc, TRANSPARENT as i32);
+                strip(sdc, cx, f, strip_left);
+                let mut dummy_v = Vec::new();
+                let mut dummy_f = Vec::new();
+                let _ = rail(sdc, cx, f, &mut dummy_v, &mut dummy_f);
+            },
+            |vp_i, idx, sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                SetBkMode(sdc, TRANSPARENT as i32);
+                let r = rc(0, 0, sw, sh);
+                if vp_i == 0 {
+                    let Some(it) = list_items.get(idx) else { return };
+                    match *it {
+                        List10Item::AddedCap => {
+                            SelectObject(sdc, f.small);
+                            text(sdc, t!("Недавно добавленные", "Recently added", ja: "最近追加された項目", pt: "Adicionados recentemente", zh: "最近添加"), rc(sc(14), 0, sw, sh), pal().dim, DT_LEFT);
+                        }
+                        List10Item::UsedCap => {
+                            SelectObject(sdc, f.small);
+                            text(sdc, t_most_used(), rc(sc(14), 0, sw, sh), pal().dim, DT_LEFT);
+                        }
+                        List10Item::AddedRow(i) => {
+                            if let Some(app) = d.item(LIST_ADDED, i) {
+                                item_row(sdc, &clean_cx, f, Act::Item(LIST_ADDED, i), None, r, app, "", sc(32));
+                            }
+                        }
+                        List10Item::UsedRow(i) => {
+                            if let Some(app) = d.item(LIST_USED, i) {
+                                item_row(sdc, &clean_cx, f, Act::Item(LIST_USED, i), None, r, app, "", sc(32));
+                            }
+                        }
+                        List10Item::Letter(ltr) => {
+                            SelectObject(sdc, f.semi);
+                            text(sdc, &ltr.to_string(), rc(sc(14), 0, sw, sh), pal().text, DT_LEFT);
+                        }
+                        List10Item::AllRow(i) => {
+                            if let Some(app) = d.apps.get(i) {
+                                item_row(sdc, &clean_cx, f, Act::Item(LIST_ALL, i), None, r, app, "", sc(32));
+                            }
+                        }
+                    }
+                } else {
+                    let Some(it) = tile_items.get(idx) else { return };
+                    match it {
+                        Tile10Item::GroupCap(gi, title, fallback) => {
+                            group_caption(sdc, cx, f.small, r, *gi, title, fallback, pal().text);
+                        }
+                        Tile10Item::Tile(k, sz) => {
+                            if let Some(app) = d.item(LIST_PINNED, *k) {
+                                // Keep tile fill/border painted into the cached sprite instead of deferred to CPU GLASS_TILES.
+                                set_per_pixel_tiles(false);
+                                tile(sdc, &clean_cx, f, Act::Item(LIST_PINNED, *k), None, r, app, *sz);
+                                set_per_pixel_tiles(alpha_glass);
+                            }
+                        }
+                    }
+                }
+            },
+        )
+    });
+
+    match res {
+        Some(Ok(())) => {
+            super::host::mark_gpu_frame_presented();
+            Some((v, focus, 1))
+        }
+        Some(Err(e)) => {
+            open_trace(&format!("gpu-start10-error {e} fallback=gdi"));
+            super::host::drop_gpu_presenter();
+            None
+        }
+        None => None,
+    }
+}
+
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
     let _profile = start_profile::span(start_profile::Phase::Win10);
+    if let Some(r) = try_gpu_paint(cx, d, f) {
+        return r;
+    }
     let mut v: Vec<(RECT, Act)> = Vec::new();
     let mut focus: Vec<Act> = Vec::new();
     if !d.query.is_empty() {

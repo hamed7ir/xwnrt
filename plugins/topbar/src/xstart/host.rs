@@ -70,6 +70,13 @@ pub(super) fn has_opaque_gpu() -> bool {
     GPU.with_borrow(|gpu| gpu.as_ref().is_some_and(|presenter| !presenter.is_alpha()))
 }
 
+pub(super) fn alpha_gpu_steady() -> bool {
+    let hw = FH.get();
+    !hw.is_null()
+        && PFADE.get() == 255
+        && GPU.with_borrow(|gpu| gpu.as_ref().is_some_and(|presenter| presenter.is_alpha()))
+}
+
 pub(super) fn has_gpu() -> bool {
     GPU.with_borrow(|g| g.is_some())
 }
@@ -84,6 +91,21 @@ pub(super) fn mark_gpu_frame_presented() {
 
 pub(super) fn drop_gpu_presenter() {
     GPU.set(None);
+}
+
+pub(super) unsafe fn blit_panel_bg(dst: HDC, w: i32, h: i32) -> bool {
+    BG.with_borrow(|b| {
+        if let Some((_, src, ..)) = b.as_ref() {
+            BitBlt(dst, 0, 0, w, h, *src, 0, 0, SRCCOPY);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+pub(super) fn panel_bg_key() -> u64 {
+    BG.with_borrow(|b| b.as_ref().map_or(0, |b| b.0))
 }
 
 static BRIGHT: AtomicI32 = AtomicI32::new(-1);
@@ -174,7 +196,7 @@ unsafe fn attach_start_gpu(hw: HWND) {
     match gpu::Presenter::new(hw as isize, client.right.max(1) as u32, client.bottom.max(1) as u32, alpha) {
         std::result::Result::Ok(p) => {
             let tag = if p.device_created() { "gpu-init-ok" } else { "gpu-swapchain-ok" };
-            start::open_trace(&format!("{tag} ms={:.1} feature=0x{:x} swap_effect={} alpha={alpha}", t0.elapsed().as_secs_f64() * 1000.0, p.feature_level(), p.swap_effect()));
+            start::open_trace(&format!("{tag} ms={:.1} feature=0x{:x} swap_effect={} alpha={alpha} adapter=\"{}\"", t0.elapsed().as_secs_f64() * 1000.0, p.feature_level(), p.swap_effect(), p.adapter_name()));
             GPU.set(Some(p));
             GPU_FIRST_FRAME_PENDING.set(true);
         }
@@ -610,6 +632,7 @@ fn find_loose_exes(hw: HWND) {
 }
 
 fn pinned_load() {
+    super::init_pins();
     let next: Vec<String> = std::fs::read_to_string(pin_file()).map(|s| s.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default();
     let mut cur = PINNED.lock().unwrap();
     if *cur != next {
@@ -721,6 +744,47 @@ unsafe fn start_context(hw: HWND, a: Act, x: i32, y: i32) -> bool {
 
 
 
+pub(super) fn sync_win81_backdrop() {
+    let hw = FH.get();
+    if hw.is_null() || FLY.get() != Some(Kind::Start) || start::model() != i18n::style::StartMenu::Win81 {
+        return;
+    }
+    unsafe { apply_win81_backdrop(hw) };
+}
+
+unsafe fn apply_win81_backdrop(hw: HWND) {
+    // Only explicit "Blur only" turns the fullscreen 8.1 screen into glass (following the active system blur under
+    // Part::Panels: see-through DWM kinds use per-pixel Canvas, WinRust's own blurs stay opaque and paint_own).
+    let _part = i18n::glass::scope(i18n::glass::Part::Panels);
+    let blur_only = start81::blur_only_bg();
+    let want_pp = start81::backdrop_glass();
+    let changed_pp = want_pp != i18n::glass::is_per_pixel(hw);
+    if changed_pp {
+        GPU.set(None); // release old swapchain before switching between opaque and per-pixel DWM glass
+        i18n::glass::per_pixel(hw, want_pp);
+        if !want_pp {
+            SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
+        }
+    }
+    if !want_pp {
+        normal_fullscreen(hw);
+    }
+    if blur_only && want_pp {
+        i18n::glass::apply(hw, card());
+    } else {
+        i18n::glass::solid(hw);
+    }
+    if blur_only && i18n::glass::effective() == i18n::glass::Glass::Live {
+        let mut wr: RECT = zeroed();
+        GetWindowRect(hw, &mut wr);
+        i18n::glass::live_pin(hw, wr);
+    }
+    if changed_pp {
+        attach_start_gpu(hw);
+    }
+    InvalidateRect(hw, null(), 0);
+}
+
 unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if msg == WM_TIMER && wp == 3 {
         anim_step(hw); // also for the fading-out ghost window
@@ -731,39 +795,14 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     }
     if msg == i18n::style::msg() {
         i18n::style::reload();
+        gpu::scene::clear_caches();
+        if crate::opt(crate::Opt::TileStart) != 0 && open_sig() != OPEN_SIG.with(|c| c.load(Relaxed)) {
+            close_now(); // model or glass changed in Settings: avoid reallocating GPU before closing
+            return 0;
+        }
         start81::reload_person_from_store();
         if FLY.get() == Some(Kind::Start) && start::model() == i18n::style::StartMenu::Win81 {
-            // Only explicit "Blur only" turns the fullscreen 8.1 screen into glass (following the active system blur under
-            // Part::Panels: see-through DWM kinds use per-pixel Canvas, WinRust's own blurs stay opaque and paint_own).
-            let _part = i18n::glass::scope(i18n::glass::Part::Panels);
-            let blur_only = start81::blur_only_bg();
-            let want_pp = start81::backdrop_glass();
-            if want_pp != i18n::glass::is_per_pixel(hw) {
-                GPU.set(None); // release opaque DXGI swapchain before switching to per-pixel DWM glass
-            }
-            if want_pp != i18n::glass::is_per_pixel(hw) {
-                i18n::glass::per_pixel(hw, want_pp);
-                if !want_pp {
-                    SetLayeredWindowAttributes(hw, 0, 255, LWA_ALPHA);
-                }
-            }
-            if !want_pp {
-                normal_fullscreen(hw);
-            }
-            if blur_only && want_pp {
-                i18n::glass::apply(hw, card());
-            } else {
-                i18n::glass::solid(hw);
-            }
-            if blur_only && i18n::glass::effective() == i18n::glass::Glass::Live {
-                let mut wr: RECT = zeroed();
-                GetWindowRect(hw, &mut wr);
-                i18n::glass::live_pin(hw, wr);
-            }
-            InvalidateRect(hw, null(), 0);
-        }
-        if crate::opt(crate::Opt::TileStart) != 0 && open_sig() != OPEN_SIG.with(|c| c.load(Relaxed)) {
-            close_now(); // model or glass changed in Settings: next open uses it cleanly
+            apply_win81_backdrop(hw);
         }
         return 0;
     }
@@ -1147,6 +1186,23 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
     0
 }
 
+fn allow_partial_dc(
+    cache_ready: bool,
+    has_canvas: bool,
+    is_start: bool,
+    first_frame_pending: bool,
+    has_gpu: bool,
+    is_win81: bool,
+    valid_rc: bool,
+) -> bool {
+    cache_ready
+        && !has_canvas
+        && is_start
+        && !first_frame_pending
+        && !has_gpu
+        && { let _ = is_win81; valid_rc }
+}
+
 unsafe fn paint(hw: HWND, k: Kind) {
     let fly_paint_t0 = std::time::Instant::now();
     let _profile = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Fly)).flatten();
@@ -1197,7 +1253,19 @@ unsafe fn paint(hw: HWND, k: Kind) {
             }
         },
     };
-    let partial_dc = cache_ready && !has_gpu() && canvas.is_none() && k == Kind::Start && ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top;
+    let prad = panel_rad(k); // winrust-rt: the Start models have their own corners
+    let use_bg_cache = !(k == Kind::Start && start::fullscreen());
+    let bg_cache_key = use_bg_cache.then(|| bg_key(hw, cr, prad));
+    let bg_hit = !use_bg_cache || bg_cache_key.is_some_and(|key| BG.with_borrow(|b| b.as_ref().is_some_and(|b| b.0 == key)));
+    let partial_dc = allow_partial_dc(
+        cache_ready && bg_hit,
+        canvas.is_some(),
+        k == Kind::Start,
+        GPU_FIRST_FRAME_PENDING.get(),
+        has_gpu(),
+        start::model() == i18n::style::StartMenu::Win81,
+        ps.rcPaint.right > ps.rcPaint.left && ps.rcPaint.bottom > ps.rcPaint.top,
+    );
     if k == Kind::Start && start::fullscreen() && !partial_dc {
         SelectClipRgn(wdc, null_mut()); // BeginPaint may carry the partial request even though this pass paints the first full frame
     }
@@ -1213,11 +1281,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
     // Shared GDI+ graphics for Start's tiles/rings of this pass; dropped before RestoreDC and present below.
     // Kept to Kind::Start so other panels' SelectClipRgn glass setup never interacts with a live GpGraphics.
     let paint_g = if k == Kind::Start { Some(unsafe { host_begin_paint_g(dc) }) } else { None };
-    let prad = panel_rad(k); // winrust-rt: the Start models have their own corners
     // winrust-rt: the background layer, copied from the last paint while nothing it depends on changed. The full-screen
     // Start screen has none: the 8.1 model draws (and keeps) its own background over the whole screen.
-    if !(k == Kind::Start && start::fullscreen()) {
-        let key = bg_key(hw, cr, prad);
+    if let Some(key) = bg_cache_key {
         let kept = BG.with_borrow(|b| b.as_ref().filter(|b| b.0 == key).map(|b| b.1));
         if let Some(src) = kept {
             BitBlt(dc, 0, 0, cr.right, cr.bottom, src, 0, 0, SRCCOPY);
@@ -1274,7 +1340,6 @@ unsafe fn paint(hw: HWND, k: Kind) {
             GPU_FRAME_PRESENTED.set(false);
             start::set_per_pixel_tiles(canvas.is_some());
             start::paint(dc, cr, &fonts);
-            start::set_per_pixel_tiles(false);
             SelectObject(dc, f_txt); // a model's extra font may be selected: put a base font back before Fonts drops it
         }
         _ => {}
@@ -1286,29 +1351,38 @@ unsafe fn paint(hw: HWND, k: Kind) {
     }
     let present = (k == Kind::Start).then(|| start_profile::span(start_profile::Phase::Present)).flatten();
     let mut gpu_presented = false;
+    let mut need_full_gdi_repaint = false;
     match canvas.as_mut() {
         Some(c) => {
-            let tiles = start::take_glass_tiles();
-            i18n::glass::diag_note(&format!("start paint model={:?} fullscreen={} pp=true glass_eff={:?} panel_a={} tiles={} tint_lvl={}", start::model(), start::fullscreen(), i18n::glass::effective(), i18n::glass::panel_glass_alpha(), tiles.len(), i18n::style::bar_opacity()));
-            c.matte_with_tiles(i18n::glass::panel_glass_alpha(), &tiles, start::glass_tile_rad());
-            let fade = if hw == GHOST.get().0 { GFADE.get() } else if hw == FH.get() { PFADE.get() } else { 255 };
-            c.fade(fade);
-            let result = if k == Kind::Start {
-                let _span = start_profile::span(start_profile::Phase::GpuPresent);
-                with_gpu(|p| p.present(c.premultiplied_bytes(), cr.right as u32, cr.bottom as u32))
-            } else { None };
-            match result {
-                Some(std::result::Result::Ok(())) => {
-                    // The accent backdrop remains on the HWND, underneath the composition visual.
-                    PatBlt(wdc, 0, 0, cr.right, cr.bottom, BLACKNESS);
-                    gpu_presented = true;
+            if k == Kind::Start && GPU_FRAME_PRESENTED.take() {
+                start::set_per_pixel_tiles(false);
+                // Stage 2/3 scene already cleared to straight DWM tint and presented on DirectComposition.
+                PatBlt(wdc, 0, 0, cr.right, cr.bottom, BLACKNESS);
+                gpu_presented = true;
+            } else {
+                let tiles = start::take_glass_tiles();
+                start::set_per_pixel_tiles(false);
+                i18n::glass::diag_note(&format!("start paint model={:?} fullscreen={} pp=true glass_eff={:?} panel_a={} tiles={} tint_lvl={}", start::model(), start::fullscreen(), i18n::glass::effective(), i18n::glass::panel_glass_alpha(), tiles.len(), i18n::style::bar_opacity()));
+                c.matte_with_tiles(i18n::glass::panel_glass_alpha(), &tiles, start::glass_tile_rad());
+                let fade = if hw == GHOST.get().0 { GFADE.get() } else if hw == FH.get() { PFADE.get() } else { 255 };
+                c.fade(fade);
+                let result = if k == Kind::Start {
+                    let _span = start_profile::span(start_profile::Phase::GpuPresent);
+                    with_gpu(|p| p.present(c.premultiplied_bytes(), cr.right as u32, cr.bottom as u32))
+                } else { None };
+                match result {
+                    Some(std::result::Result::Ok(())) => {
+                        // The accent backdrop remains on the HWND, underneath the composition visual.
+                        PatBlt(wdc, 0, 0, cr.right, cr.bottom, BLACKNESS);
+                        gpu_presented = true;
+                    }
+                    Some(Err(e)) => {
+                        start::open_trace(&format!("gpu-alpha-present-error {e} fallback=gdi"));
+                        GPU.set(None);
+                        i18n::glass::present(wdc, c, 255);
+                    }
+                    None => i18n::glass::present(wdc, c, 255),
                 }
-                Some(Err(e)) => {
-                    start::open_trace(&format!("gpu-alpha-present-error {e} fallback=gdi"));
-                    GPU.set(None);
-                    i18n::glass::present(wdc, c, 255);
-                }
-                None => i18n::glass::present(wdc, c, 255),
             }
         }
         None => {
@@ -1337,6 +1411,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
                         Some(std::result::Result::Err(e)) => {
                             start::open_trace(&format!("gpu-present-error {e} fallback=gdi"));
                             GPU.set(None); // retry initialization on the next open, not on every scrolling frame
+                            if partial_dc {
+                                need_full_gdi_repaint = true;
+                            }
                         }
                         None => {}
                     }
@@ -1378,6 +1455,9 @@ unsafe fn paint(hw: HWND, k: Kind) {
         stop_frame(hw);
     }
     EndPaint(hw, &ps);
+    if need_full_gdi_repaint {
+        InvalidateRect(hw, null(), 0);
+    }
 }
 
 pub(crate) unsafe fn open_start_window() {
@@ -1524,13 +1604,30 @@ pub(crate) unsafe fn open_start_window() {
         }
         SetTimer(hw, 1, 1000, None);
         if !fullscreen_start {
-            SetTimer(hw, 3, 16, None);
+            SetTimer(hw, 3, anim_interval_ms(hw), None);
         }
         if k == Kind::Start {
             crate::charms::lift_open_panes_above_start();
         }
         crate::wheelrouter::refresh();
     }
+}
+
+pub(super) unsafe fn anim_interval_ms(hw: HWND) -> u32 {
+    let mon = MonitorFromWindow(hw, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFOEXW = zeroed();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut dm: DEVMODEW = zeroed();
+    dm.dmSize = size_of::<DEVMODEW>() as u16;
+    if !mon.is_null()
+        && GetMonitorInfoW(mon, (&mut mi as *mut MONITORINFOEXW).cast()) != 0
+        && EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+        && dm.dmDisplayFrequency >= 30
+        && dm.dmDisplayFrequency <= 1000
+    {
+        return (1000 / dm.dmDisplayFrequency).clamp(10, 16);
+    }
+    16
 }
 
 /// Starts the fade-out of the open flyout (it stays as a ghost window until the fade ends).
@@ -1570,7 +1667,7 @@ pub fn close() {
         KillTimer(h, 1);
         stop_frame(h);
         KillTimer(h, 9); // winrust-rt: a keyboard that was still being looked at
-        SetTimer(h, 3, 15, None);
+        SetTimer(h, 3, anim_interval_ms(h), None);
     }
 }
 

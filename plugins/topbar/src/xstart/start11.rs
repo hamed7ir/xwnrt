@@ -52,16 +52,17 @@ fn push_clipped(v: &mut Vec<(RECT, Act)>, rc: RECT, area: RECT, a: Act) {
     }
 }
 
-/// Clips drawing to `area` until the returned region is passed to `unclip`.
-unsafe fn clip(dc: HDC, area: RECT) -> HRGN {
-    let rg = CreateRectRgn(area.left, area.top, area.right, area.bottom);
-    SelectClipRgn(dc, rg);
-    rg
+/// Clips drawing to `area` (intersecting with any active dirty-rect clip) until `unclip`.
+unsafe fn clip(dc: HDC, area: RECT) -> i32 {
+    let saved = SaveDC(dc);
+    IntersectClipRect(dc, area.left, area.top, area.right, area.bottom);
+    saved
 }
 
-unsafe fn unclip(dc: HDC, rg: HRGN) {
-    SelectClipRgn(dc, null_mut());
-    DeleteObject(rg as _);
+unsafe fn unclip(dc: HDC, saved: i32) {
+    if saved != 0 {
+        RestoreDC(dc, saved);
+    }
 }
 
 /// A small text button with a chevron ("All apps ›", "‹ Back").
@@ -353,7 +354,7 @@ pub(super) unsafe fn folder_menu(hw: HWND, fi: usize, x: i32, y: i32) -> bool {
     KillTimer(hw, 3);
     let picked = popup(hw, m, At::Point(pt.x, pt.y));
     SetTimer(hw, 1, 1000, None);
-    SetTimer(hw, 3, 16, None);
+    SetTimer(hw, 3, super::host::anim_interval_ms(hw), None);
     match picked {
         Pick::Item(1) => {
             open_folder(fi);
@@ -429,7 +430,450 @@ pub(super) unsafe fn folder_caption(dc: HDC, cx: &Ctx, f: &Fonts, rc: RECT, fi: 
 }
 
 
+fn gpu_hash_act(a: Option<Act>) -> u64 {
+    match a {
+        None => 0,
+        Some(Act::AllApps) => 1,
+        Some(Act::Back) => 2,
+        Some(Act::SearchField) => 3,
+        Some(Act::Keyboard) => 4,
+        Some(Act::User) => 5,
+        Some(Act::PowerMenu) => 6,
+        Some(Act::Recent(i)) => 100 + i as u64,
+        Some(Act::Item(l, i)) => 1000 + (l as u64) * 100_000 + i as u64,
+        Some(Act::Model(m)) => 2000 + m as u64,
+        _ => 9999,
+    }
+}
+
+unsafe fn try_gpu_paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act)>, Vec<Act>, usize)> {
+    use super::gpu::panel::{render_panel, PanelScene, PanelSprite, PanelViewport};
+    use super::gpu::tiles::{hash_bytes, hash_words};
+
+    let alpha_glass = super::host::alpha_gpu_steady();
+    let opaque_gpu = super::host::has_opaque_gpu();
+    if (!opaque_gpu && !alpha_glass)
+        || cx.power
+        || cx.user
+        || lifted().is_some()
+        || OPEN_FOLDER.get().is_some()
+    {
+        return None;
+    }
+
+    let (w, h) = (cx.w, cx.h);
+    let mut v: Vec<(RECT, Act)> = Vec::new();
+    let mut focus: Vec<Act> = Vec::new();
+    let mut cols = 1;
+
+    let sb = RECT { left: sc(M), top: sc(M), right: w - sc(M), bottom: sc(M + 40) };
+    let kb_r = RECT { left: sb.right - sc(40), top: sb.top + sc(4), right: sb.right - sc(4), bottom: sb.bottom - sc(4) };
+    v.push((sb, Act::SearchField));
+    v.push((kb_r, Act::Keyboard));
+
+    let foot_top = h - sc(FOOT);
+    let top = sc(M + 40 + 20);
+    let body = RECT { left: sc(M - 8), top: top + sc(32), right: w - sc(M - 8), bottom: foot_top - sc(8) };
+
+    enum Item11 {
+        ResultRow(usize, bool), // (app_idx, is_focused)
+        Letter(char),
+        AllRow(usize),
+        PinApp(usize),
+        PinFolder(usize),
+    }
+
+    let mut items: Vec<Item11> = Vec::new();
+    let mut sprites: Vec<PanelSprite> = Vec::new();
+    let vp_clip: RECT;
+    let mut folders_keep: Vec<Folder> = Vec::new();
+    let mut pin_path_lower: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let mut recommended: Vec<(Act, String, Vec<u16>, bool)> = Vec::new();
+    let mut back_chip: Option<RECT> = None;
+    let mut all_chip: Option<RECT> = None;
+    let hover_col = pal().text;
+    let hover_rad = if style().square() { 0.0 } else { sc(6) as f32 * 0.5 };
+
+    if !d.query.is_empty() {
+        vp_clip = body;
+        let scroll = scroll_area(0, body, false);
+        for (i, &k) in d.results.iter().enumerate() {
+            let y = body.top + sc(ROW + 4) * i as i32 - scroll;
+            let rc = RECT { left: body.left, top: y, right: body.right, bottom: y + sc(ROW) };
+            let a = Act::Item(LIST_RESULTS, i);
+            keep_in_view(cx, focus.len(), rc, 0);
+            if let Some(app) = d.apps.get(k).filter(|_| rc.bottom > body.top && rc.top < body.bottom) {
+                let is_foc = i == cx.focus;
+                let idx = items.len();
+                items.push(Item11::ResultRow(k, is_foc));
+                let has_ic = !icon(&app.1, sc(24)).is_null();
+                let key = hash_words(&[
+                    111, k as u64, is_foc as u64, has_ic as u64,
+                    hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
+                    (rc.right - rc.left) as u64, (rc.bottom - rc.top) as u64,
+                    pal().text as u64, pal().dim as u64,
+                ]);
+                sprites.push(PanelSprite {
+                    key, idx, x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top,
+                    hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                    hover_color: hover_col, hover_rad,
+                    focus_ring: focus_shown() && cx.focus == focus.len(),
+                    opaque: false,
+                });
+                push_clipped(&mut v, rc, body, a);
+            }
+            focus.push(a);
+        }
+        scroll_content(0, d.results.len() as i32 * sc(ROW + 4));
+    } else if cx.view == View::AllApps {
+        vp_clip = body;
+        let bw = chip_w(dc, f, t_back());
+        let back = RECT { left: w - sc(M) - bw, top: top - sc(2), right: w - sc(M), bottom: top + sc(26) };
+        back_chip = Some(back);
+        v.push((back, Act::Back));
+        let scroll = scroll_area(0, body, false);
+        let mut y = body.top - scroll;
+        let mut last = '\0';
+        for (i, app) in d.apps.iter().enumerate() {
+            let l = letter_of(&app.0);
+            if l != last {
+                last = l;
+                if y + sc(HEAD) > body.top && y < body.bottom {
+                    let idx = items.len();
+                    items.push(Item11::Letter(l));
+                    let key = hash_words(&[112, l as u64, (body.right - body.left) as u64, sc(HEAD) as u64, pal().accent as u64]);
+                    sprites.push(PanelSprite {
+                        key, idx, x: body.left, y, w: body.right - body.left, h: sc(HEAD),
+                        hover_alpha: 0.0, hover_color: hover_col, hover_rad: 0.0, focus_ring: false, opaque: false,
+                    });
+                }
+                y += sc(HEAD);
+            }
+            let rc = RECT { left: body.left, top: y, right: body.right, bottom: y + sc(ROW) };
+            let a = Act::Item(LIST_ALL, i);
+            keep_in_view(cx, focus.len(), rc, 0);
+            if rc.bottom > body.top && rc.top < body.bottom {
+                let idx = items.len();
+                items.push(Item11::AllRow(i));
+                let has_ic = !icon(&app.1, sc(24)).is_null();
+                let key = hash_words(&[
+                    113, i as u64, has_ic as u64,
+                    hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
+                    (rc.right - rc.left) as u64, (rc.bottom - rc.top) as u64,
+                    pal().text as u64,
+                ]);
+                sprites.push(PanelSprite {
+                    key, idx, x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top,
+                    hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                    hover_color: hover_col, hover_rad,
+                    focus_ring: focus_shown() && cx.focus == focus.len(),
+                    opaque: false,
+                });
+                push_clipped(&mut v, rc, body, a);
+            }
+            focus.push(a);
+            y += sc(ROW);
+        }
+        scroll_content(0, y + scroll - body.top);
+    } else {
+        folders_keep = FOLDERS.with_borrow(|f| f.clone());
+        let grid = RECT { left: sc(M), top: top + sc(34), right: w - sc(M), bottom: top + sc(34 + CELL_H * GRID_ROWS) };
+        vp_clip = grid;
+        cols = COLS;
+        let pin_idx: Vec<usize> = (0..d.pinned.len()).filter(|&k| d.pinned[k] != DESKTOP_PIN_IDX).collect();
+        for &k in &pin_idx {
+            if let Some(app) = d.item(LIST_PINNED, k) {
+                pin_path_lower.insert(k, Data::path_of(app).to_lowercase());
+            }
+        }
+        let aw = chip_w(dc, f, t_all());
+        let all = RECT { left: w - sc(M) - aw, top: top - sc(2), right: w - sc(M), bottom: top + sc(26) };
+        all_chip = Some(all);
+        v.push((all, Act::AllApps));
+        let slots = grid_slots(&pin_idx, &pin_idx.iter().map(|k| pin_path_lower.get(k).cloned().unwrap_or_default()).collect::<Vec<_>>(), &folders_keep);
+        let scroll = scroll_area(0, grid, false);
+        for (i, slot) in slots.iter().enumerate() {
+            let (c, r) = ((i % COLS) as i32, (i / COLS) as i32);
+            let x = grid.left + sc(CELL_W) * c;
+            let y = grid.top + sc(CELL_H) * r - scroll;
+            let rc = RECT { left: x + sc(2), top: y + sc(2), right: x + sc(CELL_W) - sc(2), bottom: y + sc(CELL_H) - sc(2) };
+            match *slot {
+                Slot::App(k) => {
+                    let a = Act::Item(LIST_PINNED, k);
+                    keep_in_view(cx, focus.len(), rc, 0);
+                    if rc.bottom > grid.top && rc.top < grid.bottom {
+                        if let Some(app) = d.item(LIST_PINNED, k) {
+                            let idx = items.len();
+                            items.push(Item11::PinApp(k));
+                            let has_ic = !icon(&app.1, sc(32)).is_null();
+                            let key = hash_words(&[
+                                114, k as u64, has_ic as u64,
+                                hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
+                                (rc.right - rc.left) as u64, (rc.bottom - rc.top) as u64,
+                                pal().text as u64,
+                            ]);
+                            sprites.push(PanelSprite {
+                                key, idx, x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top,
+                                hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                                hover_color: hover_col, hover_rad,
+                                focus_ring: focus_shown() && cx.focus == focus.len(),
+                                opaque: false,
+                            });
+                            push_clipped(&mut v, rc, grid, a);
+                        }
+                    }
+                    focus.push(a);
+                }
+                Slot::Folder(fi) => {
+                    let a = Act::Model(M11_FOLDER_OPEN + fi as u16);
+                    keep_in_view(cx, focus.len(), rc, 0);
+                    if rc.bottom > grid.top && rc.top < grid.bottom {
+                        let fd = &folders_keep[fi];
+                        let idx = items.len();
+                        items.push(Item11::PinFolder(fi));
+                        let mut fhash = hash_bytes(0, fd.title.as_bytes());
+                        for p in fd.paths.iter().take(9) {
+                            fhash = hash_bytes(fhash, p.as_bytes());
+                            if let Some((&mk, _)) = pin_path_lower.iter().find(|(_, lp)| *lp == p)
+                                && let Some(app) = d.item(LIST_PINNED, mk)
+                            {
+                                fhash = hash_words(&[fhash, (!icon(&app.1, sc(13)).is_null()) as u64]);
+                            }
+                        }
+                        let key = hash_words(&[
+                            115, fi as u64, fd.paths.len() as u64, fhash,
+                            (rc.right - rc.left) as u64, (rc.bottom - rc.top) as u64,
+                            pal().text as u64, pal().line as u64,
+                        ]);
+                        sprites.push(PanelSprite {
+                            key, idx, x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top,
+                            hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+                            hover_color: hover_col, hover_rad,
+                            focus_ring: focus_shown() && cx.focus == focus.len(),
+                            opaque: false,
+                        });
+                        push_clipped(&mut v, rc, grid, a);
+                    }
+                    focus.push(a);
+                }
+            }
+        }
+        let rows = slots.len().div_ceil(COLS) as i32;
+        scroll_content(0, rows * sc(CELL_H));
+
+        // Recommended hit rects (painted in static chrome)
+        let rt = grid.bottom + sc(16);
+        let area = RECT { left: sc(M - 8), top: rt + sc(32), right: w - sc(M - 8), bottom: foot_top - sc(8) };
+        if start_opt("most-used") {
+            for i in 0..d.used.len().min(3) {
+                if let Some(app) = d.item(LIST_USED, i) {
+                    recommended.push((Act::Item(LIST_USED, i), app.0.clone(), app.1.clone(), false));
+                }
+            }
+        }
+        if start_opt("recent-files") {
+            for (i, (name, path)) in d.recent.iter().take(3).enumerate() {
+                recommended.push((Act::Recent(i as u8), name.clone(), path.clone(), true));
+            }
+        }
+        let rec_focus_base = focus.len();
+        let colw = (area.right - area.left) / 2;
+        for (i, (a, _, _, _)) in recommended.iter().enumerate() {
+            let (c, r) = ((i % 2) as i32, (i / 2) as i32);
+            let rc = RECT { left: area.left + colw * c, top: area.top + sc(52) * r, right: area.left + colw * (c + 1) - sc(4), bottom: area.top + sc(52) * r + sc(48) };
+            if rc.bottom > area.bottom { break; }
+            v.push((rc, *a));
+            focus.push(*a);
+        }
+        let _ = rec_focus_base;
+    }
+
+    let user = RECT { left: sc(M + 16), top: foot_top + sc(12), right: sc(M + 16 + 220), bottom: h - sc(12) };
+    let pw = RECT { left: w - sc(M + 16 + 40), top: foot_top + sc(12), right: w - sc(M + 16), bottom: h - sc(12) };
+    v.push((user, Act::User));
+    v.push((pw, Act::PowerMenu));
+
+    let chrome_over = match cx.over {
+        Some(a @ (Act::SearchField | Act::Keyboard | Act::AllApps | Act::Back | Act::User | Act::PowerMenu | Act::Recent(_) | Act::Item(LIST_USED, _))) => Some(a),
+        _ => None,
+    };
+    let mut rec_hash = recommended.len() as u64;
+    for (_, name, path, is_rec) in &recommended {
+        rec_hash = hash_words(&[rec_hash, hash_bytes(0, name.as_bytes()), (!icon(path, sc(32)).is_null()) as u64, *is_rec as u64]);
+    }
+    let rec_focus_start = focus.len().saturating_sub(recommended.len());
+    let chrome_focus = if focus_shown() && cx.focus >= rec_focus_start { cx.focus as u64 } else { u64::MAX };
+    let no_pins = d.pinned.iter().all(|&k| k == DESKTOP_PIN_IDX);
+    let chrome_key = hash_words(&[
+        110, w as u64, h as u64, cx.view as u64, alpha_glass as u64,
+        hash_bytes(0, d.query.as_bytes()), hash_bytes(0, cx.note.as_bytes()), hash_bytes(0, user_name().as_bytes()),
+        gpu_hash_act(chrome_over), chrome_focus, super::host::panel_bg_key(),
+        d.results.is_empty() as u64, no_pins as u64, rec_hash,
+        pal().bg as u64, pal().text as u64, pal().accent as u64, pal().line as u64,
+    ]);
+
+    let scene = PanelScene {
+        screen_w: w,
+        screen_h: h,
+        chrome_key,
+        focus_color: pal().accent,
+        focus_stroke: sc(2) as f32,
+        viewports: vec![PanelViewport {
+            clip: (vp_clip.left, vp_clip.top, vp_clip.right, vp_clip.bottom),
+            sprites,
+            thumb: None,
+        }],
+    };
+
+    let clean_cx = Ctx { w: cx.w, h: cx.h, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
+    let res = super::host::with_gpu(|p| {
+        render_panel(
+            p,
+            &scene,
+            |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                if !alpha_glass {
+                    if !super::host::blit_panel_bg(sdc, sw, sh) {
+                        fill(sdc, RECT { left: 0, top: 0, right: sw, bottom: sh }, pal().bg, 0);
+                    }
+                }
+                SetBkMode(sdc, TRANSPARENT as i32);
+                let _ = search_box(sdc, cx, f, sb, d, t_search(), sc(20));
+                if !d.query.is_empty() {
+                    caption(sdc, f, RECT { left: sc(M), top, right: w - sc(M), bottom: top + sc(24) }, t_best());
+                    if d.results.is_empty() {
+                        SelectObject(sdc, f.txt);
+                        text(sdc, t!("Ничего не найдено", "No results", ja: "結果はありません", pt: "Nenhum resultado", zh: "没有结果"), RECT { left: body.left + sc(10), top: body.top, right: body.right, bottom: body.top + sc(ROW) }, pal().dim, DT_LEFT);
+                    }
+                } else if cx.view == View::AllApps {
+                    caption(sdc, f, RECT { left: sc(M), top, right: w - sc(M), bottom: top + sc(24) }, t_all());
+                    if let Some(back) = back_chip {
+                        chip(sdc, cx, f, back, Act::Back, t_back(), true);
+                    }
+                } else {
+                    caption(sdc, f, RECT { left: sc(M), top, right: w - sc(M), bottom: top + sc(24) }, t_pinned());
+                    if let Some(all) = all_chip {
+                        chip(sdc, cx, f, all, Act::AllApps, t_all(), false);
+                    }
+                    let grid = vp_clip;
+                    if d.pinned.iter().all(|&k| k == DESKTOP_PIN_IDX) {
+                        SelectObject(sdc, f.txt);
+                        text(sdc, t!("Закрепляйте приложения: правый щелчок по приложению → «Закрепить на начальном экране»", "Pin apps here: right-click an app → Pin to Start", ja: "アプリを右クリック → [スタートにピン留めする] でここに追加", pt: "Clique com o botão direito → Fixar no Iniciar", zh: "右键单击应用 → “固定到‘开始’屏幕”即可添加到这里"), RECT { left: grid.left + sc(8), top: grid.top, right: grid.right, bottom: grid.top + sc(40) }, pal().dim, DT_LEFT);
+                    }
+                    let rt = grid.bottom + sc(16);
+                    caption(sdc, f, RECT { left: sc(M), top: rt, right: w - sc(M), bottom: rt + sc(24) }, t_recommended());
+                    let area = RECT { left: sc(M - 8), top: rt + sc(32), right: w - sc(M - 8), bottom: foot_top - sc(8) };
+                    if recommended.is_empty() {
+                        SelectObject(sdc, f.txt);
+                        text(sdc, t!("Здесь появятся приложения, которые вы часто открываете, и недавние файлы", "Apps you open often and recent files show up here", ja: "よく開くアプリと最近使ったファイルがここに表示されます", pt: "Os aplicativos que você mais abre e os arquivos recentes aparecem aqui", zh: "常用应用和最近使用的文件会显示在这里"), RECT { left: area.left + sc(8), top: area.top, right: area.right, bottom: area.top + sc(40) }, pal().dim, DT_LEFT);
+                    }
+                    let colw = (area.right - area.left) / 2;
+                    for (i, (a, name, path, is_recent)) in recommended.iter().enumerate() {
+                        let (c, r) = ((i % 2) as i32, (i / 2) as i32);
+                        let rc = RECT { left: area.left + colw * c, top: area.top + sc(52) * r, right: area.left + colw * (c + 1) - sc(4), bottom: area.top + sc(52) * r + sc(48) };
+                        if rc.bottom > area.bottom { break; }
+                        hover(sdc, cx, *a, rc, pal().bg, sc(6));
+                        focus_ring(sdc, cx, rec_focus_start + i, rc, sc(6));
+                        let ipx = sc(32);
+                        icon_at(sdc, path, rc.left + sc(8), (rc.top + rc.bottom - ipx) / 2, ipx);
+                        SelectObject(sdc, f.txt);
+                        text(sdc, name, RECT { left: rc.left + sc(52), top: rc.top + sc(4), right: rc.right - sc(6), bottom: rc.top + sc(26) }, pal().text, DT_LEFT);
+                        SelectObject(sdc, f.small);
+                        text(sdc, if *is_recent { t!("Недавний файл", "Recent file", ja: "最近使ったファイル", pt: "Arquivo recente", zh: "最近使用的文件") } else { t_most_used() }, RECT { left: rc.left + sc(52), top: rc.top + sc(24), right: rc.right - sc(6), bottom: rc.bottom - sc(4) }, pal().dim, DT_LEFT);
+                    }
+                }
+                // Footer
+                fill(sdc, RECT { left: 0, top: foot_top, right: w, bottom: h }, mix(pal().bg, pal().text, 0.035), 0);
+                fill(sdc, RECT { left: 0, top: foot_top, right: w, bottom: foot_top + 1 }, pal().line, 0);
+                hover(sdc, cx, Act::User, user, mix(pal().bg, pal().text, 0.035), sc(6));
+                let ad = user.bottom - user.top - sc(8);
+                avatar(sdc, f, RECT { left: user.left + sc(6), top: user.top + sc(4), right: user.left + sc(6) + ad, bottom: user.top + sc(4) + ad });
+                SelectObject(sdc, f.txt);
+                text(sdc, &user_name(), RECT { left: user.left + sc(14) + ad, top: user.top, right: user.right - sc(6), bottom: user.bottom }, pal().text, DT_LEFT);
+                hover(sdc, cx, Act::PowerMenu, pw, mix(pal().bg, pal().text, 0.035), sc(6));
+                SelectObject(sdc, f.glyph);
+                text(sdc, "\u{E7E8}", pw, pal().text, DT_CENTER);
+                if !cx.note.is_empty() {
+                    SelectObject(sdc, f.small);
+                    text(sdc, &cx.note, RECT { left: user.right + sc(8), top: foot_top, right: pw.left - sc(8), bottom: h }, pal().dim, DT_CENTER);
+                }
+            },
+            |_vp, idx, sdc, sw, sh| {
+                let Some(it) = items.get(idx) else { return };
+                let _g = super::host::host_begin_paint_g(sdc);
+                SetBkMode(sdc, TRANSPARENT as i32);
+                let rc = RECT { left: 0, top: 0, right: sw, bottom: sh };
+                match *it {
+                    Item11::ResultRow(k, is_foc) => {
+                        if let Some(app) = d.apps.get(k) {
+                            let right = if is_foc { "Enter ↵" } else if Data::path_of(app).starts_with("shell:") { t!("Приложение", "App", ja: "アプリ", pt: "Aplicativo", zh: "应用") } else { "" };
+                            item_row(sdc, &clean_cx, f, Act::Item(LIST_RESULTS, 0), None, rc, app, right, sc(24));
+                        }
+                    }
+                    Item11::Letter(l) => {
+                        SelectObject(sdc, f.semi);
+                        text(sdc, &l.to_string(), RECT { left: sc(12), ..rc }, pal().accent, DT_LEFT);
+                    }
+                    Item11::AllRow(i) => {
+                        if let Some(app) = d.apps.get(i) {
+                            item_row(sdc, &clean_cx, f, Act::Item(LIST_ALL, 0), None, rc, app, "", sc(24));
+                        }
+                    }
+                    Item11::PinApp(k) => {
+                        if let Some(app) = d.item(LIST_PINNED, k) {
+                            let ipx = sc(32);
+                            icon_at(sdc, &app.1, (sw - ipx) / 2, sc(12), ipx);
+                            SelectObject(sdc, f.small);
+                            text(sdc, &app.0, RECT { left: sc(4), top: sc(50), right: sw - sc(4), bottom: sh - sc(6) }, pal().text, DT_CENTER);
+                        }
+                    }
+                    Item11::PinFolder(fi) => {
+                        if let Some(fd) = folders_keep.get(fi) {
+                            stroke_a(sdc, rc, pal().line, 160, sc(8), 1.0);
+                            let mut member_ks: Vec<usize> = Vec::new();
+                            for p in &fd.paths {
+                                if let Some((&k, _)) = pin_path_lower.iter().find(|(_, lp)| *lp == p) {
+                                    member_ks.push(k);
+                                }
+                            }
+                            let pitch = sc(15);
+                            let ipx = sc(13);
+                            let grid_w = 3 * pitch;
+                            let gx0 = (sw - grid_w) / 2 + (pitch - ipx) / 2;
+                            let gy0 = sc(8);
+                            for (m, mk) in member_ks.iter().take(9).enumerate() {
+                                if let Some(app) = d.item(LIST_PINNED, *mk) {
+                                    icon_at(sdc, &app.1, gx0 + (m % 3) as i32 * pitch, gy0 + (m / 3) as i32 * pitch, ipx);
+                                }
+                            }
+                            SelectObject(sdc, f.small);
+                            let ft = if fd.title.is_empty() { t_folder() } else { fd.title.as_str() };
+                            text(sdc, ft, RECT { left: sc(4), top: sc(54), right: sw - sc(4), bottom: sh - sc(4) }, pal().text, DT_CENTER | DT_END_ELLIPSIS);
+                        }
+                    }
+                }
+            },
+        )
+    });
+
+    match res {
+        Some(Ok(())) => {
+            super::host::mark_gpu_frame_presented();
+            Some((v, focus, cols))
+        }
+        Some(Err(e)) => {
+            open_trace(&format!("gpu-start11-error {e} fallback=gdi"));
+            super::host::drop_gpu_presenter();
+            None
+        }
+        None => None,
+    }
+}
+
 pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT, Act)>, Vec<Act>, usize) {
+    if let Some(r) = try_gpu_paint(dc, cx, d, f) {
+        return r;
+    }
     let (w, h) = (cx.w, cx.h);
     let mut v: Vec<(RECT, Act)> = Vec::new();
     let mut focus: Vec<Act> = Vec::new();

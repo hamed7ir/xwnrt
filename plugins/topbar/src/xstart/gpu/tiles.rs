@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, DeleteDC, DeleteObject, GdiFlush, SelectObject, HBITMAP, HDC, HGDIOBJ, PatBlt, BLACKNESS, WHITENESS,
+    CreateCompatibleDC, DeleteDC, DeleteObject, GdiFlush, RestoreDC, SaveDC, SelectObject, HBITMAP, HDC, HGDIOBJ, PatBlt, BLACKNESS, WHITENESS,
 };
 
 fn opaque_bitmap_props() -> D2D1_BITMAP_PROPERTIES1 {
@@ -31,51 +31,21 @@ fn opaque_bitmap_props() -> D2D1_BITMAP_PROPERTIES1 {
     }
 }
 
-/// Reusable UI-thread scratch DC + top-down BGRA DIB for cache-miss rasterization.
-pub(super) struct ScratchDib {
+/// Reusable UI-thread scratch DC + top-down BGRA DIB pool for cache-miss rasterization.
+/// Keeps up to `SCRATCH_SLOTS` size-keyed DIBs so alternating between bg, head, foot, rows and
+/// tiles within a single frame never recreates GDI DIBs, plus a reusable overlay alpha buffer.
+const SCRATCH_SLOTS: usize = 6;
+
+struct ScratchSlot {
     dc: HDC,
     bmp: HBITMAP,
     old: HGDIOBJ,
     bits: *mut u8,
     size: (i32, i32),
+    stamp: u64,
 }
 
-impl ScratchDib {
-    pub(super) fn new() -> Self {
-        Self { dc: null_mut(), bmp: null_mut(), old: null_mut(), bits: null_mut(), size: (0, 0) }
-    }
-
-    pub(super) fn ensure(&mut self, w: i32, h: i32) -> Option<(HDC, *const u8, usize)> {
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        if self.size != (w, h) || self.dc.is_null() || self.bmp.is_null() || self.bits.is_null() {
-            self.free();
-            unsafe {
-                let dc = CreateCompatibleDC(null_mut());
-                if dc.is_null() {
-                    return None;
-                }
-                let (bmp, bits) = crate::mac::dib(dc, w, h);
-                if bmp.is_null() || bits.is_null() {
-                    if !bmp.is_null() {
-                        DeleteObject(bmp as _);
-                    }
-                    DeleteDC(dc);
-                    return None;
-                }
-                let old = SelectObject(dc, bmp as _);
-                self.dc = dc;
-                self.bmp = bmp;
-                self.old = old;
-                self.bits = bits as *mut u8;
-                self.size = (w, h);
-            }
-        }
-        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
-        Some((self.dc, self.bits as *const u8, len))
-    }
-
+impl ScratchSlot {
     fn free(&mut self) {
         unsafe {
             if !self.dc.is_null() {
@@ -93,6 +63,63 @@ impl ScratchDib {
         self.old = null_mut();
         self.bits = null_mut();
         self.size = (0, 0);
+    }
+}
+
+pub(super) struct ScratchDib {
+    slots: Vec<ScratchSlot>,
+    tick: u64,
+    black_buf: Vec<u8>,
+}
+
+impl ScratchDib {
+    pub(super) fn new() -> Self {
+        Self { slots: Vec::with_capacity(SCRATCH_SLOTS), tick: 0, black_buf: Vec::new() }
+    }
+
+    pub(super) fn ensure(&mut self, w: i32, h: i32) -> Option<(HDC, *const u8, usize)> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let len = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+        self.tick = self.tick.wrapping_add(1);
+        let stamp = self.tick;
+        if let Some(slot) = self.slots.iter_mut().find(|s| s.size == (w, h) && !s.dc.is_null() && !s.bmp.is_null() && !s.bits.is_null()) {
+            slot.stamp = stamp;
+            return Some((slot.dc, slot.bits as *const u8, len));
+        }
+        let (dc, bmp, old, bits) = unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            let (bmp, bits) = crate::mac::dib(dc, w, h);
+            if bmp.is_null() || bits.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp as _);
+                }
+                DeleteDC(dc);
+                return None;
+            }
+            let old = SelectObject(dc, bmp as _);
+            (dc, bmp, old, bits as *mut u8)
+        };
+        if self.slots.len() >= SCRATCH_SLOTS {
+            if let Some((victim, _)) = self.slots.iter().enumerate().min_by_key(|(_, s)| s.stamp) {
+                self.slots[victim].free();
+                self.slots.swap_remove(victim);
+            }
+        }
+        self.slots.push(ScratchSlot { dc, bmp, old, bits, size: (w, h), stamp });
+        Some((dc, bits as *const u8, len))
+    }
+
+    fn free(&mut self) {
+        for slot in &mut self.slots {
+            slot.free();
+        }
+        self.slots.clear();
+        self.black_buf.clear();
     }
 }
 
@@ -174,30 +201,34 @@ impl BitmapCache {
             .ensure(w as i32, h as i32)
             .ok_or_else(|| super::missing_object("scratch-dib"))?;
         let mut props = opaque_bitmap_props();
-        let pixels;
+        // Save/restore DC state so HFONTs selected by rasterizers are never left stuck in pooled ScratchSlot DCs.
+        let saved = unsafe { SaveDC(dc) };
         let ptr = if let Some(draw) = overlay {
             // GDI text and icons do not consistently populate alpha. Recover coverage
-            // from their RGB output over black and white before uploading the overlay.
+            // from their RGB output over black and white using the pooled buffer.
             let (w, h) = (w as i32, h as i32);
             unsafe { PatBlt(dc, 0, 0, w, h, BLACKNESS) };
             draw(dc, w, h);
             unsafe { GdiFlush() };
-            let mut black = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
+            scratch.black_buf.clear();
+            scratch.black_buf.extend_from_slice(unsafe { std::slice::from_raw_parts(ptr, len) });
             unsafe { PatBlt(dc, 0, 0, w, h, WHITENESS) };
             draw(dc, w, h);
             unsafe { GdiFlush() };
             let white = unsafe { std::slice::from_raw_parts(ptr, len) };
-            for (fg, bg) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+            for (fg, bg) in scratch.black_buf.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
                 recover_alpha(fg, bg);
             }
-            pixels = black;
             props.pixelFormat.alphaMode = D2D1_ALPHA_MODE_PREMULTIPLIED;
-            pixels.as_ptr()
+            scratch.black_buf.as_ptr()
         } else {
             paint(dc, w as i32, h as i32);
             unsafe { GdiFlush() };
             ptr
         };
+        if saved != 0 {
+            unsafe { RestoreDC(dc, saved) };
+        }
         let pitch = super::pitch_bytes(w).ok_or_else(|| super::missing_object("cache-pitch"))?;
         let bmp = unsafe {
             d2.CreateBitmap(
@@ -207,7 +238,12 @@ impl BitmapCache {
                 &props as *const D2D1_BITMAP_PROPERTIES1,
             )
         }
-        .map_err(|e| super::failure("d2d-cache-bitmap", e.code()))?;
+        .map_err(|e| {
+            if super::device::is_device_lost_hr(e.code()) {
+                super::device::drop_shared();
+            }
+            super::failure("d2d-cache-bitmap", e.code())
+        })?;
         if self.map.len() >= self.max_entries {
             if let Some(victim) = oldest_key(&self.map) {
                 self.map.remove(&victim);

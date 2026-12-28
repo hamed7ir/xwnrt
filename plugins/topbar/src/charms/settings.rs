@@ -223,6 +223,23 @@ pub(crate) fn quick_action_kind(q: QuickItem) -> QuickActionKind {
     }
 }
 
+/// WinRust Settings page URI opened when right-clicking a quick-grid button in the Settings charm pane.
+pub(crate) fn quick_settings_uri(q: QuickItem) -> Option<&'static str> {
+    match q {
+        QuickItem::Wifi => Some("ms-settings:network-wifi"),
+        QuickItem::Bluetooth => Some("ms-settings:bluetooth"),
+        QuickItem::Airplane => Some("ms-settings:network-airplanemode"),
+        QuickItem::Volume => Some("ms-settings:sound"),
+        QuickItem::Screen => Some("ms-settings:display"),
+        QuickItem::NightLight => Some("ms-settings:nightlight"),
+        QuickItem::Power | QuickItem::EnergySaver => Some("ms-settings:batterysaver"),
+        QuickItem::Hotspot => Some("ms-settings:network-mobilehotspot"),
+        QuickItem::Project => Some("ms-settings:project"),
+        QuickItem::Keyboard => Some("ms-settings:shortcuts"),
+        QuickItem::Notifications | QuickItem::Accessibility | QuickItem::LiveCaptions => None,
+    }
+}
+
 /// Index into the topbar Quick 9-tile set (`fly::run_quick_tile`) for shared-action kinds; None for native Settings actions.
 pub(crate) fn topbar_tile_for(kind: QuickActionKind) -> Option<u8> {
     match kind {
@@ -371,6 +388,27 @@ pub(crate) fn quick_labels(ssid: &str, vol_pct: i32) -> [String; 6] {
         lbl("Power", t!("Питание", "Power", ja: "電源", pt: "Alimentação", zh: "电源")).to_string(),
         lbl("Keyboard", t!("Клавиатура", "Keyboard", ja: "キーボード", pt: "Teclado", zh: "键盘")).to_string(),
     ]
+}
+
+/// Returns `Some(true)` / `Some(false)` for toggleable quick-grid buttons so the pane can show a clear ON/OFF state,
+/// or `None` for stateless action buttons (Volume, Screen, Power, Keyboard, Project, Captions).
+pub(crate) fn quick_is_on(q: QuickItem, wifi_on: bool) -> Option<bool> {
+    match q {
+        QuickItem::Wifi => Some(wifi_on),
+        QuickItem::Bluetooth => crate::quick::bluetooth(),
+        QuickItem::Airplane => crate::quick::airplane(),
+        QuickItem::EnergySaver => Some(crate::quick::energy_saver()),
+        QuickItem::NightLight => crate::quick::night_light(),
+        QuickItem::Hotspot => crate::quick::hotspot(),
+        QuickItem::Accessibility => Some(crate::quick::accessibility_on()),
+        QuickItem::Volume
+        | QuickItem::Screen
+        | QuickItem::Notifications
+        | QuickItem::Power
+        | QuickItem::Keyboard
+        | QuickItem::Project
+        | QuickItem::LiveCaptions => None,
+    }
 }
 
 /// Short label under a grid icon for any of the 14 pool items (same labels as the default 6 for default items).
@@ -611,6 +649,7 @@ struct NetDetail {
     has_profile: bool,
     auto_connect: bool,
     pass: String,
+    show_pass: bool,
     note: String,
 }
 
@@ -644,6 +683,7 @@ enum Hit {
     NetRow(usize),
     NetAuto,
     NetPass,
+    NetPassEye,
     NetConn,
     NetDisc,
     NetForget,
@@ -1095,7 +1135,9 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
                 body.push((rc(mx, by(t), right, by(b)), Hit::NetAuto));
             }
             if let Some((t, b)) = plan.inline_pass {
-                body.push((rc(mx, by(t), right, by(b)), Hit::NetPass));
+                let eye_w = l(36).min((right - mx) / 3);
+                body.push((rc(mx, by(t), right - eye_w, by(b)), Hit::NetPass));
+                body.push((rc(right - eye_w, by(t), right, by(b)), Hit::NetPassEye));
             }
             if let Some((t, b)) = plan.inline_conn {
                 body.push((rc(mx, by(t), mx + half, by(b)), Hit::NetConn));
@@ -1341,7 +1383,10 @@ unsafe fn thumb_strip(dc: HDC, side: i32, pg: PatGeom, tiles: &[SlotTile], bg: u
         match tiles.get(i) {
             Some(SlotTile::Wallpaper) => start81::paint_wallpaper_swatch(mdc, area, 0x002A_2A2A),
             Some(SlotTile::BlurOnly) => start81::paint_blur_swatch(mdc, area, bg, acc),
-            Some(SlotTile::Pattern(pat)) => start81::paint_swatch_pair(mdc, area, *pat, bg, acc),
+            Some(SlotTile::Pattern(pat)) => {
+                let (sbg, sacc) = start81::art_default_colors(*pat).unwrap_or((bg, acc));
+                start81::paint_swatch_pair(mdc, area, *pat, sbg, sacc);
+            }
             Some(SlotTile::Preview(pv)) => {
                 let (sbg, sacc) = if (20_000..=22_200).contains(pv) {
                     start81::default_colors_for_preview(*pv).unwrap_or((bg, acc))
@@ -1493,19 +1538,31 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
         gicons::fill_alpha(g, rc(mx, div_y, div_right, div_y + l(1).max(1)), WHITE, 85);
         let (ssid, net_lit) = QUICK_STATUS.with_borrow(|q| (q.0.clone(), gicons::wifi_lit_bars(q.1)));
         let vol_pct = QUICK_STATUS.with_borrow(|q| q.2);
+        let wifi_on = crate::fly::charm_wifi_on();
+        let acc_col = style::pal().accent;
         for &(r, hit) in items.iter() {
             if let Hit::Quick(qi) = hit {
-                if hot == hit {
-                    gicons::fill_alpha(g, r, WHITE, 22);
+                let state = quick_is_on(qi, wifi_on);
+                let pad_r = rc(r.left + l(4), r.top + l(2), r.right - l(4), r.bottom - l(2));
+                match state {
+                    Some(true) => {
+                        gicons::fill_alpha(g, pad_r, acc_col, if hot == hit { 195 } else { 155 });
+                    }
+                    Some(false) | None => {
+                        if hot == hit {
+                            gicons::fill_alpha(g, pad_r, WHITE, 24);
+                        }
+                    }
                 }
                 let ib = l(27);
                 let ix = (r.left + r.right - ib) / 2;
                 let icon_rc = rc(ix, r.top + l(5), ix + ib, r.top + l(5) + ib);
-                let icon_ink = WHITE; // quick-grid icons all white like Wi-Fi / Volume / Screen
+                let icon_ink = if state == Some(false) { MUTED_TEXT } else { WHITE };
+                let lbl_ink = if state == Some(false) { MUTED_TEXT } else { WHITE };
                 let param = if matches!(qi, QuickItem::Wifi) { net_lit } else { 0 };
                 gicons::draw(g, quick_kind(qi), icon_rc, icon_ink, param, scale);
                 let qlbl = quick_label(qi, &ssid, vol_pct);
-                draw::text(dc, &qlbl, rc(r.left + l(1), r.top + l(35), r.right - l(1), r.bottom - l(1)), WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
+                draw::text(dc, &qlbl, rc(r.left + l(1), r.top + l(35), r.right - l(1), r.bottom - l(1)), lbl_ink, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
             }
         }
         if let Some(er) = find_item(items, Hit::QuickEdit) {
@@ -1661,14 +1718,25 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                 }
                 Hit::NetPass => {
                     let focused = NET_PASS_FOCUS.get();
-                    gicons::fill_alpha(g, r, WHITE, 30);
-                    gicons::stroke_alpha(g, r, p.accent, if focused { 255 } else { 120 }, scale.max(1.0));
-                    let dots = detail.as_ref().map(|d| "\u{2022}".repeat(d.pass.chars().count())).unwrap_or_default();
-                    if dots.is_empty() {
-                        draw::text(dc, lbl("Password", t!("Пароль", "Password", ja: "パスワード", pt: "Palavra-passe", zh: "密码")), rc(r.left + l(12), r.top, r.right - l(12), r.bottom), MUTED_TEXT, fonts.body, DT_LEFT);
+                    let full_r = find_item(items, Hit::NetPassEye).map(|er| rc(r.left, r.top, er.right, r.bottom)).unwrap_or(r);
+                    gicons::fill_alpha(g, full_r, WHITE, 30);
+                    gicons::stroke_alpha(g, full_r, p.accent, if focused { 255 } else { 120 }, scale.max(1.0));
+                    let shown = detail.as_ref().map(|d| if d.show_pass { d.pass.clone() } else { "\u{2022}".repeat(d.pass.chars().count()) }).unwrap_or_default();
+                    if shown.is_empty() {
+                        draw::text(dc, lbl("Password", t!("Пароль", "Password", ja: "パスワード", pt: "Palavra-passe", zh: "密码")), rc(r.left + l(12), r.top, r.right - l(6), r.bottom), MUTED_TEXT, fonts.body, DT_LEFT);
                     } else {
-                        draw::text(dc, &dots, rc(r.left + l(12), r.top, r.right - l(12), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                        draw::text(dc, &shown, rc(r.left + l(12), r.top, r.right - l(6), r.bottom), WHITE, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     }
+                }
+                Hit::NetPassEye => {
+                    let revealed = detail.as_ref().is_some_and(|d| d.show_pass);
+                    if hot == Hit::NetPassEye || revealed {
+                        gicons::fill_alpha(g, rc(r.left + l(2), r.top + l(2), r.right - l(2), r.bottom - l(2)), if revealed { p.accent } else { WHITE }, if revealed { 90 } else { 36 });
+                    }
+                    // Segoe MDL2 RevealPasswordMedium (\u{E7B3}) / Hide (\u{ED1A})
+                    let glyph = if revealed { "\u{ED1A}" } else { "\u{E7B3}" };
+                    let color = if revealed || hot == Hit::NetPassEye { WHITE } else { MUTED_TEXT };
+                    draw::text(dc, glyph, r, color, small_glyph_font(dc, scale), DT_CENTER);
                 }
                 Hit::NetConn | Hit::NetDisc | Hit::NetForget => {
                     let (cap, fill_a) = match hit {
@@ -2157,7 +2225,11 @@ unsafe fn net_pass_focus_set(h: HWND, on: bool) {
         SetWindowPos(h, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
         SetForegroundWindow(h);
         let _ = SetFocus(h);
-        winrust_common::touch::field_focus();
+        // Only invoke the touch keyboard on actual touch taps (or if the user explicitly enabled all-fields mode);
+        // never pop up the touch keyboard when clicking with a mouse on a PC with a hardware keyboard.
+        if touch_input() || winrust_common::touch::all_fields() {
+            winrust_common::touch::field_focus();
+        }
     } else {
         let was_focus = GetFocus() == h;
         SetWindowLongPtrW(h, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize);
@@ -2248,6 +2320,7 @@ pub unsafe fn open_root() {
     load_tiles_flags_from_disk();
     load_quick_slots_from_disk();
     refresh_model_from_person(View::Settings);
+    crate::quick::refresh();
     crate::status::read_volume();
     let vp = crate::status::cached_volume();
     QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
@@ -2657,6 +2730,7 @@ unsafe fn switch_view_in_pane(h: HWND, view: View) {
     if view == View::Settings {
         SetTimer(h, T_QUICK, 2000, None);
         KillTimer(h, T_NOTE);
+        crate::quick::refresh();
         crate::status::read_volume();
         QUICK_STATUS.with_borrow_mut(|q| q.2 = crate::status::cached_volume());
     } else if view == View::Networks {
@@ -2879,7 +2953,7 @@ unsafe fn activate(h: HWND, hit: Hit) {
                 } else {
                     NET_DETAIL.with_borrow_mut(|d| {
                         *d = Some(NetDetail {
-                            ssid: ssid.clone(), connected, secure, has_profile: false, auto_connect: true, pass: String::new(),
+                            ssid: ssid.clone(), connected, secure, has_profile: false, auto_connect: true, pass: String::new(), show_pass: false,
                             note: t!("Проверка…", "Checking…", ja: "確認中…", pt: "A verificar…", zh: "正在检查…").to_string(),
                         });
                     });
@@ -2904,6 +2978,10 @@ unsafe fn activate(h: HWND, hit: Hit) {
         Hit::NetPass => {
             NET_PASS_FOCUS.set(true);
             net_pass_focus_set(h, true);
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::NetPassEye => {
+            NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.show_pass = !d.show_pass; });
             InvalidateRect(h, null(), 0);
         }
         Hit::NetConn => {
@@ -3073,6 +3151,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             if let Some((ssid, c)) = detail_conn {
                 NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut().filter(|d| d.ssid == ssid) {
                     d.connected = c;
+                    if c {
+                        d.has_profile = true;
+                        d.pass.clear();
+                        d.show_pass = false;
+                        d.note.clear();
+                    }
                 });
             } else if !wifi_on {
                 NET_DETAIL.with_borrow_mut(|d| if let Some(d) = d.as_mut() { d.connected = false; });
@@ -3091,7 +3175,13 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 d.secure = info.secure;
                 d.has_profile = info.has_profile;
                 d.auto_connect = info.auto_connect;
-                d.note = info.note;
+                if info.connected {
+                    d.pass.clear();
+                    d.show_pass = false;
+                    d.note.clear();
+                } else {
+                    d.note = info.note;
+                }
                 true
             });
             if applied {
@@ -3184,6 +3274,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
         WM_TIMER if wp == T_QUICK => {
             let view = with(|s| if s.open { Some(s.model.view) } else { None });
             if view == Some(View::Settings) {
+                crate::quick::refresh();
                 crate::status::read_volume();
                 let vp = crate::status::cached_volume();
                 QUICK_STATUS.with_borrow_mut(|q| q.2 = vp);
@@ -3309,6 +3400,16 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     }
                 } else if hit_now(x, y) == d.hit {
                     activate(h, d.hit);
+                }
+            }
+            0
+        }
+        WM_RBUTTONUP => {
+            if let Hit::Quick(q) = hit_now(x, y) {
+                if let Some(uri) = quick_settings_uri(q) {
+                    qcards::close();
+                    super::try_open_uri(uri);
+                    close();
                 }
             }
             0
@@ -4068,7 +4169,7 @@ mod phase4_tests {
             let nm = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut ni);
             assert_eq!(hit_at(&ni, &nm, w / 2, nm.body_top + (34.0 * scale).round() as i32), Hit::WifiToggle);
             NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
-                ssid: "Net 1".to_string(), connected: false, secure: true, has_profile: false, auto_connect: true, pass: String::new(), note: String::new(),
+                ssid: "Net 1".to_string(), connected: false, secure: true, has_profile: false, auto_connect: true, pass: String::new(), show_pass: false, note: String::new(),
             }));
             let mut di = Vec::new();
             let _ = geometry(scale, w, h, View::Networks, Ctx::Start, 5, 0, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut di);
@@ -4273,11 +4374,11 @@ mod phase4_tests {
             let pane_tiles = render_pane(View::Tiles, Ctx::Start, TilesFlags::DEFAULT, Hit::TileToggle(1));
             let pane_networks = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
             NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
-                ssid: "Pang O-Guy 2.4".to_string(), connected: true, secure: true, has_profile: true, auto_connect: true, pass: String::new(), note: String::new(),
+                ssid: "Pang O-Guy 2.4".to_string(), connected: true, secure: true, has_profile: true, auto_connect: true, pass: String::new(), show_pass: false, note: String::new(),
             }));
             let pane_net_detail = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
             NET_DETAIL.with_borrow_mut(|d| *d = Some(NetDetail {
-                ssid: "Bordbar".to_string(), connected: false, secure: true, has_profile: false, auto_connect: false, pass: "hunter2".to_string(), note: String::new(),
+                ssid: "Bordbar".to_string(), connected: false, secure: true, has_profile: false, auto_connect: false, pass: "hunter2".to_string(), show_pass: false, note: String::new(),
             }));
             let pane_net_connect = render_pane(View::Networks, Ctx::Start, TilesFlags::DEFAULT, Hit::None);
             NET_DETAIL.with_borrow_mut(|d| *d = None);

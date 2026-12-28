@@ -736,16 +736,33 @@ fn clear_custom() {
     }
 }
 
+fn clear_apps_bg() {
+    let old = APPS_BG.replace((0, 0, 0, 0, 0));
+    if old.4 > 0 {
+        unsafe { DeleteObject(old.4 as _) };
+    }
+    APPS_KEY.set((u32::MAX, u32::MAX, false, false));
+}
+
 fn update_personalization(update: impl FnOnce(&mut i18n::style::Start81Personalization)) {
-    let mut p = PERSON.get();
+    let prev = PERSON.get();
+    let mut p = prev;
     update(&mut p);
     PERSON.set(p);
     i18n::style::set_start81_personalization(p);
     clear_custom();
     clear_resource_bitmaps();
+    clear_apps_bg();
+    super::gpu::scene::clear_caches();
     BG_KEY.set(None);
     drop_see_composed();
     BUSY.set(true);
+    if p.accent != prev.accent {
+        crate::winaccent::apply_accent_partners(p.accent, true);
+    } else if p.background != prev.background {
+        crate::winaccent::sync_topbar_theme_colors(p.accent, p.background);
+    }
+    super::host::sync_win81_backdrop();
 }
 
 // ---- Phase 2 bridge for the Settings / Personalize charm pane (glass flyout over Start; Start stays open) ----
@@ -863,21 +880,26 @@ pub(crate) fn reload_person_from_store() -> bool {
     PERSON.set(stored);
     clear_custom();
     clear_resource_bitmaps();
+    clear_apps_bg();
+    super::gpu::scene::clear_caches();
     BG_KEY.set(None);
     drop_see_composed();
     super::invalidate_starts();
     true
 }
 
-/// Commits a Personalize change from the pane: updates Start at once, persists once, and broadcasts `style::msg()`.
+/// Commits a Personalize change from the pane: updates Start at once, persists once, and syncs the open host surface.
 pub(crate) fn commit_person_from_pane(next: i18n::style::Start81Personalization) {
     PERSON.set(next);
     i18n::style::set_start81_personalization(next);
     clear_custom();
     clear_resource_bitmaps();
+    clear_apps_bg();
+    super::gpu::scene::clear_caches();
     BG_KEY.set(None);
     drop_see_composed();
     BUSY.set(true);
+    super::host::sync_win81_backdrop();
     super::invalidate_starts();
 }
 
@@ -891,6 +913,8 @@ pub(crate) fn preview_person_color_live(accent: bool, color: u32) {
     }
     PERSON.set(p);
     clear_resource_bitmaps();
+    clear_apps_bg();
+    super::gpu::scene::clear_caches();
     BG_KEY.set(None);
     drop_see_composed();
     super::invalidate_starts();
@@ -1278,7 +1302,7 @@ pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
     KillTimer(hw, 3);
     let picked = popup(hw, m, At::Point(pt.x, pt.y));
     SetTimer(hw, 1, 1000, None);
-    SetTimer(hw, 3, 16, None);
+    SetTimer(hw, 3, super::host::anim_interval_ms(hw), None);
     match picked {
         Pick::Item(4) => desktop_hide(true),
         Pick::Item(id) if (10..=13).contains(&id) => super::start::resize_tile("desktop", TILE_SIZES[(id - 10) as usize]),
@@ -2256,6 +2280,7 @@ unsafe fn draw_image_cover_dib(img: *mut GpImage, w: i32, h: i32) -> Option<(isi
         let (sx, sy, sw, sh) = cover_crop(iw as i32, ih as i32, w, h);
         ok = GdipDrawImageRectRectI(graphics, img, 0, 0, w, h, sx, sy, sw, sh, UnitPixel, null_mut(), 0, null_mut()) == 0;
         GdipDeleteGraphics(graphics);
+        GdiFlush();
     }
     SelectObject(dc, old);
     DeleteDC(dc);
@@ -2760,6 +2785,18 @@ fn drop_see_composed() {
 
 /// The background, drawn once into a cached screen-sized bitmap (the blurred wallpaper or the see-through desktop capture
 /// under a veil) and copied each paint; a solid fill when the tiles are not glass or there is no picture wallpaper.
+unsafe fn cached_background_key() -> u64 {
+    let now = now_ms();
+    match BG_KEY.get() {
+        Some((at, key)) if now.saturating_sub(at) < 1000 => key,
+        _ => {
+            let key = background_key();
+            BG_KEY.set(Some((now, key)));
+            key
+        }
+    }
+}
+
 unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
     if backdrop_glass() {
         return; // per-pixel glass window: host already filled the snapshot base; DWM blur shows through matte
@@ -3049,11 +3086,9 @@ struct BarGeom {
     cust_cell: RECT,
 }
 
-/// Pure app bar layout (Shots 1/32: left command circles diameter ~54 px at pitch ~140 px physical, right white Customize).
-fn appbar_layout(w: i32, h: i32, scale: f32, n_left: usize) -> BarGeom {
+fn appbar_layout_with_bh(w: i32, top: i32, bh: i32, scale: f32, n_left: usize) -> BarGeom {
     let l = |v: i32| rl(v, scale);
-    let bh = appbar_height(h, scale);
-    let bar = RECT { left: 0, top: h - bh, right: w, bottom: h };
+    let bar = RECT { left: 0, top, right: w, bottom: top + bh };
     let d = l(36);
     let pitch = l(90);
     let left0 = l(28);
@@ -3073,6 +3108,12 @@ fn appbar_layout(w: i32, h: i32, scale: f32, n_left: usize) -> BarGeom {
     let cust_label = RECT { left: ccx - l(48), top: cust_circle.bottom + l(2), right: ccx + l(48), bottom: bar.bottom - l(2) };
     let cust_cell = RECT { left: ccx - l(54), top: bar.top, right: w, bottom: bar.bottom };
     BarGeom { bar, circles, labels, cells, cust_circle, cust_label, cust_cell }
+}
+
+/// Pure app bar layout (Shots 1/32: left command circles diameter ~54 px at pitch ~140 px physical, right white Customize).
+fn appbar_layout(w: i32, h: i32, scale: f32, n_left: usize) -> BarGeom {
+    let bh = appbar_height(h, scale);
+    appbar_layout_with_bh(w, h - bh, bh, scale, n_left)
 }
 
 /// Accent pastel for Apps group headings and `by name ˅` (Shot 1 headings are ~halfway from accent to white).
@@ -3521,14 +3562,22 @@ mod kit85_bg_cache_tests {
 unsafe fn apps_bg_bitmap(dc: HDC, cx: &Ctx, bgc: u32) -> isize {
     let p = PERSON.get();
     let blur = win81_blur_on();
-    let art = !p.desktop && imported_id(p.pattern).is_some();
-    let veil = apps_veil_alpha(art, blur);
+    // Both imported DLL patterns and built-in/custom patterns (pattern != 0) use the lighter veil so the
+    // selected 8.1 style shows through in All Apps instead of reading as a flat opaque dark colour.
+    let art = !p.desktop && p.pattern != 0;
+    let veil = if p.blur_only { 96 } else { apps_veil_alpha(art, blur) };
     let acc = accent();
     let dark = apps_bg_color(acc);
     let full = RECT { left: 0, top: 0, right: cx.w, bottom: cx.h };
     let cur = APPS_BG.get();
     let akey = (p.pattern as u32, DLL_GEN.get(), blur, p.desktop);
-    let key_differs = (cur.0, cur.1, cur.2, cur.3) != (cx.w, cx.h, acc, bgc) || APPS_KEY.get() != akey;
+    thread_local! {
+        static APPS_BG_EXTRA: Cell<(bool, u64, u32)> = const { Cell::new((false, 0, 0)) };
+    }
+    let extra = (p.blur_only, cached_background_key(), if p.blur_only { i18n::glass::live_gen() } else { 0 });
+    let key_differs = (cur.0, cur.1, cur.2, cur.3) != (cx.w, cx.h, acc, bgc)
+        || APPS_KEY.get() != akey
+        || APPS_BG_EXTRA.get() != extra;
     if cur.4 <= 0 || key_differs {
         let tmp_dc = CreateCompatibleDC(dc);
         let bmp = if cx.w > 0 && cx.h > 0 { CreateCompatibleBitmap(dc, cx.w, cx.h) } else { std::ptr::null_mut() };
@@ -3548,6 +3597,7 @@ unsafe fn apps_bg_bitmap(dc: HDC, cx: &Ctx, bgc: u32) -> isize {
         if next_h > 0 {
             APPS_BG.set((cx.w, cx.h, acc, bgc, next_h));
             APPS_KEY.set(akey);
+            APPS_BG_EXTRA.set(extra);
             if cur.4 > 0 && cur.4 != next_h {
                 DeleteObject(cur.4 as _);
             }
@@ -3572,8 +3622,11 @@ unsafe fn paint_apps_bg_rect(dc: HDC, cx: &Ctx, bgc: u32, dst: RECT, handle: isi
         }
     } else {
         let full = RECT { left: 0, top: 0, right: cx.w, bottom: cx.h };
+        let p = PERSON.get();
+        let art = !p.desktop && p.pattern != 0;
+        let veil = if p.blur_only { 96 } else { apps_veil_alpha(art, win81_blur_on()) };
         background(dc, cx, bgc);
-        fill_a(dc, full, apps_bg_color(accent()), apps_veil_alpha(!PERSON.get().desktop && imported_id(PERSON.get().pattern).is_some(), win81_blur_on()), 0);
+        fill_a(dc, full, apps_bg_color(accent()), veil, 0);
     }
 }
 
@@ -4529,12 +4582,17 @@ unsafe fn paint_appbar_overlay(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, v: &mut
         paint_group_bar_overlay(dc, cx, f, scale, v, focus, mode);
         return;
     }
-    let (w, h) = (cx.w, cx.h);
+    let bh = appbar_height(cx.h, scale);
+    paint_appbar_overlay_at(dc, cx, f, scale, cx.h - bh, bh, v, focus);
+}
+
+unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top: i32, bh: i32, v: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>) {
+    let w = cx.w;
     let acc = accent();
     let blur = win81_blur_on();
     let input = bar_input_now(SEL_APPS.get());
     let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
-    let g = appbar_layout(w, h, scale, cmds.len());
+    let g = appbar_layout_with_bh(w, top, bh, scale, cmds.len());
     if blur {
         fill_a(dc, g.bar, acc, appbar_fill_alpha(true), 0); // accent-dominant glass over the blurred wallpaper already drawn
     } else {
@@ -4701,8 +4759,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let foot_top = h - sc(FOOT);
     let scale = sc(100) as f32 / 100.0;
     let bar_open = appbar_open();
-    let gpu_eligible = super::host::has_opaque_gpu()
-        && !bar_open
+    let gpu_bar_ok = !bar_open || (!CUSTOMIZE_MODE.get() && !SIZE_MENU_OPEN.get());
+    let gpu_eligible = (super::host::has_opaque_gpu() || super::host::alpha_gpu_steady())
+        && gpu_bar_ok
         && !personalizing()
         && !item_launching()
         && !alphabet_open()
@@ -5312,13 +5371,18 @@ fn gpu_hash_act(a: Option<Act>) -> u64 {
     }
 }
 
-unsafe fn paint_gpu_foot(dc: HDC, cx: &Ctx, f: &Fonts, cw: i32, ch: i32, bgc: u32, lm: i32, rm: i32, scale: f32, apps_view: bool, searching: bool) {
+unsafe fn paint_gpu_foot(dc: HDC, cx: &Ctx, f: &Fonts, cw: i32, ch: i32, bgc: u32, lm: i32, rm: i32, scale: f32, apps_view: bool, searching: bool, foot_focused: bool) {
     let _g = super::host::host_begin_paint_g(dc);
     let dim = mix(WHITE, bgc, 0.32);
+    let foot_cx = Ctx {
+        w: cx.w, h: cx.h, view: cx.view,
+        focus: if foot_focused { 0 } else { usize::MAX },
+        power: cx.power, user: cx.user, over: cx.over, confirm: cx.confirm, note: String::new(),
+    };
     let mut dummy_v = Vec::new();
     let mut dummy_f = Vec::new();
     let note_left = if !searching {
-        paint_footer_arrow(dc, cx, lm, ch, scale, apps_view, &mut dummy_v, &mut dummy_f);
+        paint_footer_arrow(dc, &foot_cx, lm, ch, scale, apps_view, &mut dummy_v, &mut dummy_f);
         lm + sc(44)
     } else {
         lm
@@ -5362,7 +5426,6 @@ unsafe fn try_gpu_apps(
     let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
     let hit_clip = if voff != 0 { area } else { screen_rc };
     let ipx = sc(26);
-    let bg_h = if backdrop_glass() { 0 } else { apps_bg_bitmap(dc, cx, bgc) };
     let rc_of = |col: i32, row: i32| {
         let x = lm + col * colw - scroll + slide;
         RECT { left: x, top: top + row * rowh + voff, right: x + colw - sc(12), bottom: top + (row + 1) * rowh + voff - sc(2) }
@@ -5459,14 +5522,52 @@ unsafe fn try_gpu_apps(
         v.push((srect, Act::Model(M_SORT_MENU)));
         sort_rect = Some(srect);
     }
-    if !searching {
+    let bar_open = appbar_open();
+    let ab_h = if bar_open { appbar_height(h, scale) } else { 0 };
+    let effective_foot_top = if bar_open { h - ab_h } else { foot_top };
+    let mut ab_cmd_hash = 0u64;
+    let mut ab_over_code = 0u64;
+    let mut ab_focus_idx = usize::MAX;
+    if bar_open {
+        let input = bar_input_now(SEL_APPS.get());
+        let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
+        let g = appbar_layout(w, h, scale, cmds.len());
+        v.push((g.bar, Act::Model(M_AB_BG)));
+        let base_focus = focus.len();
+        for (i, cmd) in cmds.iter().enumerate() {
+            let code = bar_cmd_code(*cmd);
+            ab_cmd_hash = ab_cmd_hash.wrapping_mul(31).wrapping_add(code as u64);
+            let act = Act::Model(code);
+            if cx.over == Some(act) { ab_over_code = code as u64; }
+            if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
+            focus.push(act);
+            v.push((g.cells[i], act));
+        }
+        let cust_act = Act::Model(M_AB_CUSTOMIZE);
+        if cx.over == Some(cust_act) { ab_over_code = M_AB_CUSTOMIZE as u64; }
+        if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
+        focus.push(cust_act);
+        v.push((g.cust_cell, cust_act));
+    } else if !searching {
         let a = if apps_view { Act::Back } else { Act::AllApps };
         v.push((footer_arrow_touch_rect(lm, h, scale), a));
         focus.push(a);
     }
 
-    let ak = APPS_KEY.get();
-    let bg_key = hash_words(&[1, w as u64, h as u64, bgc as u64, accent() as u64, ak.0 as u64, ak.1 as u64, ak.2 as u64, ak.3 as u64, pattern_gen() as u64]);
+    let p_now = PERSON.get();
+    let ak = (p_now.pattern as u32, DLL_GEN.get(), win81_blur_on(), p_now.desktop);
+    let live = if p_now.blur_only { i18n::glass::live_gen() as u64 } else { 0 };
+    let bg_key = hash_words(&[
+        1, w as u64, h as u64, bgc as u64, accent() as u64,
+        ak.0 as u64, ak.1 as u64, ak.2 as u64, ak.3 as u64,
+        p_now.background as u64, p_now.blur_only as u64,
+        cached_background_key(), live, pattern_gen() as u64,
+    ]);
+    let head_over = match cx.over {
+        Some(a @ (Act::SearchField | Act::Model(M_SORT_MENU))) => Some(a),
+        _ => None,
+    };
+    let head_focus = focus.get(cx.focus).is_some_and(|a| matches!(a, Act::SearchField | Act::Model(M_SORT_MENU)));
     let head_key = hash_words(&[
         2,
         w as u64,
@@ -5474,32 +5575,43 @@ unsafe fn try_gpu_apps(
         searching as u64,
         SORT.get() as u64,
         hash_bytes(0, d.query.as_bytes()),
-        cx.focus as u64,
-        gpu_hash_act(cx.over),
+        head_focus as u64,
+        if head_focus { cx.focus as u64 } else { 0 },
+        gpu_hash_act(head_over),
         d.results.len() as u64,
         accent() as u64,
         bgc as u64,
     ]);
-    let foot_key = hash_words(&[
-        3,
-        w as u64,
-        h as u64,
-        apps_view as u64,
-        searching as u64,
-        hash_bytes(0, cx.note.as_bytes()),
-        cx.focus as u64,
-        gpu_hash_act(cx.over),
-        bgc as u64,
-    ]);
+    let foot_over = match cx.over {
+        Some(a @ (Act::Back | Act::AllApps)) => Some(a),
+        _ => None,
+    };
+    let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::Back | Act::AllApps));
+    let foot_focused = foot_focus && focus_shown();
+    let foot_key = if bar_open {
+        hash_words(&[4, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, accent() as u64, win81_blur_on() as u64])
+    } else {
+        hash_words(&[
+            3,
+            w as u64,
+            h as u64,
+            apps_view as u64,
+            searching as u64,
+            hash_bytes(0, cx.note.as_bytes()),
+            foot_focused as u64,
+            gpu_hash_act(foot_over),
+            bgc as u64,
+        ])
+    };
     let empty_hint = (d.apps.is_empty() && !searching || (searching && d.results.is_empty()))
         .then(|| (hash_words(&[12, w as u64, rowh as u64, bgc as u64]), lm, top, (w - rm - lm).max(1), rowh.max(1)));
 
     let scene = AppsScene {
         screen_w: w,
         screen_h: h,
-        body_clip: (area.left, area.top, area.right, foot_top - sc(2)),
+        body_clip: (area.left, area.top, area.right, effective_foot_top - sc(2)),
         head_h: sc(HEAD),
-        foot_top,
+        foot_top: effective_foot_top,
         bg_key,
         head_key,
         foot_key,
@@ -5516,7 +5628,7 @@ unsafe fn try_gpu_apps(
             p,
             &scene,
             |sdc, sw, sh| {
-                let _g = super::host::host_begin_paint_g(sdc);
+                let bg_h = if backdrop_glass() { 0 } else { apps_bg_bitmap(dc, cx, bgc) };
                 paint_apps_bg_rect(sdc, &clean_cx, bgc, RECT { left: 0, top: 0, right: sw, bottom: sh }, bg_h);
             },
             |idx, sdc, rw, rh| {
@@ -5577,7 +5689,17 @@ unsafe fn try_gpu_apps(
                     });
                 }
             },
-            |sdc, sw, sh| paint_gpu_foot(sdc, cx, f, sw, sh, apps_bg_color(accent()), lm, rm, scale, apps_view, searching),
+            |sdc, sw, sh| {
+                if bar_open {
+                    let _g = super::host::host_begin_paint_g(sdc);
+                    let bar_cx = Ctx { w: sw, h: sh, view: cx.view, focus: ab_focus_idx, power: false, user: false, over: cx.over, confirm: 0, note: String::new() };
+                    let mut dv = Vec::new();
+                    let mut df = Vec::new();
+                    paint_appbar_overlay_at(sdc, &bar_cx, f, scale, 0, sh, &mut dv, &mut df);
+                } else {
+                    paint_gpu_foot(sdc, cx, f, sw, sh, apps_bg_color(accent()), lm, rm, scale, apps_view, searching, foot_focused);
+                }
+            },
         )
     });
     match res {
@@ -5659,6 +5781,9 @@ unsafe fn try_gpu_home(
         });
     }
 
+    let alpha_glass = super::host::alpha_gpu_steady();
+    let bar_open = appbar_open();
+    let sel_keys = if bar_open { SEL_KEYS.with_borrow(|k| k.clone()) } else { Vec::new() };
     let desktop_lifted = lifted().is_some() && super::pin_index(super::start::DESKTOP_PIN_PATH) == lifted();
     let mut tiles = Vec::new();
     for (k, p) in lay.placed.iter().enumerate() {
@@ -5671,7 +5796,8 @@ unsafe fn try_gpu_home(
         }
         if p.list == LIST_DESKTOP {
             push_clipped(v, rc, hit_clip, Act::Desktop);
-            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64]);
+            let desk_selected = bar_open && sel_has(&sel_keys, DESKTOP_PIN_PATH);
+            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64, alpha_glass as u64]);
             tiles.push(SceneQuad {
                 key,
                 idx: k,
@@ -5683,7 +5809,7 @@ unsafe fn try_gpu_home(
                 opacity: 1.0,
                 placeholder: desktop_lifted,
                 focus_ring: cx.focus == k && focus_shown(),
-                selected: false,
+                selected: desk_selected,
                 hover_alpha: if cx.over == Some(Act::Desktop) && !desktop_lifted { 0.08 } else { 0.0 },
             });
             continue;
@@ -5692,6 +5818,7 @@ unsafe fn try_gpu_home(
         push_clipped(v, rc, hit_clip, p.a);
         let placeholder = lifted() == Some(p.i) && p.list == LIST_PINNED;
         let has_icon = !placeholder && !super::start::icon(&app.1, super::start::tile_icon_px(p.size)).is_null();
+        let tile_selected = bar_open && selection_key_of(d, p.a).is_some_and(|sk| sel_has(&sel_keys, &sk));
         let key = hash_words(&[
             22,
             p.list as u64,
@@ -5700,6 +5827,9 @@ unsafe fn try_gpu_home(
             p.w as u64,
             p.h as u64,
             has_icon as u64,
+            tile_glass() as u64,
+            tile_rad() as u64,
+            alpha_glass as u64,
             accent() as u64,
             bgc as u64,
         ]);
@@ -5714,7 +5844,7 @@ unsafe fn try_gpu_home(
             opacity: 1.0,
             placeholder,
             focus_ring: cx.focus == k && focus_shown(),
-            selected: false,
+            selected: tile_selected,
             hover_alpha: if cx.over == Some(p.a) && !placeholder { 0.08 } else { 0.0 },
         });
     }
@@ -5757,21 +5887,78 @@ unsafe fn try_gpu_home(
     v.push((hl.user, Act::User));
     focus.push(Act::Model(M_HDR_SEARCH));
     v.push((hl.magnifier, Act::Model(M_HDR_SEARCH)));
-    v.push((footer_arrow_touch_rect(lm, h, scale), Act::AllApps));
-    focus.push(Act::AllApps);
+    let ab_h = if bar_open { appbar_height(h, scale) } else { 0 };
+    let effective_foot_top = if bar_open { h - ab_h } else { foot_top };
+    let mut ab_cmd_hash = 0u64;
+    let mut ab_over_code = 0u64;
+    let mut ab_focus_idx = usize::MAX;
+    if bar_open {
+        let input = bar_input_now(SEL_APPS.get());
+        let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
+        let g = appbar_layout(w, h, scale, cmds.len());
+        v.push((g.bar, Act::Model(M_AB_BG)));
+        let base_focus = focus.len();
+        for (i, cmd) in cmds.iter().enumerate() {
+            let code = bar_cmd_code(*cmd);
+            ab_cmd_hash = ab_cmd_hash.wrapping_mul(31).wrapping_add(code as u64);
+            let act = Act::Model(code);
+            if cx.over == Some(act) { ab_over_code = code as u64; }
+            if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
+            focus.push(act);
+            v.push((g.cells[i], act));
+        }
+        let cust_act = Act::Model(M_AB_CUSTOMIZE);
+        if cx.over == Some(cust_act) { ab_over_code = M_AB_CUSTOMIZE as u64; }
+        if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
+        focus.push(cust_act);
+        v.push((g.cust_cell, cust_act));
+    } else {
+        v.push((footer_arrow_touch_rect(lm, h, scale), Act::AllApps));
+        focus.push(Act::AllApps);
+    }
 
-    let bg_key = hash_words(&[30, w as u64, h as u64, bgc as u64, accent() as u64, PERSON.get().pattern as u64, PERSON.get().desktop as u64, pattern_gen() as u64]);
-    let head_key = hash_words(&[31, w as u64, hash_bytes(0, name.as_bytes()), cx.focus as u64, gpu_hash_act(cx.over), accent() as u64, bgc as u64]);
-    let foot_key = hash_words(&[32, w as u64, h as u64, hash_bytes(0, cx.note.as_bytes()), cx.focus as u64, gpu_hash_act(cx.over), bgc as u64]);
+    let p_now = PERSON.get();
+    let live = if p_now.blur_only { i18n::glass::live_gen() as u64 } else { 0 };
+    let bg_key = hash_words(&[
+        30, w as u64, h as u64, bgc as u64, accent() as u64,
+        p_now.pattern as u64, p_now.background as u64,
+        p_now.desktop as u64, p_now.blur_only as u64,
+        cached_background_key(), live, pattern_gen() as u64,
+    ]);
+    let head_over = match cx.over {
+        Some(a @ (Act::User | Act::Model(M_HDR_SEARCH))) => Some(a),
+        _ => None,
+    };
+    let head_focus = focus.get(cx.focus).is_some_and(|a| matches!(a, Act::User | Act::Model(M_HDR_SEARCH)));
+    let head_key = hash_words(&[
+        31, w as u64, hash_bytes(0, name.as_bytes()),
+        head_focus as u64, if head_focus { cx.focus as u64 } else { 0 },
+        gpu_hash_act(head_over), accent() as u64, bgc as u64,
+    ]);
+    let foot_over = match cx.over {
+        Some(a @ Act::AllApps) => Some(a),
+        _ => None,
+    };
+    let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::AllApps));
+    let foot_focused = foot_focus && focus_shown();
+    let foot_key = if bar_open {
+        hash_words(&[33, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, accent() as u64, win81_blur_on() as u64])
+    } else {
+        hash_words(&[
+            32, w as u64, h as u64, hash_bytes(0, cx.note.as_bytes()),
+            foot_focused as u64,
+            gpu_hash_act(foot_over), bgc as u64,
+        ])
+    };
     let ph = cross_group_placeholder(lay, step, gap, ty, scroll, voff)
         .map(|r| (r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)));
 
     let scene = HomeScene {
         screen_w: w,
         screen_h: h,
-        body_clip: (area.left, area.top, area.right, foot_top - sc(2)),
+        body_clip: (area.left, area.top, area.right, effective_foot_top - sc(2)),
         head_h: sc(HEAD),
-        foot_top,
+        foot_top: effective_foot_top,
         bg_key,
         head_key,
         foot_key,
@@ -5789,7 +5976,6 @@ unsafe fn try_gpu_home(
             p,
             &scene,
             |sdc, sw, sh| {
-                let _g = super::host::host_begin_paint_g(sdc);
                 background(sdc, &Ctx { w: sw, h: sh, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() }, bgc);
             },
             |ci, sdc, cw, ch| {
@@ -5807,7 +5993,12 @@ unsafe fn try_gpu_home(
             |idx, sdc, tw, th| {
                 let _g = super::host::host_begin_paint_g(sdc);
                 let rc = RECT { left: 0, top: 0, right: tw, bottom: th };
-                fill(sdc, rc, bgc, 0);
+                if !alpha_glass {
+                    fill(sdc, rc, bgc, 0);
+                }
+                if alpha_glass {
+                    super::start::set_per_pixel_tiles(false);
+                }
                 if let Some(p) = lay.placed.get(idx) {
                     if p.list == LIST_DESKTOP {
                         desktop_tile(sdc, &clean_cx, f, rc);
@@ -5820,6 +6011,9 @@ unsafe fn try_gpu_home(
                     } else if let Some(app) = d.item(LIST_PINNED, lk) {
                         tile(sdc, &clean_cx, f, Act::Nop, None, rc, app, lsize);
                     }
+                }
+                if alpha_glass {
+                    super::start::set_per_pixel_tiles(true);
                 }
             },
             |sdc, sw, _| {
@@ -5836,7 +6030,17 @@ unsafe fn try_gpu_home(
                 rings_draw(sdc, &[hl.avatar_ring], WHITE, (1.4 * scale).max(1.2));
                 draw_magnifier_glyph(sdc, (hl.magnifier.left + hl.magnifier.right) / 2, (hl.magnifier.top + hl.magnifier.bottom) / 2, sc(10).max(6), WHITE, (2.4 * scale).max(1.6));
             },
-            |sdc, sw, sh| paint_gpu_foot(sdc, cx, f, sw, sh, bgc, lm, rm, scale, false, false),
+            |sdc, sw, sh| {
+                if bar_open {
+                    let _g = super::host::host_begin_paint_g(sdc);
+                    let bar_cx = Ctx { w: sw, h: sh, view: cx.view, focus: ab_focus_idx, power: false, user: false, over: cx.over, confirm: 0, note: String::new() };
+                    let mut dv = Vec::new();
+                    let mut df = Vec::new();
+                    paint_appbar_overlay_at(sdc, &bar_cx, f, scale, 0, sh, &mut dv, &mut df);
+                } else {
+                    paint_gpu_foot(sdc, cx, f, sw, sh, bgc, lm, rm, scale, false, false, foot_focused);
+                }
+            },
         )
     });
     match res {
@@ -6479,6 +6683,7 @@ pub(super) unsafe fn act(n: u16) -> bool {
         }
         M_HDR_SEARCH => {
             crate::charms::open_search_charm();
+            winrust_common::touch::field_focus();
         }
         M_AB_CUSTOMIZE => {
             toggle_customize_mode();

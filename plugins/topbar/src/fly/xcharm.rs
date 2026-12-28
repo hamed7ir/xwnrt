@@ -245,19 +245,26 @@ unsafe fn post_nets_to(notify: HWND) {
     post_nets_list(notify, list);
 }
 
-fn charm_net_spawn(notify: HWND, f: impl FnOnce() -> String + Send + 'static, ssid: String) {
+fn charm_net_spawn(notify: HWND, f: impl FnOnce() -> String + Send + 'static, ssid: String, poll_connect: bool) {
     if notify.is_null() || !winrust_common::wlan_api() {
         return;
     }
     let target = notify as usize;
     std::thread::spawn(move || unsafe {
         let note = f();
-        std::thread::sleep(std::time::Duration::from_millis(900));
-        let mut detail = read_net_detail_worker(&ssid);
-        detail.note = note;
         let hwnd = target as HWND;
-        post_net_detail(hwnd, detail);
-        post_nets_to(hwnd);
+        let attempts = if poll_connect { 6 } else { 1 };
+        for i in 0..attempts {
+            std::thread::sleep(std::time::Duration::from_millis(if i == 0 { 900 } else { 800 }));
+            let mut detail = read_net_detail_worker(&ssid);
+            detail.note = if detail.connected { String::new() } else { note.clone() };
+            let done = detail.connected;
+            post_net_detail(hwnd, detail);
+            post_nets_to(hwnd);
+            if done {
+                break;
+            }
+        }
     });
 }
 
@@ -308,14 +315,14 @@ unsafe fn do_charm_connect(ssid: &str, pass: &str, auto: bool) -> String {
 
 pub(crate) fn charm_net_connect(ssid: &str, pass: &str, auto: bool, notify: HWND) {
     let (s, p) = (ssid.to_string(), pass.to_string());
-    charm_net_spawn(notify, move || unsafe { do_charm_connect(&s, &p, auto) }, ssid.to_string());
+    charm_net_spawn(notify, move || unsafe { do_charm_connect(&s, &p, auto) }, ssid.to_string(), true);
 }
 
 pub(crate) fn charm_net_disconnect(ssid: &str, notify: HWND) {
     charm_net_spawn(notify, move || unsafe {
         for_each_wlan_local(|h, g| _ = WlanDisconnect(h, g, null()));
         t!("Отключено", "Disconnected", ja: "切断", pt: "Desligado", zh: "已断开").to_string()
-    }, ssid.to_string());
+    }, ssid.to_string(), false);
 }
 
 pub(crate) fn charm_net_forget(ssid: &str, notify: HWND) {
@@ -324,7 +331,7 @@ pub(crate) fn charm_net_forget(ssid: &str, notify: HWND) {
         let w = wide(&s);
         for_each_wlan_local(|h, g| _ = WlanDeleteProfile(h, g, w.as_ptr(), null()));
         t!("Сеть забыта", "Forgot network", ja: "ネットワークを削除しました", pt: "Rede esquecida", zh: "已忘记此网络").to_string()
-    }, ssid.to_string());
+    }, ssid.to_string(), false);
 }
 
 pub(crate) fn charm_net_set_auto(ssid: &str, auto: bool, notify: HWND) {
@@ -344,7 +351,7 @@ pub(crate) fn charm_net_set_auto(ssid: &str, auto: bool, notify: HWND) {
             }
         });
         String::new()
-    }, ssid.to_string());
+    }, ssid.to_string(), false);
 }
 
 pub(crate) fn charm_power_exec(choice: u8) {

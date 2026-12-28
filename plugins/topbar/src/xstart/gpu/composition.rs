@@ -45,24 +45,45 @@ impl Composition {
         };
         unsafe {
             let swap = core.factory.CreateSwapChainForComposition(&core.d3d, &desc, None::<&IDXGIOutput>)
-                .map_err(|e| super::failure("dcomp-create-swapchain", e.code()))?;
+                .map_err(|e| {
+                    if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                    super::failure("dcomp-create-swapchain", e.code())
+                })?;
             let mut raw = null_mut();
             let hr = create(dxgi.as_raw(), &IDCompositionDevice::IID, &mut raw);
-            if hr.is_err() { return Err(super::failure("dcomp-create-device", hr)); }
+            if hr.is_err() {
+                if super::device::is_device_lost_hr(hr) { super::device::drop_shared(); }
+                return Err(super::failure("dcomp-create-device", hr));
+            }
             if raw.is_null() { return Err(super::missing_object("dcomp-create-device")); }
             let device = IDCompositionDevice::from_raw(raw);
             let target = device.CreateTargetForHwnd(HWND(hwnd as _), true)
-                .map_err(|e| super::failure("dcomp-create-target", e.code()))?;
-            let visual = device.CreateVisual().map_err(|e| super::failure("dcomp-create-visual", e.code()))?;
-            visual.SetContent(&swap).map_err(|e| super::failure("dcomp-set-content", e.code()))?;
+                .map_err(|e| {
+                    if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                    super::failure("dcomp-create-target", e.code())
+                })?;
+            let visual = device.CreateVisual().map_err(|e| {
+                if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                super::failure("dcomp-create-visual", e.code())
+            })?;
+            visual.SetContent(&swap).map_err(|e| {
+                if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                super::failure("dcomp-set-content", e.code())
+            })?;
             Ok((swap, Self { device, target, _visual: visual }))
         }
     }
 
     pub(super) fn attach(&self) -> Result<(), String> {
         unsafe {
-            self.target.SetRoot(&self._visual).map_err(|e| super::failure("dcomp-set-root", e.code()))?;
-            self.device.Commit().map_err(|e| super::failure("dcomp-commit", e.code()))
+            self.target.SetRoot(&self._visual).map_err(|e| {
+                if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                super::failure("dcomp-set-root", e.code())
+            })?;
+            self.device.Commit().map_err(|e| {
+                if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+                super::failure("dcomp-commit", e.code())
+            })
         }
     }
 }

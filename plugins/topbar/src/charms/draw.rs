@@ -26,16 +26,35 @@ thread_local! {
     static SCALE: Cell<f32> = const { Cell::new(0.0) };
 }
 
-/// Logical pixels (96 dpi) to the screen's.
+unsafe fn monitor_dpi_scale(mon: HMONITOR) -> f32 {
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut dx, mut dy) = (0u32, 0u32);
+    if !mon.is_null() && GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy) == 0 && dx > 0 {
+        return (dx as f32 / 96.0).max(1.0);
+    }
+    let dc = GetDC(null_mut());
+    let s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
+    ReleaseDC(null_mut(), dc);
+    s.max(1.0)
+}
+
+/// Refreshes the charm scale from the effective DPI of the monitor under the pointer (handles Surface Book 2 mixed DPI).
+pub(crate) unsafe fn refresh_scale_for(mon: HMONITOR) -> f32 {
+    let s = monitor_dpi_scale(mon);
+    SCALE.set(s);
+    s
+}
+
+/// Logical pixels (96 dpi) to the active charm monitor's pixels.
 pub fn sc(v: i32) -> i32 {
     let mut s = SCALE.get();
     if s == 0.0 {
         unsafe {
-            let dc = GetDC(null_mut());
-            s = GetDeviceCaps(dc, LOGPIXELSX as i32) as f32 / 96.0;
-            ReleaseDC(null_mut(), dc);
+            let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+            GetCursorPos(&mut pt);
+            let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            s = monitor_dpi_scale(mon);
         }
-        s = s.max(1.0);
         SCALE.set(s);
     }
     (v as f32 * s).round() as i32
@@ -132,6 +151,7 @@ pub unsafe fn monitor() -> (RECT, RECT) {
     let mut pt = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
     let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST); // pane opens on the monitor the pointer (and its bar) is on
+    refresh_scale_for(mon);
     let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..std::mem::zeroed() };
     GetMonitorInfoW(mon, &mut mi);
     (mi.rcMonitor, mi.rcWork)

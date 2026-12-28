@@ -423,7 +423,7 @@ pub unsafe fn open() {
     stop_wheel_chase(wnd);
     let accent = start81::person_snapshot().accent;
     let own = draw::glass_on(wnd, rest);
-    glass::solid_child(edit, glass::is_per_pixel(wnd));
+    glass::solid_child(edit, false);
     let old = with(|s| {
         (s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.raw, s.results, s.sel, s.hot, s.scroll, s.content_h, s.down, s.refocus) = (true, Some(Instant::now()), true, own, rest, 0, Vec::new(), Vec::new(), 0, -1, 0, 0, None, 0);
         s.scroll_target = 0;
@@ -487,6 +487,95 @@ unsafe fn step() {
     }
 }
 
+/// Built-in local fallback search when `rs-search` is not installed or returns no hits:
+/// scans Start Menu shortcuts, WinRust/Windows Settings URIs, and top-level user Desktop/Documents.
+fn fallback_search(q: &str) -> Vec<String> {
+    let ql = q.trim().to_lowercase();
+    if ql.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    fn push_item(out: &mut Vec<String>, seen: &mut std::collections::HashSet<String>, p: String) {
+        if out.len() >= 120 {
+            return;
+        }
+        let k = p.to_ascii_lowercase();
+        if seen.insert(k) {
+            out.push(p);
+        }
+    }
+
+    // 1. Settings URIs
+    const SETTINGS_ENTRIES: &[(&str, &str)] = &[
+        ("display screen resolution monitor refresh scale hdr", "ms-settings:display"),
+        ("night light blue light", "ms-settings:nightlight"),
+        ("sound audio volume speaker microphone", "ms-settings:sound"),
+        ("power battery sleep storage disk", "ms-settings:powersleep"),
+        ("battery saver energy saver", "ms-settings:batterysaver"),
+        ("network wifi wi-fi ethernet vpn proxy dns", "ms-settings:network-wifi"),
+        ("mobile hotspot", "ms-settings:network-mobilehotspot"),
+        ("bluetooth airplane mode devices", "ms-settings:bluetooth"),
+        ("apps programs features uninstall", "ms-settings:appsfeatures"),
+        ("default apps", "ms-settings:defaultapps"),
+        ("windows update", "ms-settings:windowsupdate"),
+        ("personalization theme colors blur glass accent", "ms-settings:personalization"),
+        ("wallpaper background lock screen", "ms-settings:lockscreen"),
+        ("taskbar topbar start charms", "ms-settings:topbar"),
+        ("shortcuts hotkeys keyboard", "ms-settings:shortcuts"),
+        ("about system pc info", "ms-settings:about"),
+    ];
+    for &(keywords, uri) in SETTINGS_ENTRIES {
+        if keywords.contains(&ql) || uri.to_ascii_lowercase().contains(&ql) {
+            push_item(&mut out, &mut seen, uri.to_string());
+        }
+    }
+
+    // 2. Start Menu shortcuts (Programs)
+    let mut scan_dir = |root: std::path::PathBuf, max_depth: usize, exts: &[&str]| {
+        let mut stack = vec![(root, 0usize)];
+        while let Some((dir, depth)) = stack.pop() {
+            if out.len() >= 120 {
+                break;
+            }
+            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+            for entry in rd.flatten() {
+                if out.len() >= 120 {
+                    break;
+                }
+                let path = entry.path();
+                let Ok(ft) = entry.file_type() else { continue };
+                if ft.is_dir() {
+                    if depth < max_depth {
+                        stack.push((path, depth + 1));
+                    }
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_lowercase();
+                if !exts.is_empty() && !exts.iter().any(|e| name.ends_with(e)) {
+                    continue;
+                }
+                if name.contains(&ql) {
+                    push_item(&mut out, &mut seen, path.to_string_lossy().into_owned());
+                }
+            }
+        }
+    };
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        scan_dir(std::path::PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"), 4, &[".lnk", ".exe", ".appref-ms"]);
+    }
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        scan_dir(std::path::PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"), 4, &[".lnk", ".exe", ".appref-ms"]);
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        let home = std::path::PathBuf::from(up);
+        scan_dir(home.join("Desktop"), 1, &[]);
+        scan_dir(home.join("Documents"), 1, &[]);
+        scan_dir(home.join("Downloads"), 0, &[]);
+    }
+    out
+}
+
 /// Asks the search for what the box says (on a worker thread; only the newest answer counts).
 unsafe fn query(h: HWND) {
     let edit = with(|s| s.edit as HWND);
@@ -509,7 +598,11 @@ unsafe fn query(h: HWND) {
     }
     let hw = h as isize;
     std::thread::spawn(move || {
-        let v = order(winrust_common::search::ask_all(&q));
+        let mut raw = winrust_common::search::ask_all(&q);
+        if raw.is_empty() {
+            raw = fallback_search(&q);
+        }
+        let v = order(raw);
         unsafe {
             let raw = Box::into_raw(Box::new(v));
             if PostMessageW(hw as HWND, WM_RESULTS, seq, raw as isize) == 0 {
@@ -776,7 +869,31 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
     // takes the activation when it appears, and a pane that closed on deactivation was gone before a key could be
     // typed (Kit 70: the charm search and the search button both stopped working).
     if m == WM_LBUTTONDOWN {
-        winrust_common::touch::field_focus();
+        let is_touch = (GetMessageExtraInfo() as u32 & 0xFFFF_FF00) == 0xFF51_5700;
+        if is_touch || winrust_common::touch::all_fields() {
+            winrust_common::touch::field_focus();
+        }
+    }
+    if m == WM_ERASEBKGND && glass::is_per_pixel(GetParent(h)) {
+        return 1;
+    }
+    if m == WM_PAINT && glass::is_per_pixel(GetParent(h)) {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(h, &mut cr);
+        if cr.right > 0 && cr.bottom > 0 {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(h, &mut ps);
+            if let Some(mut c) = glass::Canvas::new(hdc, cr.right, cr.bottom) {
+                let bg = field_bg_for(start81::person_snapshot().accent);
+                draw::fill(c.dc, cr, bg);
+                DefSubclassProc(h, WM_PRINTCLIENT, c.dc as usize, (PRF_CLIENT | PRF_ERASEBKGND) as isize);
+                c.opaque();
+                glass::present(hdc, &mut c, 255);
+                EndPaint(h, &ps);
+                return 0;
+            }
+            EndPaint(h, &ps);
+        }
     }
     if m == WM_MOUSEWHEEL {
         wheel_px(GetParent(h), winrust_common::scroll::wheel_delta(wp));
@@ -812,7 +929,32 @@ unsafe extern "system" fn edit_sub(h: HWND, m: u32, wp: WPARAM, lp: LPARAM, _: u
     if m == WM_CHAR && (wp == 0x1B || wp == 0x0D) {
         return 0; // no beep
     }
-    DefSubclassProc(h, m, wp, lp)
+    let res = DefSubclassProc(h, m, wp, lp);
+    // Win32 EDIT paints typed characters / caret / selection directly via GetDC (writing alpha=0 to DWM glass).
+    // Force an immediate opaque WM_PAINT pass after input/text mutations so the wallpaper never bleeds through.
+    if glass::is_per_pixel(GetParent(h))
+        && matches!(
+            m,
+            WM_CHAR
+                | WM_KEYDOWN
+                | WM_KEYUP
+                | WM_LBUTTONDOWN
+                | WM_LBUTTONUP
+                | WM_MOUSEMOVE
+                | WM_SETFOCUS
+                | WM_KILLFOCUS
+                | WM_PASTE
+                | WM_CUT
+                | WM_CLEAR
+                | WM_SETTEXT
+                | 0x00B1 /* EM_SETSEL */
+                | 0x00C2 /* EM_REPLACESEL */
+        )
+    {
+        InvalidateRect(h, null(), 0);
+        UpdateWindow(h);
+    }
+    res
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -970,7 +1112,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _part = glass::scope(glass::Part::Panels);
             let rest_now = with(|s| s.rest);
             let own_now = draw::glass_on(h, rest_now);
-            glass::solid_child(edit, glass::is_per_pixel(h));
+            glass::solid_child(edit, false);
             with(|s| s.own = own_now);
             if !edit.is_null() {
                 InvalidateRect(edit, null(), 0);

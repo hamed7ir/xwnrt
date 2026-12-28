@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
 use super::present::Presenter;
-use super::scene::{colorref_to_d2d, rect_f, with_cache};
+use super::scene::{colorref_to_d2d, glass_clear_color, rect_f, with_cache};
 
 pub(crate) struct AppRowQuad {
     pub(crate) key: u64,
@@ -76,9 +76,14 @@ pub(crate) fn render_apps(
     presenter.resize(w, h)?;
     let d2 = presenter.d2().clone();
 
+    let alpha_glass = presenter.is_alpha();
     let (bg_bmp, head_bmp, foot_bmp, row_bmps, head_bmps, empty_bmp, brush) =
         with_cache(|c| -> Result<_, String> {
-            let bg_bmp = c.bg.get_or_paint(&d2, &mut c.scratch, scene.bg_key, w, h, paint_bg)?;
+            let bg_bmp = if alpha_glass {
+                None
+            } else {
+                Some(c.bg.get_or_paint(&d2, &mut c.scratch, scene.bg_key, w, h, paint_bg)?)
+            };
             let head_h = scene.head_h.max(1) as u32;
             let foot_h = (scene.screen_h - scene.foot_top).max(1) as u32;
             let head_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.head_key, w, head_h, paint_head)?;
@@ -138,7 +143,12 @@ pub(crate) fn render_apps(
 
     unsafe {
         d2.BeginDraw();
-        d2.DrawBitmap(&bg_bmp as &ID2D1Bitmap, Some(&screen_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        if let Some(bg_bmp) = &bg_bmp {
+            d2.DrawBitmap(bg_bmp as &ID2D1Bitmap, Some(&screen_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        } else {
+            let tint = glass_clear_color();
+            d2.Clear(Some(&tint));
+        }
         d2.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
 
         for (r, bmp) in &row_bmps {

@@ -13,6 +13,7 @@
 pub(crate) mod applist;
 mod composition;
 mod device;
+pub(crate) mod panel;
 mod present;
 pub(crate) mod scene;
 pub(crate) mod tiles;

@@ -22,7 +22,10 @@ use windows::Win32::Graphics::Direct3D::{
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::{IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory2};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIAdapter1, IDXGIDevice, IDXGIDevice1, IDXGIFactory2, IDXGIFactory6,
+    DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+};
 use windows_sys::Win32::Foundation::GetLastError;
 use windows_sys::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
@@ -56,10 +59,80 @@ type DxgiFactoryFn =
 pub(super) struct GpuDevice {
     pub(super) d3d: ID3D11Device,
     // Kept alive with the device for D3D context lifetime; we draw exclusively via D2D.
-    _ctx: ID3D11DeviceContext,
+    pub(super) _ctx: ID3D11DeviceContext,
     pub(super) factory: IDXGIFactory2,
     pub(super) d2: ID2D1DeviceContext,
     pub(super) feature_level: i32,
+    pub(super) adapter_name: String,
+}
+
+const GPU_ADAPTER_OPT_FILE: &str = "topbar-start-gpu-adapter.txt";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AdapterPref {
+    AutoLowPower,
+    Index(u32),
+}
+
+pub(super) fn parse_adapter_pref(raw: &str) -> AdapterPref {
+    let t = raw.trim();
+    if t.is_empty() || t.eq_ignore_ascii_case("auto") {
+        AdapterPref::AutoLowPower
+    } else if let Ok(i) = t.parse::<u32>() {
+        AdapterPref::Index(i)
+    } else {
+        AdapterPref::AutoLowPower
+    }
+}
+
+pub(super) fn read_adapter_pref() -> AdapterPref {
+    std::env::var_os("APPDATA")
+        .and_then(|d| std::fs::read_to_string(std::path::PathBuf::from(d).join(GPU_ADAPTER_OPT_FILE)).ok())
+        .map_or(AdapterPref::AutoLowPower, |s| parse_adapter_pref(&s))
+}
+
+fn adapter_desc_name(ad: &IDXGIAdapter1) -> (String, bool) {
+    match unsafe { ad.GetDesc1() } {
+        Ok(d) => {
+            let n = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+            let name = String::from_utf16_lossy(&d.Description[..n]).trim().to_string();
+            let sw = (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
+            (name, sw)
+        }
+        Err(_) => (String::new(), false),
+    }
+}
+
+fn enumerate_hw_adapters(factory: &IDXGIFactory2) -> Vec<(u32, IDXGIAdapter1, String)> {
+    let mut out = Vec::new();
+    for i in 0..16u32 {
+        let Ok(ad) = (unsafe { factory.EnumAdapters1(i) }) else { break };
+        let (name, sw) = adapter_desc_name(&ad);
+        if sw { continue; }
+        let idx = out.len() as u32;
+        out.push((idx, ad, name));
+    }
+    if !out.is_empty() {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let dir = std::path::PathBuf::from(local).join("WinRust");
+            let _ = std::fs::create_dir_all(&dir);
+            let body: String = out.iter().map(|(i, _, name)| format!("{i}={name}\n")).collect();
+            let _ = std::fs::write(dir.join("gpu-adapters.txt"), body);
+        }
+    }
+    out
+}
+
+fn low_power_hw_adapter(factory: &IDXGIFactory2) -> Option<(IDXGIAdapter1, String)> {
+    let f6: IDXGIFactory6 = factory.cast().ok()?;
+    for i in 0..16u32 {
+        let Ok(ad): Result<IDXGIAdapter1, _> = (unsafe { f6.EnumAdapterByGpuPreference(i, DXGI_GPU_PREFERENCE_MINIMUM_POWER) }) else { break };
+        let (name, sw) = adapter_desc_name(&ad);
+        if !sw {
+            return Some((ad, name));
+        }
+    }
+    None
 }
 
 fn module_handle(slot: &OnceLock<usize>, dll: &str) -> Result<usize, String> {
@@ -198,29 +271,61 @@ impl GpuDevice {
         }
         let factory = factory.ok_or_else(|| super::missing_object("create-dxgi-factory2"))?;
 
-        let mut monitor_error = None;
-        let mut chosen = monitor_rect(hwnd)
-            .and_then(|r| adapter_for_monitor(&factory, r))
-            .and_then(|a| match create_d3d_hardware(d3d_create, Some(&a)) {
-                Ok(v) => Some(v),
-                Err(e) => { monitor_error = Some(e); None }
-            });
+        let pref = read_adapter_pref();
+        let hw_list = enumerate_hw_adapters(&factory);
+        let mut preferred_error = None;
+        let mut chosen: Option<(ID3D11Device, ID3D11DeviceContext, i32, String)> = None;
+
+        // 1. Honor explicit user GPU index (e.g. GPU 0 or GPU 1), or default to low-power / GPU 0 so
+        //    hybrid laptops (like Surface Book 2) never wake the discrete GPU and spin fans for Start.
+        let primary_candidate: Option<(IDXGIAdapter1, String)> = match pref {
+            AdapterPref::Index(idx) => hw_list
+                .iter()
+                .find(|(i, _, _)| *i == idx)
+                .map(|(_, ad, name)| (ad.clone(), name.clone())),
+            AdapterPref::AutoLowPower => low_power_hw_adapter(&factory)
+                .or_else(|| hw_list.first().map(|(_, ad, name)| (ad.clone(), name.clone()))),
+        };
+        if let Some((ad, name)) = primary_candidate {
+            match create_d3d_hardware(d3d_create, Some(&ad)) {
+                Ok((d3d, ctx, fl)) => chosen = Some((d3d, ctx, fl, name)),
+                Err(e) => preferred_error = Some(e),
+            }
+        }
+        // 2. Fallback to monitor adapter or default hardware only if the preferred low-power/GPU 0 adapter failed.
+        if chosen.is_none() {
+            if let Some(ad) = monitor_rect(hwnd).and_then(|r| adapter_for_monitor(&factory, r)) {
+                let (name, sw) = adapter_desc_name(&ad);
+                if !sw {
+                    match create_d3d_hardware(d3d_create, Some(&ad)) {
+                        Ok((d3d, ctx, fl)) => chosen = Some((d3d, ctx, fl, name)),
+                        Err(e) => if preferred_error.is_none() { preferred_error = Some(e); },
+                    }
+                }
+            }
+        }
         if chosen.is_none() {
             match create_d3d_hardware(d3d_create, None) {
-                Ok(v) => chosen = Some(v),
-                Err(e) => return Err(match monitor_error {
-                    Some(first) => format!("monitor_adapter=[{first}] default_hardware=[{e}]"),
+                Ok((d3d, ctx, fl)) => chosen = Some((d3d, ctx, fl, String::from("default-hw"))),
+                Err(e) => return Err(match preferred_error {
+                    Some(first) => format!("preferred_adapter=[{first}] default_hardware=[{e}]"),
                     None => e,
                 }),
             }
         }
-        let (d3d, ctx, feature_level) = chosen.ok_or_else(|| super::missing_object("d3d11-create-device"))?;
+        let (d3d, ctx, feature_level, mut adapter_name) = chosen.ok_or_else(|| super::missing_object("d3d11-create-device"))?;
 
         let dxgi_dev: IDXGIDevice = d3d.cast().map_err(|e| super::failure("query-dxgi-device", e.code()))?;
         // CreateSwapChainForHwnd requires the factory that created the device's adapter. The independently created
         // factory above is only for monitor enumeration; using it with a fallback/default adapter returns INVALID_CALL.
         let adapter = unsafe { dxgi_dev.GetAdapter() }
             .map_err(|e| super::failure("query-device-dxgi-adapter", e.code()))?;
+        if adapter_name.is_empty() || adapter_name == "default-hw" {
+            if let Ok(ad1) = adapter.cast::<IDXGIAdapter1>() {
+                let (n, _) = adapter_desc_name(&ad1);
+                if !n.is_empty() { adapter_name = n; }
+            }
+        }
         let factory: IDXGIFactory2 = unsafe { adapter.GetParent() }
             .map_err(|e| super::failure("query-device-parent-dxgi-factory", e.code()))?;
         if let Ok(d1) = dxgi_dev.cast::<IDXGIDevice1>() {
@@ -245,26 +350,44 @@ impl GpuDevice {
         let d2: ID2D1DeviceContext = unsafe { d2d_dev.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE) }
             .map_err(|e| super::failure("create-d2d-device-context", e.code()))?;
         unsafe { d2.SetDpi(96.0, 96.0) };
-        Ok(Self { d3d, _ctx: ctx, factory, d2, feature_level })
+        Ok(Self { d3d, _ctx: ctx, factory, d2, feature_level, adapter_name })
     }
 }
 
 thread_local! {
-    static SHARED_DEVICE: RefCell<Option<Rc<GpuDevice>>> = const { RefCell::new(None) };
+    static SHARED_DEVICE: RefCell<Option<(AdapterPref, Rc<GpuDevice>)>> = const { RefCell::new(None) };
 }
 
 pub(super) fn shared(hwnd: isize) -> Result<(Rc<GpuDevice>, bool), String> {
-    if let Some(dev) = SHARED_DEVICE.with_borrow(|s| s.as_ref().cloned()) {
+    let want = read_adapter_pref();
+    if let Some(dev) = SHARED_DEVICE.with_borrow(|s| s.as_ref().filter(|(p, _)| *p == want).map(|(_, d)| d.clone())) {
         return Ok((dev, false));
     }
+    super::scene::clear_caches();
+    SHARED_DEVICE.with_borrow_mut(|s| *s = None);
     let dev = Rc::new(GpuDevice::create(hwnd)?);
-    SHARED_DEVICE.with_borrow_mut(|s| *s = Some(dev.clone()));
+    SHARED_DEVICE.with_borrow_mut(|s| *s = Some((want, dev.clone())));
     Ok((dev, true))
 }
 
 pub(super) fn drop_shared() {
     super::scene::clear_caches();
     SHARED_DEVICE.with_borrow_mut(|s| *s = None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_adapter_pref, AdapterPref};
+
+    #[test]
+    fn adapter_pref_defaults_to_low_power_and_parses_indices() {
+        assert_eq!(parse_adapter_pref(""), AdapterPref::AutoLowPower);
+        assert_eq!(parse_adapter_pref("auto"), AdapterPref::AutoLowPower);
+        assert_eq!(parse_adapter_pref("AUTO\r\n"), AdapterPref::AutoLowPower);
+        assert_eq!(parse_adapter_pref("0"), AdapterPref::Index(0));
+        assert_eq!(parse_adapter_pref("1\n"), AdapterPref::Index(1));
+        assert_eq!(parse_adapter_pref("bogus"), AdapterPref::AutoLowPower);
+    }
 }
 
 pub(super) fn is_device_lost_hr(hr: HRESULT) -> bool {

@@ -37,6 +37,12 @@ unsafe extern "system" fn add(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) ->
 }
 
 pub fn run(out: Option<&str>) {
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetProcessDPIAware();
+        }
+    }
     let mut pt: windows_sys::Win32::Foundation::POINT = unsafe { std::mem::zeroed() };
     unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) };
     let mut lines: Vec<String> = vec![format!("winrust 0.9.0 port mon-info; build={} cursor=({},{})", winrust_common::glass::build(), pt.x, pt.y)];

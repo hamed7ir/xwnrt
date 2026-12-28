@@ -1117,10 +1117,27 @@ thread_local! {
     static SCROLL_WHEEL_POS: std::cell::Cell<Option<(f32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
 }
 
+unsafe fn scroll_interval_ms(window: HWND) -> u32 {
+    let mon = MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    let mut mi: MONITORINFOEXW = std::mem::zeroed();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut dm: DEVMODEW = std::mem::zeroed();
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    if !mon.is_null()
+        && GetMonitorInfoW(mon, &mut mi.monitorInfo) != 0
+        && EnumDisplaySettingsW(mi.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut dm) != 0
+        && dm.dmDisplayFrequency >= 30
+        && dm.dmDisplayFrequency <= 1000
+    {
+        return (1000 / dm.dmDisplayFrequency).clamp(10, 16);
+    }
+    16
+}
+
 unsafe fn schedule_scroll(window: HWND) {
     let pending = BROWSER.with_borrow_mut(|state| state.as_mut().is_some_and(|state|
         std::mem::replace(&mut state.scrolling, true)));
-    if !pending { SetTimer(window, SCROLL, 16, None); }
+    if !pending { SetTimer(window, SCROLL, scroll_interval_ms(window), None); }
 }
 
 unsafe fn finish_alt_capture() {

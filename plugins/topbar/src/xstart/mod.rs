@@ -97,15 +97,240 @@ fn pin_file() -> PathBuf {
     crate::options::appdata_file("topbar-start.txt")
 }
 
+/// Expands common `%ENV%` prefixes used inside Windows 11 `start2.bin` `"desktopAppLink"` entries.
+fn expand_win_env(raw: &str) -> String {
+    let mut s = raw.to_string();
+    for var in ["ALLUSERSPROFILE", "ProgramData", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "SystemRoot", "WINDIR"] {
+        let needle = format!("%{var}%");
+        if s.len() >= needle.len() && s[..needle.len()].eq_ignore_ascii_case(&needle) {
+            if let Some(val) = std::env::var_os(var) {
+                s = format!("{}{}", val.to_string_lossy(), &s[needle.len()..]);
+                break;
+            }
+        }
+    }
+    s
+}
+
+/// Extracts `"desktopAppLink"` and `"packagedAppId"` pinned items from a Windows 11 `start2.bin` / `start.bin` blob.
+pub(crate) fn parse_win11_start_bin(bytes: &[u8]) -> Vec<String> {
+    fn extract_json_str(hay: &[u8], after_key: usize) -> Option<(String, usize)> {
+        let mut i = after_key;
+        while i < hay.len() && matches!(hay[i], b' ' | b'\t' | b'\r' | b'\n' | b':') {
+            i += 1;
+        }
+        if i >= hay.len() || hay[i] != b'"' {
+            return None;
+        }
+        i += 1;
+        let mut raw: Vec<u8> = Vec::new();
+        while i < hay.len() {
+            let b = hay[i];
+            if b == b'"' {
+                return String::from_utf8(raw).ok().map(|s| (s, i + 1));
+            }
+            if b == b'\\' && i + 1 < hay.len() {
+                i += 1;
+                match hay[i] {
+                    b'\\' => raw.push(b'\\'),
+                    b'"' => raw.push(b'"'),
+                    b'/' => raw.push(b'/'),
+                    b'u' if i + 4 < hay.len() => {
+                        if let Ok(hex) = std::str::from_utf8(&hay[i + 1..i + 5])
+                            && let Ok(code) = u16::from_str_radix(hex, 16)
+                            && let Some(ch) = char::from_u32(code as u32)
+                        {
+                            let mut buf = [0u8; 4];
+                            raw.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                        }
+                        i += 4;
+                    }
+                    other => raw.push(other),
+                }
+            } else if b >= 0x20 {
+                raw.push(b);
+            } else {
+                return None;
+            }
+            i += 1;
+        }
+        None
+    }
+
+    let mut hits: Vec<(usize, String)> = Vec::new();
+    let keys: [(&[u8], bool); 2] = [(b"\"desktopAppLink\"", false), (b"\"packagedAppId\"", true)];
+    for &(key, is_aumid) in &keys {
+        let mut pos = 0;
+        while pos + key.len() < bytes.len() {
+            if let Some(rel) = bytes[pos..].windows(key.len()).position(|w| w == key) {
+                let at = pos + rel;
+                if let Some((val, next)) = extract_json_str(bytes, at + key.len()) {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        let resolved = if is_aumid {
+                            format!(r"shell:AppsFolder\{trimmed}")
+                        } else {
+                            expand_win_env(trimmed)
+                        };
+                        hits.push((at, resolved));
+                    }
+                    pos = next;
+                } else {
+                    pos = at + key.len();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+    hits.sort_by_key(|(off, _)| *off);
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (_, item) in hits {
+        if seen.insert(item.to_ascii_lowercase()) {
+            out.push(item);
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Windows 11 22H2–24H2 `start2.bin` on disk is a binary container storing pinned `.lnk` paths
+    // and UWP AUMIDs as UTF-16LE strings (not JSON). Scan UTF-16LE printable runs for valid pins.
+    let mut u16_runs: Vec<(usize, String)> = Vec::new();
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        let mut units: Vec<u16> = Vec::new();
+        let start = i;
+        while i + 1 < bytes.len() {
+            let u = u16::from_le_bytes([bytes[i], bytes[i + 1]]);
+            if (0x20..=0x7E).contains(&u) || (0x00A0..=0xD7FF).contains(&u) || (0xE000..=0xFFFD).contains(&u) {
+                units.push(u);
+                i += 2;
+            } else {
+                break;
+            }
+        }
+        if units.len() >= 8 {
+            if let Ok(s) = String::from_utf16(&units) {
+                let s = s.trim();
+                let low = s.to_ascii_lowercase();
+                if low.ends_with(".lnk") && (low.contains('\\') || low.starts_with('%')) {
+                    let expanded = expand_win_env(s);
+                    u16_runs.push((start, expanded));
+                } else if let Some((pkg, app_id)) = s.split_once('!')
+                    && pkg.contains('_')
+                    && !pkg.contains('\\')
+                    && !pkg.contains('/')
+                    && !pkg.contains(' ')
+                    && !app_id.is_empty()
+                    && !app_id.contains(' ')
+                    && !app_id.contains('\\')
+                {
+                    u16_runs.push((start, format!(r"shell:AppsFolder\{s}")));
+                }
+            }
+        }
+        i += 2;
+    }
+    for (_, item) in u16_runs {
+        if seen.insert(item.to_ascii_lowercase()) {
+            out.push(item);
+        }
+    }
+    out
+}
+
+/// Seeds initial Start pins on a fresh install: Desktop tile first (for 8.1), followed by the user's
+/// Windows Start pinned apps (from `start2.bin` / `start.bin`), with a starter fallback if none were found.
+fn seed_pins_from_windows() -> Vec<String> {
+    let mut out: Vec<String> = vec![start::DESKTOP_PIN_PATH.to_string()];
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    seen.insert(start::DESKTOP_PIN_PATH.to_ascii_lowercase());
+
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState");
+        for fname in ["start2.bin", "start.bin"] {
+            if let Ok(bytes) = std::fs::read(base.join(fname)) {
+                for item in parse_win11_start_bin(&bytes) {
+                    let keep = item.starts_with("shell:AppsFolder\\") || std::path::Path::new(&item).exists();
+                    if keep && seen.insert(item.to_ascii_lowercase()) {
+                        out.push(item);
+                        if out.len() >= 25 {
+                            break;
+                        }
+                    }
+                }
+                if out.len() > 1 {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Fallback when Windows Start has no readable start2.bin (e.g. fresh OS or Server): pick a few real Start shortcuts.
+    if out.len() <= 1 {
+        let mut roots = Vec::new();
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            roots.push(PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs"));
+        }
+        if let Some(ad) = std::env::var_os("APPDATA") {
+            roots.push(PathBuf::from(ad).join(r"Microsoft\Windows\Start Menu\Programs"));
+        }
+        let wanted = ["winrust settings", "winrust explorer", "file explorer", "microsoft edge", "chrome", "firefox", "notepad", "calculator", "terminal", "powershell", "paint"];
+        let mut found: Vec<(usize, String)> = Vec::new();
+        for root in roots {
+            let mut stack = vec![(root, 0usize)];
+            while let Some((dir, depth)) = stack.pop() {
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for entry in rd.flatten() {
+                    let path = entry.path();
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_dir() {
+                        if depth < 3 { stack.push((path, depth + 1)); }
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.ends_with(".lnk") { continue; }
+                    if let Some(rank) = wanted.iter().position(|w| name.contains(w)) {
+                        found.push((rank, path.to_string_lossy().into_owned()));
+                    }
+                }
+            }
+        }
+        found.sort_by_key(|(r, _)| *r);
+        for (_, p) in found {
+            if seen.insert(p.to_ascii_lowercase()) {
+                out.push(p);
+                if out.len() >= 12 { break; }
+            }
+        }
+    }
+    out
+}
+
 pub(crate) fn init_pins() {
     if PINS_LOADED.swap(true, Relaxed) {
         return;
     }
-    if let Ok(s) = std::fs::read_to_string(pin_file()) {
-        let list: Vec<String> = s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
-        if let Ok(mut p) = PINNED.lock() {
-            *p = list;
+    let path = pin_file();
+    match std::fs::read_to_string(&path) {
+        Ok(s) => {
+            let list: Vec<String> = s.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            if let Ok(mut p) = PINNED.lock() {
+                *p = list;
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Fresh install (topbar-start.txt does not exist yet): import Windows Start pins + 8.1 Desktop tile once.
+            let seeded = seed_pins_from_windows();
+            let body = seeded.join("\n");
+            let _ = std::fs::write(&path, &body);
+            if let Ok(mut p) = PINNED.lock() {
+                *p = seeded;
+            }
+        }
+        Err(_) => {}
     }
 }
 
@@ -440,4 +665,18 @@ pub(crate) fn load_apps(icon_px: i32) {
         APPS_GEN.fetch_add(1, Relaxed); // the open Start paints a genuinely new list (start::tick)
     }
     start::warm_apps(&v, icon_px);
+}
+
+#[cfg(test)]
+mod pin_seed_tests {
+    use super::parse_win11_start_bin;
+
+    #[test]
+    fn parses_desktop_links_and_packaged_aumids_in_order_without_duplicates() {
+        let blob = b"\x00\x01{\"pinnedList\":[{\"packagedAppId\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"},{\"desktopAppLink\":\"%ALLUSERSPROFILE%\\\\Microsoft\\\\Windows\\\\Start Menu\\\\Programs\\\\Edge.lnk\"},{\"packagedAppId\":\"Microsoft.WindowsCalculator_8wekyb3d8bbwe!App\"}]}\x00";
+        let got = parse_win11_start_bin(blob);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], r"shell:AppsFolder\Microsoft.WindowsCalculator_8wekyb3d8bbwe!App");
+        assert!(got[1].ends_with(r"\Microsoft\Windows\Start Menu\Programs\Edge.lnk"), "got {:?}", got[1]);
+    }
 }

@@ -32,8 +32,8 @@ impl SceneCache {
         Self {
             scratch: ScratchDib::new(),
             bg: BitmapCache::new(4),
-            faces: BitmapCache::new(256),
-            rows: BitmapCache::new(384),
+            faces: BitmapCache::new(512),
+            rows: BitmapCache::new(1024),
             chrome: BitmapCache::new(8),
             brush: None,
         }
@@ -56,8 +56,12 @@ impl SceneCache {
             unsafe { b.SetColor(&color) };
             return Ok(b.clone());
         }
-        let b = unsafe { d2.CreateSolidColorBrush(&color, None) }
-            .map_err(|e| super::failure("d2d-solid-brush", e.code()))?;
+        let b = unsafe { d2.CreateSolidColorBrush(&color, None) }.map_err(|e| {
+            if super::device::is_device_lost_hr(e.code()) {
+                super::device::drop_shared();
+            }
+            super::failure("d2d-solid-brush", e.code())
+        })?;
         self.brush = Some(b.clone());
         Ok(b)
     }
@@ -67,7 +71,7 @@ thread_local! {
     static SCENE_CACHE: RefCell<SceneCache> = RefCell::new(SceneCache::new());
 }
 
-pub(super) fn clear_caches() {
+pub(crate) fn clear_caches() {
     SCENE_CACHE.with_borrow_mut(|c| c.clear());
 }
 
@@ -82,6 +86,16 @@ pub(super) fn colorref_to_d2d(c: u32, alpha: f32) -> D2D1_COLOR_F {
         b: ((c >> 16) & 0xff) as f32 / 255.0,
         a: alpha,
     }
+}
+
+/// Straight-alpha glass tint matching `host.rs` (`card()`) + `Canvas::matte_with_tiles` (`tint_color`).
+/// Direct2D `Clear` expects straight (non-premultiplied) RGB+A even on premultiplied targets.
+pub(super) fn glass_clear_color() -> D2D1_COLOR_F {
+    let tint = winrust_common::glass::tint_color(
+        winrust_common::style::card(),
+        winrust_common::style::pal().accent,
+    );
+    colorref_to_d2d(tint, winrust_common::glass::panel_glass_alpha() as f32 / 255.0)
 }
 
 pub(super) fn rect_f(x: i32, y: i32, w: i32, h: i32) -> D2D_RECT_F {
@@ -160,9 +174,14 @@ pub(crate) fn render_home(
     presenter.resize(w, h)?;
     let d2 = presenter.d2().clone();
 
+    let alpha_glass = presenter.is_alpha();
     let (bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, brush) =
         SCENE_CACHE.with_borrow_mut(|c| -> Result<_, String> {
-            let bg_bmp = c.bg.get_or_paint(&d2, &mut c.scratch, scene.bg_key, w, h, paint_bg)?;
+            let bg_bmp = if alpha_glass {
+                None
+            } else {
+                Some(c.bg.get_or_paint(&d2, &mut c.scratch, scene.bg_key, w, h, paint_bg)?)
+            };
             let head_h = scene.head_h.max(1) as u32;
             let foot_h = (scene.screen_h - scene.foot_top).max(1) as u32;
             let head_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.head_key, w, head_h, paint_head)?;
@@ -189,6 +208,15 @@ pub(crate) fn render_home(
                 }
                 let bmp = if q.placeholder {
                     None
+                } else if alpha_glass {
+                    Some(c.faces.get_or_paint_overlay(
+                        &d2,
+                        &mut c.scratch,
+                        q.key,
+                        q.w as u32,
+                        q.h as u32,
+                        |dc, tw, th| paint_tile(q.idx, dc, tw, th),
+                    )?)
                 } else {
                     Some(c.faces.get_or_paint(
                         &d2,
@@ -202,8 +230,16 @@ pub(crate) fn render_home(
                 tile_bmps.push((q, bmp));
             }
             let lifted_bmp = if let Some(lq) = scene.lifted.as_ref().filter(|q| q.w > 0 && q.h > 0) {
-                Some((
-                    lq,
+                let bmp = if alpha_glass {
+                    c.faces.get_or_paint_overlay(
+                        &d2,
+                        &mut c.scratch,
+                        lq.key,
+                        lq.w as u32,
+                        lq.h as u32,
+                        |dc, tw, th| paint_tile(lq.idx, dc, tw, th),
+                    )?
+                } else {
                     c.faces.get_or_paint(
                         &d2,
                         &mut c.scratch,
@@ -211,8 +247,9 @@ pub(crate) fn render_home(
                         lq.w as u32,
                         lq.h as u32,
                         |dc, tw, th| paint_tile(lq.idx, dc, tw, th),
-                    )?,
-                ))
+                    )?
+                };
+                Some((lq, bmp))
             } else {
                 None
             };
@@ -232,14 +269,19 @@ pub(crate) fn render_home(
 
     unsafe {
         d2.BeginDraw();
-        d2.DrawBitmap(
-            &bg_bmp as &ID2D1Bitmap,
-            Some(&screen_rc),
-            1.0,
-            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-            None,
-            None,
-        );
+        if let Some(bg_bmp) = &bg_bmp {
+            d2.DrawBitmap(
+                bg_bmp as &ID2D1Bitmap,
+                Some(&screen_rc),
+                1.0,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        } else {
+            let tint = glass_clear_color();
+            d2.Clear(Some(&tint));
+        }
         d2.PushAxisAlignedClip(&clip_rc, D2D1_ANTIALIAS_MODE_ALIASED);
 
         for (cap, bmp) in &cap_bmps {

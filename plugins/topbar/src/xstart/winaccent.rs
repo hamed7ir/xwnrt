@@ -234,8 +234,14 @@ pub unsafe fn write_system_accent(colorref: u32) {
     write_system_accent_ex(colorref, global_accent_enabled());
 }
 
+/// `(wParam, lParam)` for `WM_DWMCOLORIZATIONCOLORCHANGED`: `wParam` is `0xAARRGGBB`, `lParam` is blend/opaque flag.
+pub const fn dwm_colorization_msg_args(colorref: u32, alpha: u8) -> (usize, isize) {
+    (with_alpha(to_argb(colorref), alpha) as usize, 1)
+}
+
 /// Writes Windows accent everywhere it is consumed:
-/// - Explorer `Accent` (`AccentColor`, `StartColor`, 32-byte `AccentPalette` for UWP light/dark accent brushes),
+/// - Explorer `Accent` (`AccentColor`, `AccentColorMenu`, `StartColor`, `StartColorMenu`, 32-byte `AccentPalette` for
+///   Win11/UWP/WinUI3 light/dark accent brushes),
 /// - DWM (`AccentColor`, `ColorizationColor`, `ColorizationAfterglow`, `AccentColorInactive`, `ColorPrevalence` for
 ///   title bars / window borders when `global`),
 /// - `Control Panel\Colors` (`AccentColor` `"R G B"` REG_SZ string used by Win32/Settings consumers),
@@ -252,10 +258,13 @@ unsafe fn write_system_accent_ex(colorref: u32, global: bool) {
     unsafe {
         let prev_alpha = reg_read_dword(DWM_KEY, "ColorizationColor").map_or(0xFF, |v| (v >> 24) as u8).max(1);
         let argb = to_argb(colorref);
-        reg_write_dword(EXPLORER_ACCENT, "AccentColor", to_abgr(colorref));
+        let abgr = to_abgr(colorref);
+        reg_write_dword(EXPLORER_ACCENT, "AccentColor", abgr);
+        reg_write_dword(EXPLORER_ACCENT, "AccentColorMenu", abgr); // Windows 11 Settings / WinUI3 accent
         reg_write_dword(EXPLORER_ACCENT, "StartColor", argb);
+        reg_write_dword(EXPLORER_ACCENT, "StartColorMenu", abgr); // Windows 11 Start/Shell accent menu color
         reg_write_bytes(EXPLORER_ACCENT, "AccentPalette", &accent_palette_bytes(colorref));
-        reg_write_dword(DWM_KEY, "AccentColor", to_abgr(colorref));
+        reg_write_dword(DWM_KEY, "AccentColor", abgr);
         reg_write_dword(DWM_KEY, "ColorizationColor", with_alpha(argb, prev_alpha));
         reg_write_dword(DWM_KEY, "ColorizationAfterglow", with_alpha(argb, prev_alpha));
         reg_write_dword(DWM_KEY, "ColorizationColorBalance", 0x59);
@@ -268,9 +277,10 @@ unsafe fn write_system_accent_ex(colorref: u32, global: bool) {
             let sec = wide(section);
             SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, sec.as_ptr() as LPARAM, SMTO_ABORTIFHUNG, 500, &mut res);
         }
+        let (dwm_wp, dwm_lp) = dwm_colorization_msg_args(colorref, prev_alpha);
         PostMessageW(HWND_BROADCAST, WM_SYSCOLORCHANGE, 0, 0);
         PostMessageW(HWND_BROADCAST, 0x031A /* WM_THEMECHANGED */, 0, 0);
-        PostMessageW(HWND_BROADCAST, 0x0320 /* WM_DWMCOLORIZATIONCOLORCHANGED */, 0, colorref as LPARAM);
+        PostMessageW(HWND_BROADCAST, 0x0320 /* WM_DWMCOLORIZATIONCOLORCHANGED */, dwm_wp, dwm_lp);
         PostMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, 0);
     }
 }
@@ -393,6 +403,7 @@ mod tests {
         assert_eq!(with_alpha(0xFF46_17B4, 0x99), 0x9946_17B4);
         assert_eq!(from_abgr(0xFF00_0000 | 0x00C0_FF00) & 0xFF, 0x00);
         assert_eq!(accent_rgb_text(cref), "70 23 180");
+        assert_eq!(dwm_colorization_msg_args(cref, 0xC4), (0xC446_17B4, 1));
     }
 
     #[test]

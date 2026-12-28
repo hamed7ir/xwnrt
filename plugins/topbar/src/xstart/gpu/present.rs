@@ -57,10 +57,14 @@ fn make_target(
 ) -> Result<ID2D1Bitmap1, String> {
     let props = target_props(alpha);
     unsafe {
-        let surface: IDXGISurface = swap.GetBuffer(0)
-            .map_err(|e| super::failure("swapchain-get-buffer", e.code()))?;
-        d2.CreateBitmapFromDxgiSurface(&surface, Some(&props as *const D2D1_BITMAP_PROPERTIES1))
-            .map_err(|e| super::failure("d2d-create-target-bitmap", e.code()))
+        let surface: IDXGISurface = swap.GetBuffer(0).map_err(|e| {
+            if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+            super::failure("swapchain-get-buffer", e.code())
+        })?;
+        d2.CreateBitmapFromDxgiSurface(&surface, Some(&props as *const D2D1_BITMAP_PROPERTIES1)).map_err(|e| {
+            if super::device::is_device_lost_hr(e.code()) { super::device::drop_shared(); }
+            super::failure("d2d-create-target-bitmap", e.code())
+        })
     }
 }
 
@@ -195,6 +199,10 @@ impl Presenter {
         self.core.feature_level
     }
 
+    pub(crate) fn adapter_name(&self) -> &str {
+        &self.core.adapter_name
+    }
+
     pub(crate) fn resize(&mut self, width: u32, height: u32) -> Result<(), String> {
         if !valid_dims(width, height) {
             return Err(super::failure("resize-invalid-size", E_INVALIDARG));
@@ -280,22 +288,20 @@ impl Presenter {
             }
             return Err(super::failure("d2d-end-draw", e.code()));
         }
-        self.present_swapchain()?;
-        if let Some(composition) = self.composition.as_ref().filter(|_| !self.attached) {
-            composition.attach()?;
-            self.attached = true;
-        }
-        Ok(())
+        self.present_swapchain()
     }
 
-    pub(crate) fn present_swapchain(&self) -> Result<(), String> {
-        let sync = if self.swap_effect == DXGI_SWAP_EFFECT_SEQUENTIAL.0 { 1 } else { 0 };
-        let hr = unsafe { self.swap.Present(sync, DXGI_PRESENT(0)) };
+    pub(crate) fn present_swapchain(&mut self) -> Result<(), String> {
+        let hr = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
         if hr.is_err() {
             if super::device::is_device_lost_hr(hr) {
                 super::device::drop_shared();
             }
             return Err(super::failure("dxgi-present", hr));
+        }
+        if let Some(composition) = self.composition.as_ref().filter(|_| !self.attached) {
+            composition.attach()?;
+            self.attached = true;
         }
         Ok(())
     }
@@ -341,12 +347,19 @@ impl Presenter {
         Ok(())
     }
 
-    /// Detaches and drops bitmaps on the caller's thread. Call on UI thread; idempotent.
+    /// Detaches and drops bitmaps, composition target and flushes D2D/D3D11 deferred destruction.
+    /// Call on UI thread; idempotent.
     pub(crate) fn shutdown(&mut self) {
         unsafe { self.core.d2.SetTarget(None) };
         self.target = None;
         self.source = None;
+        self.composition = None;
         self.source_size = (0, 0);
+        unsafe {
+            let _ = self.core.d2.Flush(None, None);
+            self.core._ctx.ClearState();
+            self.core._ctx.Flush();
+        }
     }
 }
 
