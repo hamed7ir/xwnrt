@@ -147,28 +147,13 @@ pub unsafe fn glass_on(h: HWND, rest: RECT) -> bool {
         glass::apply(h, style::pal().bg);
         false
     } else {
+        if glass::is_per_pixel(h) { glass::per_pixel(h, false); }
         glass::popup(h, style::pal().bg)
     };
     winrust_common::backdrop::forget(h);
     glass::live_pin(h, rest);
+    glass::diag_note(&format!("charms surface hwnd=0x{:x} material={} own={own} per_pixel={}", h as isize, glass::effective().name(), glass::is_per_pixel(h)));
     own
-}
-
-/// The same for a pane with a real control (the search box): solid under Windows' blur kinds (DWM would blend the box
-/// per pixel, glass.rs), WinRust's own blur otherwise (true), and per-pixel `Canvas` with the control's rect kept out of
-/// the glass bands under Clear (the caller paints `matte_bands` + `glass::bands` around the control). Never leaves
-/// `WinRustPerPixel` with `extend_frame(-1)` over a real GDI child control, whose alpha-0 pixels would show raw wallpaper.
-pub unsafe fn glass_controls(h: HWND, rest: RECT) -> bool {
-    let _part = glass::scope(glass::Part::Panels);
-    let look = glass::window_look(h, style::pal().bg, true);
-    if look == glass::Look::Glass {
-        glass::per_pixel(h, true); // plain window (not LWA_ALPHA), DWM reads alpha only outside the control's bands
-    } else if glass::is_per_pixel(h) {
-        glass::per_pixel(h, false);
-    }
-    winrust_common::backdrop::forget(h);
-    glass::live_pin(h, rest);
-    look == glass::Look::Own
 }
 
 /// Paints a pane into `wdc`: its background in the chosen glass (`own`: WinRust's own blur of the place `rest` it rests
@@ -179,11 +164,12 @@ pub unsafe fn paint(h: HWND, wdc: HDC, own: bool, rest: RECT, fade: u8, body: im
     GetClientRect(h, &mut cr);
     let (w, ht) = (cr.right.max(1), cr.bottom.max(1));
     let mut canvas = if glass::is_per_pixel(h) { glass::Canvas::new(wdc, w, ht) } else { None };
-    let (dc, bmp) = match &canvas {
-        Some(c) => (c.dc, null_mut()),
-        None => (CreateCompatibleDC(wdc), CreateCompatibleBitmap(wdc, w, ht)),
-    };
-    let old = if bmp.is_null() { null_mut() } else { SelectObject(dc, bmp as _) };
+    thread_local! {
+        static FRAME: winrust_common::backbuf::BackBuffer = const { winrust_common::backbuf::BackBuffer::new() };
+    }
+    let dc = canvas.as_ref().map_or_else(|| FRAME.with(|f| f.get(wdc, w, ht)), |c| c.dc);
+    if dc.is_null() { return; }
+    let saved = SaveDC(dc);
     let p = style::pal();
     let blurred = canvas.is_none() && own && winrust_common::backdrop::paint_at(h as isize, rest, dc, rc(0, 0, w, ht), 0, 0, p.bg, style::style().light());
     if !blurred {
@@ -193,6 +179,7 @@ pub unsafe fn paint(h: HWND, wdc: HDC, own: bool, rest: RECT, fade: u8, body: im
         c.snapshot(); // what still shows the background at the end is glass
     }
     body(dc, w, ht);
+    if saved != 0 { RestoreDC(dc, saved); }
     match canvas.as_mut() {
         Some(c) => {
             c.matte(glass::panel_glass_alpha());
@@ -200,9 +187,6 @@ pub unsafe fn paint(h: HWND, wdc: HDC, own: bool, rest: RECT, fade: u8, body: im
         }
         None => {
             BitBlt(wdc, 0, 0, w, ht, dc, 0, 0, SRCCOPY);
-            SelectObject(dc, old);
-            DeleteObject(bmp as _);
-            DeleteDC(dc);
         }
     }
 }

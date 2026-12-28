@@ -439,6 +439,12 @@ unsafe fn paint_card(h: HWND, wdc: HDC) {
 
 unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == style::msg() || m == WM_SETTINGCHANGE {
+        let state = st();
+        if IsWindowVisible(h) != 0 {
+            let own = draw::glass_on(h, state.rest);
+            S.set(State { own, ..st() });
+            draw::set_fade(h, state.fade);
+        }
         InvalidateRect(h, null(), 0);
         return 0;
     }
@@ -524,7 +530,12 @@ unsafe extern "system" fn bar_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> L
 
 unsafe extern "system" fn card_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if m == style::msg() || m == WM_SETTINGCHANGE {
-        // Palette / accent change while open: repaint with the same glass logic as the charm bar.
+        let state = st();
+        if IsWindowVisible(h) != 0 {
+            let own_card = draw::glass_on(h, state.card_rest);
+            S.set(State { own_card, ..st() });
+            draw::set_fade(h, state.fade);
+        }
         InvalidateRect(h, null(), 0);
         return 0;
     }

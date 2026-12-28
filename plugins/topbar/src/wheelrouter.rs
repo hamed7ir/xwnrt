@@ -11,13 +11,37 @@
 
 use std::cell::Cell;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetAncestor, GetWindowRect, IsWindow, IsWindowVisible, PeekMessageW, PostMessageW,
     SetWindowsHookExW, UnhookWindowsHookEx, WindowFromPoint, HHOOK, MSG, MSLLHOOKSTRUCT, PM_REMOVE, WH_MOUSE_LL,
     WM_MOUSEHWHEEL, WM_MOUSEWHEEL, GA_ROOT,
 };
+
+/// Timestamp (`GetTickCount64`) of the last touchpad wheel packet (sub-120 raw delta or `WM_MOUSEHWHEEL`), recorded
+/// BEFORE `ll_wheel` coalesces queued packets so two `-60` touchpad micro-deltas merging to `-120` are never mistaken
+/// for a discrete 120-notch mouse wheel.
+static LAST_TOUCHPAD_MS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn is_sub_detent(delta: i32) -> bool {
+    delta != 0 && delta % 120 != 0
+}
+
+/// Classifies a wheel event as Precision Touchpad (`true`) vs discrete physical mouse wheel (`false`).
+pub(crate) fn touchpad_wheel_active(delta: i32, horizontal: bool, now_ms: u64) -> bool {
+    if horizontal || is_sub_detent(delta) {
+        if now_ms != 0 {
+            LAST_TOUCHPAD_MS.store(now_ms, Relaxed);
+        }
+        return true;
+    }
+    let last = LAST_TOUCHPAD_MS.load(Relaxed);
+    last != 0 && now_ms.saturating_sub(last) <= 350
+}
 
 /// Pure wheel delta merge for coalescing queued wheel messages: sums signed deltas and clamps to signed 16-bit range so
 /// `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` HIWORD encoding never wraps sign on a large burst.
@@ -114,12 +138,18 @@ unsafe extern "system" fn ll_wheel(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 // keeps at most one pending wheel message per type in the queue, so input never backs up behind fingers
                 // (no runaway coasting after the touchpad stops). Runs on the installing UI thread, like PostMessageW.
                 let mut acc_delta = (ms.mouseData >> 16) as i16 as i32;
+                let mut sub_detent = msg == WM_MOUSEHWHEEL || is_sub_detent(acc_delta);
                 let mut m: MSG = std::mem::zeroed();
                 for _ in 0..64 {
                     if PeekMessageW(&mut m, target, msg, msg, PM_REMOVE) == 0 {
                         break;
                     }
-                    acc_delta = merge_wheel_delta(acc_delta, ((m.wParam as u32) >> 16) as i16 as i32);
+                    let d = ((m.wParam as u32) >> 16) as i16 as i32;
+                    sub_detent |= is_sub_detent(d);
+                    acc_delta = merge_wheel_delta(acc_delta, d);
+                }
+                if sub_detent {
+                    LAST_TOUCHPAD_MS.store(GetTickCount64(), Relaxed);
                 }
                 let wparam = (((acc_delta as i16 as u16) as u32) << 16) as WPARAM;
                 let lparam = ((pt.y as u32 & 0xffff) << 16) | (pt.x as u32 & 0xffff);

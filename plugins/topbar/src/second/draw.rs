@@ -16,7 +16,8 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         EndPaint(hwnd, &ps);
         return;
     }
-    let alpha = bar_alpha();
+    let g_pp = crate::paint::glass_bar_sync(hwnd); // same DWM accent and per-pixel mode as the primary bar
+    let alpha = if g_pp { winrust_common::glass::bar_glass_alpha() } else { bar_alpha() };
     let per_pixel = alpha < 255;
     let dib = per_pixel || crate::dim::enabled();
     let (dc, bits) = FRAMES.with_borrow_mut(|frames| {
@@ -32,10 +33,20 @@ pub(super) unsafe fn paint(hwnd: HWND) {
     let [f_txt, f_small, f_glyph, f_bold] = bar_fonts();
     let of = SelectObject(dc, f_txt);
     let p = pal();
-    if crate::win7() {
-        crate::paint::win7_layer(dc, cr); // the same Windows 7 pane as the main bar's, hairline included
+    let painted_own = {
+        let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+        if winrust_common::glass::effective().own() {
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            wr.right > wr.left && wr.bottom > wr.top && winrust_common::glass::paint_own(dc, wr, p.bg, style().light())
+        } else {
+            false
+        }
+    };
+    if crate::win7() && !painted_own {
+        crate::paint::win7_layer(dc, cr);
     } else {
-        fill(dc, cr, p.bg, 0);
+        if !painted_own { fill(dc, cr, p.bg, 0); }
         if crate::opt(crate::Opt::FlatBar) == 0 {
             let line = match current_edge() {
                 workarea::Edge::Top => RECT { left: 0, top: cr.bottom - 1, right: cr.right, bottom: cr.bottom },

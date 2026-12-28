@@ -56,7 +56,7 @@ pub(crate) fn lbl(en: &'static str, localized: &'static str) -> &'static str {
 pub(crate) fn set_en_preview_labels(on: bool) {
     EN_PREVIEW_LABELS.set(on);
 }
-const CONTENT_BOTTOM_L: i32 = 872; // body-relative logical bottom (content bottom at HEADER_L + this below header)
+const CONTENT_BOTTOM_L: i32 = 912; // body-relative logical bottom (content bottom at HEADER_L + this below header)
 const WHITE: u32 = 0x00FF_FFFF;
 const SOFT_TEXT: u32 = 0x00F2_F2F2;
 const MUTED_TEXT: u32 = 0x00D8_D8D8;
@@ -660,6 +660,8 @@ enum Hit {
     AccHue(usize),
     AccCustom,
     GlobalAccent,
+    BlurOnlyBtn,
+    BlurOnlySwitch,
     Track(u8),
 }
 
@@ -1147,12 +1149,13 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
         body.push((rc(l(MX), by(278), l(MX + 44), by(306)), Hit::PatPrev));
         body.push((rc(right - l(44), by(278), right, by(306)), Hit::PatNext));
     }
-    // Compact import / custom image buttons and the imageres.dll note.
+    // Compact import / custom image / blur-only buttons and the imageres.dll note.
     if pg.tab == 0 {
         body.push((rc(l(MX), by(312), l(MX + 140), by(342)), Hit::CustomImage));
         body.push((rc(l(MX + 148), by(312), l(324 - MX), by(342)), Hit::ImportDll));
     } else {
-        body.push((rc(l(MX), by(312), l(324 - MX), by(342)), Hit::ImportDll));
+        body.push((rc(l(MX), by(312), l(MX + 132), by(342)), Hit::BlurOnlyBtn));
+        body.push((rc(l(MX + 140), by(312), l(324 - MX), by(342)), Hit::ImportDll));
     }
     // Background color: label row 386..408, 3x6 grid (48x32) 412..508, 18-chip hue strip 512..534.
     body.push((rc(right - l(58), by(386), right, by(408)), Hit::BgCustom));
@@ -1180,6 +1183,8 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
     for ch in 0..3 {
         body.push((rc(l(MX), by(782 + ch * 34) - l(4), l(324 - MX), by(796 + ch * 34) + l(4)), Hit::Track(ch as u8)));
     }
+    // Blur-only background switch row (always reachable regardless of Default / 8.1 / 8 tab).
+    body.push((rc(l(MX), by(874), right, by(906)), Hit::BlurOnlySwitch));
     let body_top = l(HEADER_L + 38);
     let body_bottom = h;
     let max_s = (l(HEADER_L + CONTENT_BOTTOM_L) - body_bottom).max(0);
@@ -1816,6 +1821,18 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     } else if hot == hit {
                         GdipDrawRectangleI(g, pen_ring, r.left, r.top, r.right - r.left, r.bottom - r.top);
                     }
+                }
+                Hit::BlurOnlyBtn => {
+                    let active = p.blur_only;
+                    let fillc = if active { style::mix(p.accent, WHITE, 0.15) } else if hot == hit { style::mix(p.accent, 0, 0.32) } else { style::mix(p.accent, 0, 0.52) };
+                    draw::round(dc, r, fillc, l(4));
+                    let label = lbl("Blur only", t!("Только размытие", "Blur only", ja: "ぼかしのみ", pt: "Só desfoque", zh: "仅模糊"));
+                    draw::text(dc, label, rc(r.left + l(4), r.top, r.right - l(4), r.bottom), WHITE, fonts.small, DT_CENTER | DT_END_ELLIPSIS);
+                }
+                Hit::BlurOnlySwitch => {
+                    let track = rc(right - l(44), r.top + l(5), right, r.top + l(27));
+                    paint_switch_anim(g, 4u32, track, p.blur_only, p.accent, scale);
+                    draw::text(dc, lbl("Blur-only background (system blur)", t!("Только размытие (системное)", "Blur-only background (system blur)", ja: "ぼかしのみ（システムぼかし）", pt: "Fundo só desfoque (sistema)", zh: "仅模糊背景（跟随系统模糊）")), rc(r.left + l(2), r.top, track.left - l(8), r.bottom), WHITE, fonts.label, DT_LEFT | DT_END_ELLIPSIS);
                 }
                 Hit::CustomImage | Hit::ImportDll => {
                     let fillc = if hot == hit { style::mix(p.accent, 0, 0.32) } else { style::mix(p.accent, 0, 0.52) };
@@ -2954,6 +2971,15 @@ unsafe fn activate(h: HWND, hit: Hit) {
             winaccent::apply_global_accent_setting(on, acc);
             InvalidateRect(h, null(), 0);
         }
+        Hit::BlurOnlyBtn | Hit::BlurOnlySwitch => {
+            qcards::close();
+            let next_p = with(|s| {
+                s.model.p.blur_only = !s.model.p.blur_only;
+                s.model.p
+            });
+            start81::commit_person_from_pane(next_p);
+            InvalidateRect(h, null(), 0);
+        }
         Hit::CustomImage | Hit::ImportDll => {
             qcards::close();
             with(|s| s.modal = true);
@@ -3004,7 +3030,13 @@ unsafe fn activate(h: HWND, hit: Hit) {
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-    if m == style::msg() {
+    if m == style::msg() || m == WM_SETTINGCHANGE {
+        if IsWindowVisible(h) != 0 {
+            let (rest, fade) = with(|s| (s.rest, s.fade));
+            let own = draw::glass_on(h, rest);
+            with(|s| s.own = own);
+            draw::set_fade(h, fade);
+        }
         // Internal WinRust style broadcast (topbar accent or external Windows accent adopted by winaccent): refresh view.
         start81::reload_person_from_store();
         let p = start81::person_snapshot();

@@ -40,6 +40,48 @@ pub(super) unsafe fn frosted_layer(dc: HDC, cr: RECT, flat: bool) {
     }
 }
 
+/// Key and optional own-blur (`Wallpaper`, `Frosted`, `Live`) screen rect for `bg_layer` under `Part::Taskbar`.
+pub(super) unsafe fn bar_own_state(hwnd: HWND) -> (u64, Option<RECT>) {
+    let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+    let eff = winrust_common::glass::effective();
+    if style().glass() || !eff.own() || hwnd.is_null() {
+        return (0, None);
+    }
+    let mut wr: RECT = zeroed();
+    GetWindowRect(hwnd, &mut wr);
+    if wr.right <= wr.left || wr.bottom <= wr.top {
+        return (0, None);
+    }
+    let k = super::surface::key_of((
+        eff as u8,
+        winrust_common::glass::strength(),
+        winrust_common::glass::accent_tint(),
+        i18n::style::bar_opacity(),
+        winrust_common::glass::live_gen(),
+        format!("{:?}", winrust_common::wallpaper::stamp()),
+        [wr.left, wr.top, wr.right, wr.bottom],
+    ));
+    (k, Some(wr))
+}
+
+pub(super) unsafe fn paint_bar_own_layer(dc: HDC, cr: RECT, wr: RECT, flat: bool) -> bool {
+    let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+    let p = pal();
+    if !winrust_common::glass::paint_own(dc, wr, p.bg, style().light()) {
+        return false;
+    }
+    if !flat {
+        if vert() {
+            let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
+            fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: cr.bottom }, p.line, 0);
+        } else {
+            let edge = if at_top() { cr.bottom - 1 } else { 0 };
+            fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, p.line, 0);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::glow_row;

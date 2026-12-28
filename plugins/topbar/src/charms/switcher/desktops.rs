@@ -411,20 +411,27 @@ fn card_close_rect(card: RECT) -> RECT {
     rc(card.right - sc(24), card.top + sc(1), card.right - sc(2), card.top + sc(CARD_BAND - 1))
 }
 
+thread_local! {
+    static THUMB_RECTS: std::cell::RefCell<Vec<Option<RECT>>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
-    BROWSER.with_borrow_mut(|state| {
+    BROWSER.with_borrow_mut(|state| THUMB_RECTS.with_borrow_mut(|nearby| {
         let Some(state) = state else { return };
         let top = state.top();
         let margin = sc(BOX_H * 2);
-        let mut nearby = vec![None; state.entries.len()];
-        for &(index, mut rect) in &state.cards {
+        nearby.clear();
+        nearby.resize(state.entries.len(), None);
+        let first = state.cards.partition_point(|(_, rect)| rect.bottom <= state.scroll + top - margin);
+        for &(index, mut rect) in &state.cards[first..] {
+            if rect.top >= state.scroll + state.height + margin { break; }
             rect.top -= state.scroll;
             rect.bottom -= state.scroll;
             if rect.bottom > top - margin && rect.top < state.height + margin {
                 nearby[index] = Some(rc(rect.left + sc(3), rect.top + sc(CARD_BAND + 3), rect.right - sc(3), rect.bottom - sc(19)));
             }
         }
-        for (entry, rect) in state.entries.iter_mut().zip(nearby) {
+        for (entry, rect) in state.entries.iter_mut().zip(nearby.iter().copied()) {
             let Some(rect) = rect else {
                 if let Some((thumb, _)) = entry.thumb.take().filter(|(thumb, _)| *thumb != 0) {
                     DwmUnregisterThumbnail(thumb);
@@ -457,7 +464,7 @@ pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
                 entry.thumb_visible = true;
             }
         }
-    });
+    }));
 }
 
 unsafe fn refresh(window: HWND) {
@@ -500,10 +507,11 @@ pub(super) unsafe fn paint(dc: HDC) {
                 if y + sc(20) < top || y >= state.height { continue; }
                 draw::text(dc, &state.entries[index].label, rc(sc(11), y, state.width - sc(11), y + sc(20)), colors.text, font, DT_LEFT | DT_END_ELLIPSIS);
             }
-            for &(index, mut rect) in &state.cards {
+            let first = state.cards.partition_point(|(_, rect)| rect.bottom <= state.scroll + top);
+            for &(index, mut rect) in &state.cards[first..] {
                 rect.top -= state.scroll;
+                if rect.top >= state.height { break; }
                 rect.bottom -= state.scroll;
-                if rect.bottom <= top || rect.top >= state.height { continue; }
                 let entry = &state.entries[index];
                 draw::round(dc, rect, if state.active == Some(index) { colors.active } else { colors.hover }, sc(6));
                 #[cfg(test)]
@@ -866,7 +874,10 @@ unsafe fn confirm(window: HWND, index: usize) {
 pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: i32) -> Option<LRESULT> {
     match message {
         WM_TIMER if wp == SCROLL => {
-            let moving = BROWSER.with_borrow_mut(|state| state.as_mut().is_some_and(|state| {
+            let (moving, changed) = BROWSER.with_borrow_mut(|state| {
+                let Some(state) = state.as_mut() else { return (false, false); };
+                let previous = state.scroll;
+                let moving =
                 if let Some((pos, last)) = SCROLL_WHEEL_POS.get() {
                     let dt = (last.elapsed().as_secs_f32() * 1000.0).clamp(1.0, 64.0);
                     let n = winrust_common::scroll::chase_step(pos, state.scroll_target as f32, dt, winrust_common::scroll::WHEEL_CHASE_TAU_MS);
@@ -881,10 +892,11 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                     state.scroll += if remaining.abs() <= 3 { remaining } else { remaining / 3 };
                     state.scrolling = state.scroll != state.scroll_target;
                     state.scrolling
-                }
-            }));
+                };
+                (moving, state.scroll != previous)
+            });
             if !moving { KillTimer(window, SCROLL); }
-            refresh(window);
+            if changed { refresh(window); }
         }
         WM_TIMER if wp == LOAD => { KillTimer(window, LOAD); load(window); }
         WM_TIMER if wp == HOLD_MENU => {

@@ -362,6 +362,16 @@ unsafe fn paint(window: HWND, target: HDC) {
 }
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if m == style::msg() || m == WM_SETTINGCHANGE {
+        if IsWindowVisible(h) != 0 {
+            let (rest, fade) = with(|s| (s.rest, s.fade));
+            let own = draw::glass_on(h, rest);
+            with(|s| s.own = own);
+            draw::set_fade(h, fade);
+            InvalidateRect(h, null(), 0);
+        }
+        return 0;
+    }
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
     if m == WM_TIMER && wp == desktops::ACTION { desktops::action_tick(h); return 0; }
     if desktops::active() && is_open() && !desktops::modal() {

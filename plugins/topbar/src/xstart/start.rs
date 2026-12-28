@@ -123,13 +123,13 @@ static ICON_WORKER: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<IconK
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
         while let Ok((path, px)) = rx.recv() {
-            if cached_icon(&path, px).is_none() {
+            let ready = cached_icon(&path, px).is_some() || {
                 let icon = unsafe { load_icon(&path, px) };
-                cache_icon((path.clone(), px), icon);
-            }
+                !cache_icon((path.clone(), px), icon).is_null()
+            };
             QUEUED_ICONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(path, px));
             let hwnd = ICON_WINDOW.load(Relaxed) as HWND;
-            if !hwnd.is_null() { unsafe { PostMessageW(hwnd, super::WM_START_ICONS, 0, 0) }; }
+            if ready && !hwnd.is_null() { unsafe { PostMessageW(hwnd, super::WM_START_ICONS, 0, 0) }; }
         }
         if com { unsafe { CoUninitialize() }; }
     }).ok().map(|_| tx)
@@ -325,6 +325,7 @@ pub(super) fn begin() {
     VIEW.set(View::Home);
     POWER.set(false);
     USERM.set(false);
+    cancel_tile_drag();
     LIFT.set(None);
     RENAME.set(None);
     GROUP_PICK.with_borrow_mut(|p| *p = None);
@@ -844,7 +845,7 @@ unsafe fn load_icon(path: &[u16], px: i32) -> HICON {
 }
 
 /// Keeps the first successful handle if the worker and painter loaded the same icon at once.
-fn cached_icon(path: &[u16], px: i32) -> Option<HICON> {
+pub(super) fn cached_icon(path: &[u16], px: i32) -> Option<HICON> {
     ICON2.lock().unwrap_or_else(|e| e.into_inner()).get(&px)?.get(path).copied().map(|ic| ic as HICON)
 }
 
@@ -1182,6 +1183,14 @@ fn tile_background() -> u32 {
 /// shows: the live face of the app (livetile.rs: Windows' tile notifications, the feed folder, the calendar and clock
 /// faces) or the icon in the middle (bigger on large tiles) and the name at the bottom left (not on small tiles); the
 /// badge; the hover glow and the keyboard mark follow the tile's rounded corners.
+pub(super) fn tile_icon_px(size: TileSize) -> i32 {
+    sc(match size {
+        TileSize::Small => 24,
+        TileSize::Medium | TileSize::Wide => 32,
+        TileSize::Large => 48,
+    })
+}
+
 pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<usize>, rc: RECT, app: &(String, Vec<u16>), size: TileSize) {
     let on = cx.over == Some(a);
     let rad = tile_rad();
@@ -1217,11 +1226,7 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
             _ => false,
         };
         if !logo_drawn {
-            let ipx = match size {
-                TileSize::Small => sc(24),
-                TileSize::Medium | TileSize::Wide => sc(32),
-                TileSize::Large => sc(48),
-            };
+            let ipx = tile_icon_px(size);
             let iy = rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8);
             icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
         }
@@ -1533,7 +1538,6 @@ fn inside(rc: RECT, x: i32, y: i32) -> bool {
 thread_local! {
     /// True when finger pan/view-swipe moved pixels since the last timer-2 frame (coalesces raw touch report bursts).
     static TOUCH_FRAME_DIRTY: Cell<bool> = const { Cell::new(false) };
-    static DWM_FLUSH_FN: Cell<Option<unsafe extern "system" fn() -> i32>> = const { Cell::new(None) };
 }
 
 /// True when a finger pan/view-swipe moved pixels since timer 2 last scheduled a touch frame.
@@ -1546,38 +1550,12 @@ pub(super) fn clear_touch_frame_dirty() {
     TOUCH_FRAME_DIRTY.set(false);
 }
 
-/// True while a finger pan, fling/spring-back, wheel glide or view-swipe motion is running (drives DwmFlush vsync lock).
+/// True while a finger pan, fling/spring-back, wheel glide or view-swipe motion is running.
 pub(super) fn scroll_motion_active() -> bool {
     PRESS.get().is_some_and(|p| p.dragging)
         || PANS.get().iter().any(Option::is_some)
         || WHEEL_ACTIVE.get().iter().any(|&b| b)
         || view_swipe_visual_active()
-}
-
-/// Waits for the next DWM composition frame (`dwmapi.dll!DwmFlush`, dynamically resolved like winmm's timer functions).
-/// Called from timer 2 before invalidating so frame presents lock to the display refresh instead of drifting.
-pub(super) fn dwm_flush() {
-    type FlushFn = unsafe extern "system" fn() -> i32;
-    let f = DWM_FLUSH_FN.with(|c| {
-        if let Some(f) = c.get() {
-            return Some(f);
-        }
-        let found: Option<FlushFn> = unsafe {
-            use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
-            let dll: Vec<u16> = "dwmapi.dll".encode_utf16().chain([0]).collect();
-            let h = LoadLibraryExW(dll.as_ptr(), std::ptr::null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32);
-            if h.is_null() {
-                None
-            } else {
-                GetProcAddress(h, b"DwmFlush\0".as_ptr()).map(|p| std::mem::transmute::<_, FlushFn>(p))
-            }
-        };
-        c.set(found);
-        found
-    });
-    if let Some(f) = f {
-        unsafe { f(); };
-    }
 }
 
 fn set_scroll(id: u8, v: i32) {
@@ -1777,6 +1755,14 @@ pub(super) fn end() {
 /// The mouse wheel at (x, y) (client px; fly's WM_MOUSEWHEEL): 3 lines' worth per notch (finer wheels in step), in the area
 /// under the pointer, else the first one.
 pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) -> bool {
+    wheel_at_source(delta, horizontal, horizontal || (delta != 0 && delta % 120 != 0), x, y)
+}
+
+/// Wheel handler distinguishing physical mouse wheel (`touchpad == false`) from Precision Touchpad (`touchpad == true`).
+/// On Windows 8.1 Start, discrete mouse wheels scroll Home tiles and All Apps horizontally only (never switching views;
+/// the arrow button opens All Apps), while touchpad two-finger vertical swipes keep switching Home <-> All Apps and
+/// touchpad horizontal pans keep gliding columns horizontally.
+pub(super) fn wheel_at_source(delta: i32, horizontal: bool, touchpad: bool, x: i32, y: i32) -> bool {
     if delta == 0 || alphabet_open() || item_launching() { return false; }
     // The 8.1 legacy Personalize pane scrolls its own vertical area and nothing else.
     if personalizing() {
@@ -1785,11 +1771,9 @@ pub(super) fn wheel_at(delta: i32, horizontal: bool, x: i32, y: i32) -> bool {
         }
         return false;
     }
-    // Windows 8.1 gesture (pre-Kit-82 behaviour, lost in Kit 82): a vertical wheel notch / touchpad swipe DOWN on Home
-    // opens All Apps, and swipe UP in All Apps returns Home. Touchpad micro-deltas accumulate to a 110-unit threshold
-    // and a 420 ms lockout after switching stops one flick's inertia tail from flipping straight back. Horizontal
-    // wheel (`WM_MOUSEHWHEEL`) still glides the columns smoothly; other Start models glide their area below.
-    if MODEL.get() == StartMenu::Win81 && !horizontal {
+    // Windows 8.1 touchpad vertical two-finger swipe: swipe DOWN on Home opens All Apps, swipe UP in All Apps returns
+    // Home. Discrete mouse wheels (`!touchpad`) skip this and scroll horizontally through `wheel_area` below.
+    if MODEL.get() == StartMenu::Win81 && !horizontal && touchpad {
         if !POWER.get() && !USERM.get() && !pressing() && !super::start81::appbar_open() && QUERY.with_borrow(|q| q.is_empty()) {
             let now = unsafe { now_ms() };
             if let Some(next_lock) = wheel_view_still_locked(WHEEL_VIEW_LOCK.get(), now, 200) {
@@ -2065,6 +2049,60 @@ mod wheel_frac_tests {
         SCROLLS.set([0; AREAS_MAX as usize]);
         MODEL.set(StartMenu::Win11);
     }
+
+    #[test]
+    fn win81_mouse_wheel_scrolls_horizontally_only_while_touchpad_keeps_vertical_view_swipe() {
+        use super::*;
+        MODEL.set(StartMenu::Win81);
+        QUERY.with_borrow_mut(|q| q.clear());
+        LIFT.set(None);
+        PRESS.set(None);
+        POWER.set(false);
+        USERM.set(false);
+        ALPHABET.set(None);
+        WHEEL_VIEW_ACC.set((0, 0));
+        WHEEL_VIEW_LOCK.set(0);
+        SCROLLS.set([0; AREAS_MAX as usize]);
+        WHEEL_TO.set([0.0; AREAS_MAX as usize]);
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        WHEEL_REM.set([0.0; AREAS_MAX as usize]);
+        AREAS.set(vec![Area { id: 0, rc: RECT { left: 0, top: 150, right: 1920, bottom: 960 }, max: 3000, horizontal: true }]);
+
+        // Physical mouse wheel DOWN (-120) on Home scrolls horizontally right, NEVER switches to AllApps.
+        set_view(View::Home);
+        assert!(wheel_at_source(-120, false, false, 400, 400));
+        assert_eq!(VIEW.get(), View::Home, "mouse wheel down on Home must stay on Home");
+        let home_target = if WHEEL_ACTIVE.get()[0] { WHEEL_TO.get()[0] } else { SCROLLS.get()[0] as f32 };
+        assert!(home_target > 100.0, "mouse wheel down must scroll Home horizontally right: {home_target}");
+
+        // Physical mouse wheel UP (+120) in AllApps scrolls horizontally left, NEVER switches back to Home.
+        set_view(View::AllApps);
+        SCROLLS.set([600, 0, 0, 0]);
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        assert!(wheel_at_source(120, false, false, 400, 400));
+        assert_eq!(VIEW.get(), View::AllApps, "mouse wheel up in AllApps must stay in AllApps");
+        let apps_target = if WHEEL_ACTIVE.get()[0] { WHEEL_TO.get()[0] } else { SCROLLS.get()[0] as f32 };
+        assert!(apps_target < 600.0, "mouse wheel up must scroll AllApps horizontally left: {apps_target}");
+
+        // Precision Touchpad vertical two-finger swipe (`touchpad = true`) still switches Home -> AllApps -> Home.
+        set_view(View::Home);
+        VIEW_AT.set(0);
+        WHEEL_VIEW_ACC.set((0, 0));
+        WHEEL_VIEW_LOCK.set(0);
+        assert!(!wheel_at_source(-60, false, true, 400, 400));
+        assert!(wheel_at_source(-60, false, true, 400, 400));
+        assert_eq!(VIEW.get(), View::AllApps, "touchpad vertical swipe down must still switch to AllApps");
+        VIEW_AT.set(0);
+        WHEEL_VIEW_LOCK.set(0);
+        assert!(!wheel_at_source(60, false, true, 400, 400));
+        assert!(wheel_at_source(60, false, true, 400, 400));
+        assert_eq!(VIEW.get(), View::Home, "touchpad vertical swipe up must still return Home");
+
+        WHEEL_ACTIVE.set([false; AREAS_MAX as usize]);
+        AREAS.set(Vec::new());
+        SCROLLS.set([0; AREAS_MAX as usize]);
+        MODEL.set(StartMenu::Win11);
+    }
 }
 
 /// How far area `id` is scrolled now (px).
@@ -2246,8 +2284,6 @@ struct Lift {
     gy: i32,
     x: i32, // the pointer now
     y: i32,
-    sx: i32, // the pointer when the tiles last changed places
-    sy: i32,
     moved: bool,
 }
 
@@ -2423,9 +2459,43 @@ fn drag_liftable(a: Act) -> Option<usize> {
 }
 
 fn lift_begin(k: usize, rc: RECT, x: i32, y: i32) {
-    LIFT.set(Some(Lift { k, gx: x - rc.left, gy: y - rc.top, x, y, sx: x, sy: y, moved: false }));
+    LIFT.set(Some(Lift { k, gx: x - rc.left, gy: y - rc.top, x, y, moved: false }));
+    match MODEL.get() {
+        StartMenu::Win81 => super::start81::drag_begin(k),
+        StartMenu::Win10 => super::start10::drag_begin(k),
+        _ => {}
+    }
     POWER.set(false);
     USERM.set(false);
+}
+
+/// Drops a drag preview without persisting anything (cancel, unmoved release, menu or view change).
+fn cancel_tile_drag() {
+    match MODEL.get() {
+        StartMenu::Win81 => super::start81::drag_cancel(),
+        StartMenu::Win10 => super::start10::drag_cancel(),
+        _ => {}
+    }
+}
+
+/// Commits the drag preview once on drop; the caller still saves pins, groups and positions.
+fn commit_tile_drag() {
+    match MODEL.get() {
+        StartMenu::Win81 => { super::start81::drag_commit(); }
+        StartMenu::Win10 => { super::start10::drag_commit(); }
+        _ => {}
+    }
+}
+
+/// Changes a tile's size. On 8.1 and 10 the tile stays in its cell and colliding neighbours cascade along the model's
+/// flow; the painted layout is the source of truth, with a plain size change as fallback before the first paint.
+pub(super) fn resize_tile(path: &str, s: TileSize) {
+    match MODEL.get() {
+        StartMenu::Win81 if super::start81::resize_cascade(&[path.to_string()], s) => return,
+        StartMenu::Win10 if super::start10::resize_cascade(&[path.to_string()], s) => return,
+        _ => {}
+    }
+    set_tile_size(path, s);
 }
 
 /// The lifted tile's place in the pin order (the model leaves its slot empty and calls `lift_draw` last).
@@ -2434,6 +2504,7 @@ pub(super) fn lifted() -> Option<usize> {
 }
 
 pub(super) fn clear_lift() {
+    cancel_tile_drag();
     LIFT.set(None);
 }
 
@@ -2460,6 +2531,20 @@ pub(super) fn client_wh() -> (i32, i32) {
 /// Partial dirty rect for the last `drag` call when only the lifted sprite moved (no cell change / no area scroll).
 pub(super) fn take_drag_dirty() -> Option<RECT> {
     DRAG_DIRTY.take()
+}
+
+pub(super) fn lift_info(d: &Data, step: i32, gap: i32, cw_px: i32, ch_px: i32) -> Option<(usize, bool, TileSize, RECT)> {
+    let l = LIFT.get()?;
+    let is_desktop = d.pinned.get(l.k).copied() == Some(DESKTOP_PIN_IDX);
+    let size = if is_desktop {
+        tile_size_or("desktop", TileSize::Wide)
+    } else {
+        d.item(LIST_PINNED, l.k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a)))
+    };
+    let (cw, ch) = size.cells();
+    let (w, h) = (cw * step - gap, ch * step - gap);
+    let rc = lift_rect_at(l.x, l.y, l.gx, l.gy, w, h, cw_px, ch_px);
+    Some((l.k, is_desktop, size, rc))
 }
 
 pub(super) unsafe fn lift_draw(dc: HDC, cx: &Ctx, f: &Fonts, d: &Data, step: i32, gap: i32) {
@@ -2692,6 +2777,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
                         _ => false,
                     };
                     if done {
+                        cancel_tile_drag();
                         LIFT.set(None);
                         PRESS.set(None); // the drop already grouped the tile: release must not click or open a menu
                         return true;
@@ -2699,35 +2785,8 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
                 }
             }
         } else {
-            enum Spot {
-                Pin(usize),
-                Group(usize),
-            }
-            let over = hit(x, y).and_then(|(_, a)| match a {
-                Act::Item(LIST_PINNED, j) => Some(Spot::Pin(j)),
-                Act::Desktop => super::pin_index(DESKTOP_PIN_PATH).map(Spot::Pin),
-                Act::Model(n) if n >= M_GROUP => group_caption_at(Act::Model(n)).map(Spot::Group),
-                _ => None,
-            });
-            if let Some(spot) = over {
-                // (a little way from the last change, so tiles of different sizes do not flip back and forth)
-                if (x - l.sx).abs() >= sc(20) || (y - l.sy).abs() >= sc(20) {
-                    let moved_path = super::pins().get(l.k).cloned();
-                    let done = match spot {
-                        Spot::Pin(j) if j != l.k => move_pin(l.k, j),
-                        Spot::Group(gi) => move_pin_to_group(l.k, gi),
-                        _ => false,
-                    };
-                    if done {
-                        if let Some(np) = moved_path.and_then(|p| super::pin_index(&p)) {
-                            l.k = np;
-                        }
-                        l.sx = x;
-                        l.sy = y;
-                        l.moved = true;
-                    }
-                }
-            }
+            // Windows 10: the preview is solved from the frozen snapshot in start10; nothing is persisted until drop.
+            super::start10::lift_place(l.k, l.gx, l.gy, x, y);
         }
         LIFT.set(Some(l));
         return true;
@@ -2872,10 +2931,12 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
         if let Some(l) = LIFT.take() {
             if l.moved {
                 input_trace("release after bar-hold tile drag: saving moved position, app bar kept");
+                commit_tile_drag();
                 super::pins_save();
                 groups_save();
                 positions_save();
             } else {
+                cancel_tile_drag();
                 input_trace("release after bar-hold lift without movement");
             }
         }
@@ -2884,10 +2945,12 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
     }
     if let Some(l) = LIFT.take() {
         if !l.moved {
+            cancel_tile_drag();
             let a = if super::pin_index(DESKTOP_PIN_PATH) == Some(l.k) { Act::Desktop } else { Act::Item(LIST_PINNED, l.k) };
             input_trace(&format!("release menu-after-lift action={a:?}"));
             return Some(Released::Menu(a));
         }
+        commit_tile_drag();
         super::pins_save();
         groups_save();
         positions_save();
@@ -2986,7 +3049,13 @@ pub(super) fn cancel_press() {
             super::start10::resize_end();
         }
     }
-    if LIFT.take().is_some_and(|l| l.moved) {
+    let moved = LIFT.take().is_some_and(|l| l.moved);
+    if moved {
+        commit_tile_drag();
+    } else {
+        cancel_tile_drag();
+    }
+    if moved {
         super::pins_save();
         groups_save();
         positions_save();
@@ -3084,7 +3153,7 @@ pub(super) fn set_tile_position(path: &str, group: usize, col: i32, row: i32) ->
     changed
 }
 
-fn forget_tile_position(path: &str) {
+pub(super) fn forget_tile_position(path: &str) {
     if POSITIONS.with_borrow_mut(|positions| positions.remove(&path.to_lowercase()).is_some()) {
         POSITIONS_VER.set(POSITIONS_VER.get().wrapping_add(1));
     }
@@ -3118,11 +3187,20 @@ fn pin_paths() -> Vec<String> {
 }
 
 /// Each tile's group number and the group titles now: the named groups, else the model's own of the last paint.
+/// Win10 never paints a pinned Desktop tile, so its ordinals (shared with the Win10 caption/group actions and saved
+/// cells) ignore desktop pins: `AUTO` holds positions in the desktop-less list and a desktop pin rides along in the
+/// group of the first painted tile instead of becoming a group of its own.
 fn gids() -> (Vec<usize>, Vec<String>) {
     let paths = pin_paths();
+    let win10 = MODEL.get() == StartMenu::Win10;
+    let idx: Vec<usize> = if win10 {
+        (0..paths.len()).filter(|&k| !paths[k].eq_ignore_ascii_case(DESKTOP_PIN_PATH)).collect()
+    } else {
+        (0..paths.len()).collect()
+    };
     let mut starts = named(&paths);
     if starts.is_empty() {
-        starts = AUTO.with_borrow(|a| a.iter().filter(|&&s| s < paths.len()).map(|&s| (s, String::new())).collect());
+        starts = AUTO.with_borrow(|a| a.iter().filter_map(|&s| idx.get(s).map(|&k| (k, String::new()))).collect());
     }
     if starts.first().map_or(true, |s| s.0 != 0) {
         starts.insert(0, (0, String::new()));
@@ -3133,7 +3211,29 @@ fn gids() -> (Vec<usize>, Vec<String>) {
             *x = n;
         }
     }
-    (g, starts.into_iter().map(|s| s.1).collect())
+    let mut titles: Vec<String> = starts.into_iter().map(|s| s.1).collect();
+    if win10 && idx.len() < paths.len() {
+        if let Some(&first) = idx.first() {
+            let mut remap = vec![usize::MAX; titles.len()];
+            let mut compact: Vec<String> = Vec::new();
+            for &k in &idx {
+                let old = g[k];
+                if remap.get(old).copied() == Some(usize::MAX) {
+                    remap[old] = compact.len();
+                    compact.push(titles.get(old).cloned().unwrap_or_default());
+                }
+                g[k] = remap[old];
+            }
+            let ord = g[first];
+            for (k, slot) in g.iter_mut().enumerate() {
+                if !idx.contains(&k) {
+                    *slot = ord;
+                }
+            }
+            titles = compact;
+        }
+    }
+    (g, titles)
 }
 
 /// Keeps the groups as `gids` says for the pin order now (each run of one number is a group).
@@ -3151,21 +3251,28 @@ fn gids_store(gids: &[usize], titles: &[String]) {
 }
 
 /// The tile groups of the pinned apps for a model's paint: (first tile, one past the last, title; empty = the model's
-/// own word). `auto`: where the model starts its groups when the user named none.
-pub(super) fn tile_groups(d: &Data, auto: &[usize], pin_idx: &[usize]) -> Vec<(usize, usize, String)> {
-    let paths: Vec<String> = pin_idx.iter().filter_map(|&k| d.item(LIST_PINNED, k).map(|a| Data::path_of(a).to_lowercase())).collect();
-    let mut starts = named(&paths);
-    if starts.is_empty() {
+/// own word), in `pin_idx` order. `auto`: where the model starts its groups when the user named none (indices into
+/// `pin_idx`). Keeps `AUTO` and derives the ranges from `gids`, so the painted captions and `pin_group_ordinal` always
+/// agree (Win10's desktop-less `pin_idx` included).
+pub(super) fn tile_groups(_d: &Data, auto: &[usize], pin_idx: &[usize]) -> Vec<(usize, usize, String)> {
+    if named(&pin_paths()).is_empty() {
         AUTO.with_borrow_mut(|a| {
             a.clear();
             a.extend_from_slice(auto);
         });
-        starts = auto.iter().map(|&s| (s, String::new())).collect();
     }
-    if starts.first().map_or(true, |s| s.0 != 0) {
-        starts.insert(0, (0, String::new()));
+    let (g, titles) = gids();
+    let mut out: Vec<(usize, usize, String)> = Vec::new();
+    let mut start = 0;
+    for i in 1..=pin_idx.len() {
+        let ended = i == pin_idx.len() || g.get(pin_idx[i]).copied() != g.get(pin_idx[start]).copied();
+        if ended {
+            let ord = g.get(pin_idx[start]).copied().unwrap_or(0);
+            out.push((start, i, titles.get(ord).cloned().unwrap_or_default()));
+            start = i;
+        }
     }
-    (0..starts.len()).map(|i| (starts[i].0, starts.get(i + 1).map_or(paths.len(), |n| n.0), starts[i].1.clone())).filter(|g| g.1 > g.0).collect()
+    out
 }
 
 /// Pure plan: pin `k` moves into group `target_gi` at post-removal pin index `j_hint` (clamped to that group's span).
@@ -3514,6 +3621,7 @@ pub(super) fn group_pick_has(path: &str) -> bool {
 }
 
 pub(super) fn begin_group_pick() {
+    cancel_tile_drag();
     LIFT.set(None);
     PRESS.set(None);
     RENAME.set(None);
@@ -3626,6 +3734,7 @@ pub(super) unsafe fn group_menu(hw: HWND, gi: usize, x: i32, y: i32) -> bool {
         return false;
     }
     PRESS.set(None);
+    cancel_tile_drag();
     LIFT.set(None);
     USERM.set(false);
     let mut m = Menu::new();
@@ -3655,6 +3764,7 @@ pub(super) unsafe fn empty_space_menu(hw: HWND, x: i32, y: i32) -> bool {
         return false;
     }
     PRESS.set(None);
+    cancel_tile_drag();
     LIFT.set(None);
     let mut m = Menu::new();
     m.item(1, "", t!("Новая группа", "New group", ja: "新しいグループ", pt: "Novo grupo", zh: "新建组"));
@@ -3882,6 +3992,7 @@ pub(super) fn item_launching() -> bool {
 pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> bool {
     use winrust_common::menu::{Menu, At, Pick}; use crate::xstart::ctx_popup as popup;
     PRESS.set(None); // the menu takes the button-up of any press
+    cancel_tile_drag();
     LIFT.set(None);
     let d = drawn();
     let Some(app) = d.item(list, i).cloned() else { return false };
@@ -3959,7 +4070,7 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             false // stay open: the list just changed
         }
         Pick::Item(id) if (10..=13).contains(&id) => {
-            set_tile_size(&path, TILE_SIZES[(id - 10) as usize]);
+            resize_tile(&path, TILE_SIZES[(id - 10) as usize]);
             false
         }
         Pick::Item(20) if !desktop => {

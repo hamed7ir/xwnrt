@@ -10,8 +10,27 @@
 //! - Device loss disables GPU until the next open; close and `WM_NCDESTROY` drop it on the UI thread.
 //! - Open traces identify the presenter and the `gpu-present` profile phase aggregates frame timing.
 
+pub(crate) mod applist;
+mod composition;
 mod device;
 mod present;
+pub(crate) mod scene;
+pub(crate) mod tiles;
+
+use windows::core::HRESULT;
+
+/// Initialization and presentation failures keep their exact API stage and HRESULT for the device collector.
+fn failure(stage: &str, hr: HRESULT) -> String {
+    format!("stage={stage} hr=0x{:08x}", hr.0 as u32)
+}
+
+fn os_failure(stage: &str, error: u32) -> String {
+    format!("stage={stage} hr=0x00000000 win32={error}")
+}
+
+fn missing_object(stage: &str) -> String {
+    format!("{} detail=null-object", failure(stage, windows::Win32::Foundation::E_FAIL))
+}
 
 #[allow(unused_imports)]
 pub(crate) use present::Presenter;
@@ -71,5 +90,25 @@ mod tests {
         assert_eq!(n, 640 * 480 * 4);
         assert_ne!(n.saturating_sub(1), frame_len(640, 480).unwrap_or(0));
         assert_ne!(n.saturating_add(4), frame_len(640, 480).unwrap_or(0));
+    }
+
+    #[test]
+    fn swap_modes_never_pair_sequential_bitblt_with_scaling_none() {
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
+        };
+        for (effect, scaling) in super::present::SWAP_MODES {
+            if effect == DXGI_SWAP_EFFECT_SEQUENTIAL {
+                assert_eq!(scaling, DXGI_SCALING_STRETCH, "DXGI rejects SCALING_NONE on SEQUENTIAL with 0x887a0001");
+            } else {
+                assert!(
+                    effect == DXGI_SWAP_EFFECT_FLIP_DISCARD || effect == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    "unexpected swap effect: {}",
+                    effect.0
+                );
+                assert_eq!(scaling, DXGI_SCALING_NONE);
+            }
+        }
     }
 }

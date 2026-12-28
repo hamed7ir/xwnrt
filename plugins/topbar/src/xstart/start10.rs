@@ -264,11 +264,6 @@ struct Group {
     rows: i32,
 }
 
-/// Packs each group's tiles into the first free spot of the group grid (6 columns normally, 8 with more_tiles).
-fn groups(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize], more: bool) -> Vec<Group> {
-    groups_cols(sizes, ranges, pin_idx, crate::charms::settings::group_cell_cols(more))
-}
-
 fn groups_cols(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize], cols: i32) -> Vec<Group> {
     debug_assert!(cols > 0 && cols <= 8);
     let mut out: Vec<Group> = Vec::new();
@@ -305,6 +300,482 @@ fn groups_cols(sizes: &[TileSize], ranges: &[(usize, usize)], pin_idx: &[usize],
     out
 }
 
+// ---------------------------------------------------------------- the Win10 tile grid (snapshot drag + resize)
+
+use super::tile_motion::{self as tm, Flow, Group as GridGroup, Tile as GridTile};
+
+/// Saved cells in the shared POSITIONS store are capped so a corrupt or foreign entry cannot grow the panel forever.
+const MAX_SAVED_ROW: i32 = 256;
+
+fn cell_ok(col: i32, row: i32, w: i32, h: i32, cols: i32) -> bool {
+    if col < 0 || row < 0 || col + w > cols || row + h > MAX_SAVED_ROW {
+        return false;
+    }
+    (w == 1 && h == 1) || (col % 2 == 0 && row % 2 == 0)
+}
+
+fn occ_mark(occ: &mut Vec<[bool; 8]>, col: i32, row: i32, w: i32, h: i32) {
+    while occ.len() < (row + h) as usize {
+        occ.push([false; 8]);
+    }
+    for r in row..row + h {
+        for c in col..col + w {
+            if c >= 0 && c < 8 && r >= 0 {
+                occ[r as usize][c as usize] = true;
+            }
+        }
+    }
+}
+
+fn occ_free(occ: &[[bool; 8]], col: i32, row: i32, w: i32, h: i32) -> bool {
+    if col < 0 || row < 0 || col + w > 8 {
+        return false;
+    }
+    for r in row..row + h {
+        let Some(line) = occ.get(r as usize) else { continue };
+        for c in col..col + w {
+            if line[c as usize] {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// First free cell slot below the fixed columns: row bands top to bottom, even columns for Medium/Wide/Large, any
+/// column for Small.
+fn first_free10(occ: &[[bool; 8]], cols: i32, w: i32, h: i32) -> (i32, i32) {
+    let step = if w == 1 && h == 1 { 1 } else { 2 };
+    for row in (0..).step_by(step) {
+        for col in (0..=(cols - w).max(0)).step_by(step) {
+            if occ_free(occ, col, row, w, h) {
+                return (col, row);
+            }
+        }
+    }
+    unreachable!()
+}
+
+fn size_of_cells(w: i32, h: i32) -> TileSize {
+    match (w, h) {
+        (1, 1) => TileSize::Small,
+        (4, 2) => TileSize::Wide,
+        (4, 4) => TileSize::Large,
+        _ => TileSize::Medium,
+    }
+}
+
+/// Pure Win10 layout: the base packer fills each group in the first free slot; a drag preview overrides the target
+/// group (a cross-group preview also carries the dragged tile into that group's layout); saved POSITIONS for the same
+/// group ordinal claim valid free cells; everything else keeps its base slot when still free or takes the first free one.
+fn compute_layout10(
+    sizes: &[TileSize],
+    ranges: &[(usize, usize)],
+    pin_idx: &[usize],
+    cols: i32,
+    preview: Option<&G10Preview>,
+    saved: &dyn Fn(usize) -> Option<(usize, i32, i32)>,
+) -> Vec<Group> {
+    let auto = groups_cols(sizes, ranges, pin_idx, cols);
+    let mut out = Vec::with_capacity(auto.len());
+    for (gi, base) in auto.into_iter().enumerate() {
+        let mut items = base.items;
+        let mut occ: Vec<[bool; 8]> = Vec::new();
+        let mut settled = vec![false; items.len()];
+        if let Some(pv) = preview.filter(|p| p.group == gi) {
+            for pt in &pv.tiles {
+                let (w, h) = (pt.w, pt.h);
+                if !cell_ok(pt.x, pt.y, w, h, cols) || !occ_free(&occ, pt.x, pt.y, w, h) {
+                    continue;
+                }
+                match items.iter().position(|it| it.k == pt.id) {
+                    Some(i) => {
+                        items[i].col = pt.x;
+                        items[i].row = pt.y;
+                        items[i].size = size_of_cells(w, h);
+                        settled[i] = true;
+                    }
+                    None => {
+                        items.push(Placed { k: pt.id, col: pt.x, row: pt.y, size: size_of_cells(w, h) });
+                        settled.push(true);
+                    }
+                }
+                occ_mark(&mut occ, pt.x, pt.y, w, h);
+            }
+        }
+        for i in 0..items.len() {
+            if settled[i] {
+                continue;
+            }
+            let (w, h) = items[i].size.cells();
+            let Some((sg, col, row)) = saved(items[i].k) else { continue };
+            if sg == gi && cell_ok(col, row, w, h, cols) && occ_free(&occ, col, row, w, h) {
+                items[i].col = col;
+                items[i].row = row;
+                occ_mark(&mut occ, col, row, w, h);
+                settled[i] = true;
+            }
+        }
+        for i in 0..items.len() {
+            if settled[i] {
+                continue;
+            }
+            let (w, h) = items[i].size.cells();
+            let (col, row) = if cell_ok(items[i].col, items[i].row, w, h, cols) && occ_free(&occ, items[i].col, items[i].row, w, h) {
+                (items[i].col, items[i].row)
+            } else {
+                first_free10(&occ, cols, w, h)
+            };
+            items[i].col = col;
+            items[i].row = row;
+            occ_mark(&mut occ, col, row, w, h);
+            settled[i] = true;
+        }
+        let rows = items.iter().map(|it| it.row + it.size.cells().1).max().unwrap_or(0);
+        out.push(Group { items, rows });
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+struct G10TileSnap {
+    id: usize,
+    path: String,
+    w: i32,
+    h: i32,
+    col: i32,
+    row: i32,
+}
+
+#[derive(Clone, Debug)]
+struct G10GroupSnap {
+    group: usize,
+    tiles: Vec<G10TileSnap>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct G10PreviewTile {
+    id: usize,
+    path: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct G10Preview {
+    group: usize,
+    tiles: Vec<G10PreviewTile>,
+}
+
+/// Frozen layout captured at lift start; `preview` is recomputed from it on each drag frame, never persisted.
+struct Drag10 {
+    k: usize,
+    path: String,
+    source_group: usize,
+    cols: i32,
+    groups: Vec<G10GroupSnap>,
+    preview: Option<G10Preview>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Geo10Group {
+    group: usize,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+/// Screen/content geometry from the last paint: group grid rects in unscrolled content px, the tiles pane and its
+/// scroll offset at that paint.
+#[derive(Clone)]
+struct Geo10 {
+    groups: Vec<Geo10Group>,
+    step: i32,
+    gap: i32,
+    area: RECT,
+}
+
+/// The painted layout (with paths) for a resize cascading from the cells currently on screen.
+#[derive(Clone)]
+struct Lay10Snap {
+    cols: i32,
+    groups: Vec<G10GroupSnap>,
+}
+
+struct Ctx10 {
+    pin_idx: Vec<usize>,
+    sizes: Vec<TileSize>,
+    ranges: Vec<(usize, usize)>,
+    meta: Vec<(usize, usize, String)>,
+    cols: i32,
+}
+
+thread_local! {
+    static DRAG10: RefCell<Option<Drag10>> = const { RefCell::new(None) };
+    static GEO10: RefCell<Option<Geo10>> = const { RefCell::new(None) };
+    static LAY10: RefCell<Option<Lay10Snap>> = const { RefCell::new(None) };
+}
+
+fn auto_starts(sizes: &[TileSize], more: bool) -> Vec<usize> {
+    let mut auto = vec![0];
+    let mut cells = 0;
+    for (k, size) in sizes.iter().enumerate() {
+        if cells >= group_cell_cap(more) {
+            auto.push(k);
+            cells = 0;
+        }
+        let (w, h) = size.cells();
+        cells += w * h;
+    }
+    auto
+}
+
+fn ctx10(d: &Data, more: bool) -> Ctx10 {
+    let pin_idx: Vec<usize> = (0..d.pinned.len()).filter(|&k| d.pinned[k] != DESKTOP_PIN_IDX).collect();
+    let sizes: Vec<TileSize> = pin_idx.iter().map(|&k| d.item(LIST_PINNED, k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a)))).collect();
+    let auto = auto_starts(&sizes, more);
+    let meta = tile_groups(d, &auto, &pin_idx);
+    let ranges: Vec<(usize, usize)> = meta.iter().map(|g| (g.0, g.1)).collect();
+    let cols = crate::charms::settings::group_cell_cols(more);
+    Ctx10 { pin_idx, sizes, ranges, meta, cols }
+}
+
+fn saved10(d: &Data, k: usize) -> Option<(usize, i32, i32)> {
+    d.item(LIST_PINNED, k).and_then(|a| tile_position(&Data::path_of(a)))
+}
+
+fn layout10(d: &Data, more: bool, preview: Option<&G10Preview>) -> (Ctx10, Vec<Group>) {
+    let ctx = ctx10(d, more);
+    let gs = compute_layout10(&ctx.sizes, &ctx.ranges, &ctx.pin_idx, ctx.cols, preview, &|k| saved10(d, k));
+    (ctx, gs)
+}
+
+fn snapshots(d: &Data, gs: &[Group]) -> Vec<G10GroupSnap> {
+    let mut out = Vec::new();
+    for (gi, g) in gs.iter().enumerate() {
+        let mut tiles = Vec::new();
+        for p in &g.items {
+            let Some(app) = d.item(LIST_PINNED, p.k) else { continue };
+            let (w, h) = p.size.cells();
+            tiles.push(G10TileSnap { id: p.k, path: Data::path_of(app), w, h, col: p.col, row: p.row });
+        }
+        if !tiles.is_empty() {
+            out.push(G10GroupSnap { group: gi, tiles });
+        }
+    }
+    out
+}
+
+/// Captures the committed Win10 layout before a drag starts. Called from `lift_begin` on the UI thread.
+pub(super) fn drag_begin(k: usize) {
+    let d = unsafe { Data::now() };
+    let more = crate::charms::settings::tiles_flags().more_tiles;
+    let (ctx, gs) = layout10(d.as_ref(), more, None);
+    if !ctx.pin_idx.contains(&k) {
+        drag_cancel();
+        return;
+    }
+    let groups = snapshots(d.as_ref(), &gs);
+    let Some(source_group) = groups.iter().find(|g| g.tiles.iter().any(|t| t.id == k)).map(|g| g.group) else {
+        drag_cancel();
+        return;
+    };
+    let Some(path) = groups.iter().flat_map(|g| g.tiles.iter()).find(|t| t.id == k).map(|t| t.path.clone()) else {
+        drag_cancel();
+        return;
+    };
+    let st = Drag10 { k, path, source_group, cols: ctx.cols, groups, preview: None };
+    DRAG10.with_borrow_mut(|slot| *slot = Some(st));
+}
+
+/// Clears an active preview without touching persisted positions (release without movement, cancel, view change).
+pub(super) fn drag_cancel() {
+    DRAG10.with_borrow_mut(|slot| {
+        *slot = None;
+    });
+}
+
+/// One drag frame: recompute the target group's preview from the frozen snapshot only. Returns true when the preview
+/// changed; nothing is written to disk here.
+pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
+    let Some(geo) = GEO10.with_borrow(|g| g.clone()) else { return false };
+    if geo.groups.is_empty() || geo.step <= 0 || x < geo.area.left {
+        return false;
+    }
+    let scroll = scroll_of(1);
+    let preview = DRAG10.with_borrow(|slot| {
+        let st = slot.as_ref()?;
+        let t = st.groups.iter().flat_map(|g| g.tiles.iter()).find(|t| t.id == k)?;
+        let (cw, ch) = (t.w, t.h);
+        let (w_px, h_px) = (cw * geo.step - geo.gap, ch * geo.step - geo.gap);
+        let cx = (x - gx) as f32 + w_px as f32 * 0.5;
+        let cy = (y - gy + scroll) as f32 + h_px as f32 * 0.5;
+        let mut target: Option<Geo10Group> = None;
+        let mut best = f32::INFINITY;
+        for g in &geo.groups {
+            let qx = cx.clamp(g.left as f32, g.right as f32);
+            let qy = cy.clamp(g.top as f32, g.bottom as f32);
+            let d = (cx - qx) * (cx - qx) + (cy - qy) * (cy - qy);
+            if d < best {
+                best = d;
+                target = Some(*g);
+            }
+        }
+        let target = target?;
+        let target_col = ((cx - target.left as f32) / geo.step as f32 - cw as f32 * 0.5).round() as i32;
+        let target_row = ((cy - target.top as f32) / geo.step as f32 - ch as f32 * 0.5).round() as i32;
+        let (other, origin) = if target.group == st.source_group {
+            let src = st.groups.iter().find(|g| g.group == st.source_group)?;
+            let others: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+            let origin = src.tiles.iter().find(|t| t.id == k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h));
+            (others, origin)
+        } else {
+            let dst = st.groups.iter().find(|g| g.group == target.group)?;
+            (dst.tiles.iter().map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect(), None)
+        };
+        let grid = GridGroup::new(Flow::Vertical, 0, st.cols, other, origin);
+        let solved = grid.solve(k, cw, ch, target_col, target_row)?;
+        let mut tiles = Vec::with_capacity(solved.len());
+        for t in solved {
+            let path = if t.id == k {
+                st.path.clone()
+            } else {
+                st.groups.iter().flat_map(|g| g.tiles.iter()).find(|s| s.id == t.id).map(|s| s.path.clone()).unwrap_or_default()
+            };
+            tiles.push(G10PreviewTile { id: t.id, path, x: t.x, y: t.y, w: t.w, h: t.h });
+        }
+        Some(G10Preview { group: target.group, tiles })
+    });
+    let Some(preview) = preview else { return false };
+    DRAG10.with_borrow_mut(|slot| {
+        let Some(st) = slot.as_mut() else { return false };
+        if st.preview.as_ref() == Some(&preview) {
+            return false;
+        }
+        st.preview = Some(preview);
+        true
+    })
+}
+
+/// Commits the preview once on drop, compacts the target group vertically (and a source group the tile left), and
+/// clears the drag state. Persistence (`pins_save` / `groups_save` / `positions_save`) stays with the caller.
+pub(super) fn drag_commit() -> bool {
+    let Some(mut st) = DRAG10.with_borrow_mut(|slot| slot.take()) else { return false };
+    let Some(preview) = st.preview.take() else { return false };
+    let mut changed = false;
+    let target_group;
+    if preview.group != st.source_group {
+        let Some(k_now) = super::pin_index(&st.path) else { return false };
+        if !super::start::move_pin_to_group(k_now, preview.group) {
+            return false;
+        }
+        changed = true;
+        if let Some(src) = st.groups.iter().find(|g| g.group == st.source_group) {
+            let rest: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != st.k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+            for t in tm::compact(Flow::Vertical, &rest) {
+                let Some(path) = src.tiles.iter().find(|s| s.id == t.id).map(|s| s.path.clone()) else { continue };
+                let Some(k) = super::pin_index(&path) else { continue };
+                let Some(grp) = super::start::pin_group_ordinal(k) else { continue };
+                if set_tile_position(&path, grp, t.x, t.y) {
+                    changed = true;
+                }
+            }
+        }
+        target_group = preview.tiles.iter().find(|t| t.id != st.k).and_then(|t| super::pin_index(&t.path)).and_then(super::start::pin_group_ordinal)
+            .or_else(|| super::pin_index(&st.path).and_then(super::start::pin_group_ordinal))
+            .unwrap_or(preview.group);
+    } else {
+        target_group = super::pin_index(&st.path).and_then(super::start::pin_group_ordinal).unwrap_or(st.source_group);
+    }
+    let raw: Vec<GridTile> = preview.tiles.iter().map(|t| GridTile::new(t.id, t.x, t.y, t.w, t.h)).collect();
+    for t in tm::compact(Flow::Vertical, &raw) {
+        let Some(path) = preview.tiles.iter().find(|s| s.id == t.id).map(|s| s.path.clone()) else { continue };
+        let Some(k) = super::pin_index(&path) else { continue };
+        let grp = super::start::pin_group_ordinal(k).unwrap_or(target_group);
+        if set_tile_position(&path, grp, t.x, t.y) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Resizes selected tiles in place on Win10: each tile keeps its cell (snapped and clamped inside the group's columns),
+/// overlapping neighbours cascade down the vertical flow, the group compacts, and the settled cells are persisted under
+/// Win10 group ordinals when group membership survives the size change. Returns false when the Win10 layout is
+/// unavailable (the caller then changes the size plainly).
+pub(super) fn resize_cascade(paths: &[String], size: TileSize) -> bool {
+    let more = crate::charms::settings::tiles_flags().more_tiles;
+    let d = unsafe { Data::now() };
+    let (before_ctx, before_gs) = layout10(d.as_ref(), more, None);
+    let ids: Vec<usize> = paths.iter().filter_map(|p| {
+        let k = super::pin_index(p)?;
+        before_ctx.pin_idx.contains(&k).then_some(k)
+    }).collect();
+    if ids.is_empty() {
+        return false;
+    }
+    let mut groups = snapshots(d.as_ref(), &before_gs);
+    let (nw, nh) = size.cells();
+    let mut touched: Vec<usize> = Vec::new();
+    let mut changed_any = false;
+    for &id in &ids {
+        let Some(gi) = groups.iter().position(|g| g.tiles.iter().any(|t| t.id == id)) else { continue };
+        let Some(cur) = groups[gi].tiles.iter().find(|t| t.id == id).cloned() else { continue };
+        if cur.w == nw && cur.h == nh {
+            continue;
+        }
+        let others: Vec<GridTile> = groups[gi].tiles.iter().filter(|t| t.id != id).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+        let grid = GridGroup::new(Flow::Vertical, 0, before_ctx.cols, others, None);
+        let Some(solved) = grid.solve(id, nw, nh, cur.col, cur.row) else { continue };
+        let compacted = tm::compact(Flow::Vertical, &solved);
+        for t in &compacted {
+            if let Some(s) = groups[gi].tiles.iter_mut().find(|s| s.id == t.id) {
+                s.col = t.x;
+                s.row = t.y;
+                s.w = t.w;
+                s.h = t.h;
+            }
+        }
+        if !touched.contains(&gi) {
+            touched.push(gi);
+        }
+        changed_any = true;
+    }
+    if !changed_any {
+        return true;
+    }
+    for p in paths {
+        if super::pin_index(p).is_some_and(|k| before_ctx.pin_idx.contains(&k)) {
+            set_tile_size(p, size);
+        }
+    }
+    let d2 = unsafe { Data::now() };
+    let (_after_ctx, after_gs) = layout10(d2.as_ref(), more, None);
+    let same_membership = before_gs.len() == after_gs.len() && before_gs.iter().zip(&after_gs).all(|(a, b)| {
+        let mut ai: Vec<usize> = a.items.iter().map(|p| p.k).collect();
+        let mut bi: Vec<usize> = b.items.iter().map(|p| p.k).collect();
+        ai.sort_unstable();
+        bi.sort_unstable();
+        ai == bi
+    });
+    if same_membership {
+        for gi in touched {
+            let Some(grp) = groups.get(gi) else { continue };
+            for t in &grp.tiles {
+                set_tile_position(&t.path, grp.group, t.col, t.row);
+            }
+        }
+    } else {
+        for p in paths {
+            super::start::forget_tile_position(p);
+        }
+    }
+    true
+}
+
 fn group_title(i: usize, n: usize) -> String {
     if n > 1 && i > 0 { format!("{} {}", t_pinned(), i + 1) } else { t_pinned().to_string() }
 }
@@ -322,6 +793,8 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
     let mut len = sc(16);
     let pin_idx: Vec<usize> = (0..d.pinned.len()).filter(|&k| d.pinned[k] != DESKTOP_PIN_IDX).collect();
     if pin_idx.is_empty() {
+        GEO10.set(None);
+        LAY10.set(None);
         SelectObject(dc, f.small);
         text(dc, t_pinned(), rc(x0, top, x0 + sc(gw), top + sc(GROUP_CAP)), pal().text, DT_LEFT);
         let ph = rc(x0, top + sc(GROUP_CAP), x0 + sc(100), top + sc(GROUP_CAP + 100));
@@ -337,42 +810,46 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
         DrawTextW(dc, w.as_ptr(), -1, &mut hr, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX);
         len += sc(GROUP_CAP + 100 + 92);
     } else {
-        let sizes: Vec<TileSize> = pin_idx.iter().map(|&k| d.item(LIST_PINNED, k).map_or(TileSize::Medium, |a| tile_size(&Data::path_of(a)))).collect();
-        let mut auto = vec![0];
-        let mut cells = 0;
-        for (k, size) in sizes.iter().enumerate() {
-            if cells >= group_cell_cap(more_tiles) {
-                auto.push(k);
-                cells = 0;
-            }
-            let (w, h) = size.cells();
-            cells += w * h;
-        }
-        let meta = tile_groups(d, &auto, &pin_idx);
-        let ranges: Vec<(usize, usize)> = meta.iter().map(|g| (g.0, g.1)).collect();
-        let gs = groups(&sizes, &ranges, &pin_idx, more_tiles);
+        let ctx = ctx10(d, more_tiles);
+        let preview = DRAG10.with_borrow(|slot| slot.as_ref().and_then(|st| st.preview.clone()));
+        let gs = compute_layout10(&ctx.sizes, &ctx.ranges, &ctx.pin_idx, ctx.cols, preview.as_ref(), &|k| saved10(d, k));
         let mut colh = [0i32; 3]; // logical px
+        let mut geo_groups: Vec<Geo10Group> = Vec::with_capacity(gs.len());
+        let mut lay_groups: Vec<G10GroupSnap> = Vec::with_capacity(gs.len());
         for (gi, g) in gs.iter().enumerate() {
-            let c = (0..ncols as usize).min_by_key(|&c| colh[c]).unwrap_or(0);
+            let c = (0..ncols as usize).min_by_key(|&col| colh[col]).unwrap_or(0);
             let gx = x0 + sc(c as i32 * (gw + GROUP_GAP));
             let gy = top + sc(colh[c]);
             let gh = GROUP_CAP + g.rows * (CELL + GAP) - GAP;
             colh[c] += gh + GROUP_SKIP;
+            let title = ctx.meta.get(gi).map(|m| m.2.as_str()).unwrap_or("");
             let cap = rc(gx, gy, gx + sc(gw), gy + sc(GROUP_CAP));
             if visible(cap, area) {
-                group_caption(dc, cx, f.small, cap, gi, &meta[gi].2, &group_title(gi, gs.len()), pal().text);
+                group_caption(dc, cx, f.small, cap, gi, title, &group_title(gi, gs.len()), pal().text);
                 push_clipped(v, cap, area, Act::Model(M_GROUP + gi as u16));
             }
+            let tile_top = gy + sc(GROUP_CAP);
+            let content_top = tile_top + scroll; // unscrolled content px, like the drag's pointer center
+            geo_groups.push(Geo10Group {
+                group: gi,
+                left: gx,
+                top: content_top,
+                right: gx + sc(gw),
+                bottom: content_top + sc(g.rows * (CELL + GAP) - GAP),
+            });
+            let mut snap_tiles: Vec<G10TileSnap> = Vec::new();
             for p in &g.items {
                 let (tw, th) = p.size.cells();
-                let (px, py) = (gx + sc(p.col * (CELL + GAP)), gy + sc(GROUP_CAP + p.row * (CELL + GAP)));
+                let (px, py) = (gx + sc(p.col * (CELL + GAP)), tile_top + sc(p.row * (CELL + GAP)));
                 let r = rc(px, py, px + sc(tw * (CELL + GAP) - GAP), py + sc(th * (CELL + GAP) - GAP));
                 let a = Act::Item(LIST_PINNED, p.k);
                 keep_in_view(cx, base + p.k, r, 1);
+                let Some(app) = d.item(LIST_PINNED, p.k) else { continue };
+                snap_tiles.push(G10TileSnap { id: p.k, path: Data::path_of(app), w: tw, h: th, col: p.col, row: p.row });
                 if visible(r, area) {
                     if lifted() == Some(p.k) {
                         lift_slot(dc, r);
-                    } else if let Some(app) = d.item(LIST_PINNED, p.k) {
+                    } else {
                         tile(dc, cx, f, a, Some(base + p.k), r, app, p.size);
                         if group_pick_has(&Data::path_of(app)) {
                             fill_a(dc, r, pal().accent, 60, tile_rad());
@@ -382,7 +859,12 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
                     push_clipped(v, r, area, a);
                 }
             }
+            if !snap_tiles.is_empty() {
+                lay_groups.push(G10GroupSnap { group: gi, tiles: snap_tiles });
+            }
         }
+        GEO10.set(Some(Geo10 { groups: geo_groups, step: sc(CELL + GAP), gap: sc(GAP), area }));
+        LAY10.set(Some(Lay10Snap { cols: ctx.cols, groups: lay_groups }));
         len += sc(colh.iter().copied().max().unwrap_or(0));
     }
     for &k in &pin_idx {
@@ -559,6 +1041,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
 pub(super) fn begin() {
     OPEN.set(false);
     JUMP.set(None);
+    drag_cancel();
+    GEO10.set(None);
+    LAY10.set(None);
     if let Ok(saved) = std::fs::read_to_string(size_file())
         && let Some((cols, height)) = saved.trim().split_once('x').and_then(|(c, h)| Some((c.parse::<i32>().ok()?, h.parse::<i32>().ok()?)))
     {
@@ -596,7 +1081,97 @@ pub(super) unsafe fn act(n: u16) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::jump_position;
+    use super::*;
+
+    fn pv(group: usize, tiles: &[(usize, i32, i32, i32, i32)]) -> G10Preview {
+        G10Preview {
+            group,
+            tiles: tiles.iter().map(|&(id, x, y, w, h)| G10PreviewTile { id, path: format!("p{id}"), x, y, w, h }).collect(),
+        }
+    }
+
+    fn at(gs: &[Group], gi: usize, id: usize) -> (i32, i32) {
+        let p = gs[gi].items.iter().find(|p| p.k == id).expect("tile present");
+        (p.col, p.row)
+    }
+
+    #[test]
+    fn win10_saved_cells_win_when_valid_and_ignore_foreign_or_misaligned_entries() {
+        let sizes = vec![TileSize::Medium; 3];
+        let pin_idx = [0usize, 1, 2];
+        let saved = |k: usize| match k {
+            0 => Some((0, 0, 4)),
+            1 => Some((0, 0, 0)),
+            2 => Some((1, 4, 0)), // wrong group ordinal: ignored
+            _ => None,
+        };
+        let gs = compute_layout10(&sizes, &[(0, 3)], &pin_idx, 6, None, &saved);
+        assert_eq!(gs.len(), 1);
+        assert_eq!(at(&gs, 0, 0), (0, 4));
+        assert_eq!(at(&gs, 0, 1), (0, 0));
+        assert_eq!(at(&gs, 0, 2), (4, 0), "a foreign saved entry falls back to the base packer slot");
+        assert_eq!(gs[0].rows, 6);
+        // Small tiles keep any cell; Medium tiles need even coordinates.
+        let sizes = vec![TileSize::Small, TileSize::Medium];
+        let saved = |k: usize| if k == 0 { Some((0, 1, 1)) } else { Some((0, 1, 1)) };
+        let gs = compute_layout10(&sizes, &[(0, 2)], &[7, 8], 6, None, &saved);
+        assert_eq!(at(&gs, 0, 7), (1, 1), "Small saved cell accepted");
+        assert_eq!(at(&gs, 0, 8), (2, 0), "odd Medium saved cell rejected and the tile re-aligns");
+    }
+
+    #[test]
+    fn win10_preview_overrides_the_target_group_and_carries_a_cross_group_drag() {
+        let sizes = vec![TileSize::Medium; 3];
+        let pin_idx = [0usize, 1, 2];
+        let saved = |k: usize| match k {
+            0 => Some((0, 0, 0)),
+            1 => Some((0, 2, 0)),
+            2 => Some((1, 0, 0)),
+            _ => None,
+        };
+        // Same-group preview swapping tile 0 and tile 1.
+        let swap = pv(0, &[(0, 2, 0, 2, 2), (1, 0, 0, 2, 2)]);
+        let gs = compute_layout10(&sizes, &[(0, 2), (2, 3)], &pin_idx, 6, Some(&swap), &saved);
+        assert_eq!(at(&gs, 0, 0), (2, 0));
+        assert_eq!(at(&gs, 0, 1), (0, 0));
+        assert_eq!(at(&gs, 1, 2), (0, 0));
+        // Cross-group preview: tile 2 is dropped into group 0 at (0,0), pushing tile 0 to (0,2); group 1 keeps its
+        // frozen layout so the source slot stays visible as a placeholder.
+        let cross = pv(0, &[(2, 0, 0, 2, 2), (1, 2, 0, 2, 2), (0, 0, 2, 2, 2)]);
+        let gs = compute_layout10(&sizes, &[(0, 2), (2, 3)], &pin_idx, 6, Some(&cross), &saved);
+        assert_eq!(gs[0].items.len(), 3, "the dropped tile joins the target group's layout");
+        assert_eq!(at(&gs, 0, 2), (0, 0));
+        assert_eq!(at(&gs, 0, 1), (2, 0));
+        assert_eq!(at(&gs, 0, 0), (0, 2));
+        assert_eq!(gs[0].rows, 4);
+        assert_eq!(at(&gs, 1, 2), (0, 0), "source group keeps the frozen slot");
+    }
+
+    #[test]
+    fn win10_first_free_fills_even_columns_then_grows_down_and_respects_cols() {
+        let mut occ: Vec<[bool; 8]> = Vec::new();
+        occ_mark(&mut occ, 0, 0, 2, 2);
+        assert_eq!(first_free10(&occ, 6, 2, 2), (2, 0));
+        occ_mark(&mut occ, 2, 0, 2, 2);
+        occ_mark(&mut occ, 4, 0, 2, 2);
+        assert_eq!(first_free10(&occ, 6, 2, 2), (0, 2), "a full row band pushes down");
+        assert_eq!(first_free10(&occ, 8, 4, 4), (0, 2), "Large only fits as wide as the columns allow and on even rows");
+        let mut occ: Vec<[bool; 8]> = Vec::new();
+        occ_mark(&mut occ, 0, 0, 1, 1);
+        assert_eq!(first_free10(&occ, 6, 1, 1), (1, 0), "Small tiles may take any single cell");
+    }
+
+    #[test]
+    fn win10_base_layout_packs_four_medium_per_row_with_more_tiles() {
+        let sizes = vec![TileSize::Medium; 5];
+        let pin_idx: Vec<usize> = (0..5).collect();
+        let none = |_: usize| None;
+        let three = compute_layout10(&sizes, &[(0, 5)], &pin_idx, 6, None, &none);
+        let four = compute_layout10(&sizes, &[(0, 5)], &pin_idx, 8, None, &none);
+        assert_eq!(at(&three, 0, 3), (0, 2), "six columns wrap the fourth Medium to the next band");
+        assert_eq!(at(&four, 0, 3), (6, 0), "eight columns fit four Mediums in the first band");
+        assert_eq!(at(&four, 0, 4), (0, 2));
+    }
 
     #[test]
     fn alphabet_jump_accounts_for_prefix_and_clamps_at_end() {

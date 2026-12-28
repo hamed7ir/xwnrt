@@ -59,7 +59,12 @@ unsafe fn app_menu_path_inner(hw: HWND, path: &str, app_idx: Option<usize>, x: i
     let mut pt = POINT { x, y };
     ClientToScreen(hw, &mut pt);
     i18n::style::menus();
-    let cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null());
+    let cmd = if crate::opt(crate::Opt::ShellMenus) != 0 {
+        let _part = i18n::glass::scope(i18n::glass::Part::Menus);
+        winrust_common::menu::track(hw, m, pt.x, pt.y) as i32
+    } else {
+        TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hw, null())
+    };
     DestroyMenu(m);
     match cmd {
         1 => {

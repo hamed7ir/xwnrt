@@ -412,7 +412,12 @@ pub(crate) unsafe fn close() {
 
 unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp & 0xFFFF) as i16 as i32, ((lp >> 16) & 0xFFFF) as i16 as i32);
-    if m == style::msg() {
+    if m == style::msg() || m == WM_SETTINGCHANGE {
+        if IsWindowVisible(h) != 0 {
+            let own = draw::glass_on(h, with(|q| q.rest));
+            with(|q| q.own = own);
+            draw::set_fade(h, 255);
+        }
         let acc = crate::fly::start81::person_snapshot().accent;
         with(|q| q.accent = acc);
         InvalidateRect(h, null(), 0);

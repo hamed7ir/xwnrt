@@ -3,7 +3,6 @@
 //! see no change unless a switch is turned on in Settings -> Taskbar -> Shell extras (or by `.txt`).
 use crate::{Opt, opt};
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use winrust_common::glass as g;
 
 static LAST_BLUR: AtomicU32 = AtomicU32::new(u32::MAX);
 
@@ -24,11 +23,6 @@ pub(crate) unsafe fn opts_reloaded() {
     let blur_now = opt(Opt::WindowBlur) as u32;
     let blur_changed = LAST_BLUR.load(Relaxed) != blur_now && LAST_BLUR.load(Relaxed) != u32::MAX;
     sync_glass_charms();
-    if blur_changed {
-        for p in [g::Part::Panels, g::Part::Menus] {
-            if g::part_on(p) != (blur_now != 0) { g::set_part_on(p, blur_now != 0); }
-        }
-    }
     unsafe {
         if opt(Opt::CharmsBar) == 0 {
             crate::charms::close_with_start();

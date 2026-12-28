@@ -201,7 +201,7 @@ thread_local! {
 
 #[derive(Clone, Copy)]
 struct HomeShiftPrev {
-    key: (i32, i32, i32, i32, u64, u32, u32),
+    key: (i32, i32, i32, i32, u64, u32, u32, u32),
     scroll: i32,
     geo: (i32, i32, i32, i32),
     focus: usize,
@@ -388,15 +388,21 @@ thread_local! {
     static COLOR_DRAG: Cell<Option<u8>> = const { Cell::new(None) };
 }
 
-/// "Blur only" background chosen in Start's Personalize > Start screen (or Charm Settings > Personalize).
+/// "Blur only" background chosen in Start's Personalize > Start screen (or Charm Settings > Personalize / WinRust Settings).
 pub(crate) fn blur_only_bg() -> bool {
     PERSON.get().blur_only
 }
 
-/// Per-pixel glass backdrop for 8.1 Start: global panel glass is see-through, or the user picked "Blur only".
-fn backdrop_glass() -> bool {
+/// True when 8.1 Start paints onto a see-through DWM per-pixel glass surface (`Canvas`): only when "Blur only" is on AND
+/// the active system blur (`Part::Panels`) is a see-through kind (`Clear`, `Blur`, `Acrylic`, `Mica`, `Aero`).
+/// When "Blur only" is on with WinRust's own blur (`Wallpaper`, `Frosted`, `Live`) or `Solid`, Start stays opaque and
+/// `background()` paints `glass::paint_own` (cached) or solid `bgc` so 8.1 Start always follows the system blur.
+pub(crate) fn backdrop_glass() -> bool {
+    if !PERSON.get().blur_only {
+        return false;
+    }
     let _part = i18n::glass::scope(i18n::glass::Part::Panels);
-    i18n::glass::per_pixel_now() || PERSON.get().blur_only
+    i18n::glass::per_pixel_now()
 }
 
 /// Frosted glass-look thumbnail for the "Blur only" tile in Charm Settings' Personalize swatch grid.
@@ -1275,7 +1281,7 @@ pub(super) unsafe fn desktop_menu(hw: HWND, x: i32, y: i32) -> bool {
     SetTimer(hw, 3, 16, None);
     match picked {
         Pick::Item(4) => desktop_hide(true),
-        Pick::Item(id) if (10..=13).contains(&id) => set_tile_size("desktop", TILE_SIZES[(id - 10) as usize]),
+        Pick::Item(id) if (10..=13).contains(&id) => super::start::resize_tile("desktop", TILE_SIZES[(id - 10) as usize]),
         _ => {}
     }
     false
@@ -2760,6 +2766,63 @@ unsafe fn background(dc: HDC, cx: &Ctx, bgc: u32) {
     }
     let _profile = start_profile::span(start_profile::Phase::Background81);
     let p = PERSON.get();
+    if p.blur_only {
+        // Follow the active system blur under Part::Panels when it is one of WinRust's own opaque blurs (Wallpaper,
+        // Frosted, Live) or Solid; see-through kinds already returned via backdrop_glass() above.
+        let _part = i18n::glass::scope(i18n::glass::Part::Panels);
+        let eff = i18n::glass::effective();
+        if eff.own() {
+            let mut e = BG.get();
+            let now = now_ms();
+            let base_key = match BG_KEY.get() {
+                Some((at, key)) if now.saturating_sub(at) < 1000 => key,
+                _ => { let key = background_key(); BG_KEY.set(Some((now, key))); key }
+            };
+            let pal = i18n::style::pal();
+            let key = base_key
+                ^ 0xB102_0000_0000_0000
+                ^ ((eff as u64) << 48)
+                ^ ((i18n::glass::strength() as u64) << 40)
+                ^ ((i18n::glass::accent_tint() as u64) << 39)
+                ^ ((i18n::style::bar_opacity() as u64) << 31)
+                ^ ((pal.bg as u64 & 0xFF_FFFF) << 7)
+                ^ (i18n::glass::live_gen() as u64);
+            let retry = e.4 < 0 && now.saturating_sub(BG_RETRY.get()) >= 2000;
+            if e.4 == 0 || retry || (e.0, e.1, e.2, e.3) != (cx.w, cx.h, pal.bg, key) {
+                let _profile = start_profile::span(start_profile::Phase::Rebuild81);
+                BG_RETRY.set(now);
+                if e.4 > 0 {
+                    DeleteObject(e.4 as _);
+                }
+                let mdc = CreateCompatibleDC(dc);
+                let bmp = CreateCompatibleBitmap(dc, cx.w, cx.h);
+                let old = SelectObject(mdc, bmp);
+                fill(mdc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, pal.bg, 0);
+                let s = screen();
+                let ok = i18n::glass::paint_own(mdc, RECT { left: s.left, top: s.top, right: s.left + cx.w, bottom: s.top + cx.h }, pal.bg, i18n::style::style().light());
+                SelectObject(mdc, old);
+                DeleteDC(mdc);
+                let h = if ok {
+                    bmp as isize
+                } else {
+                    DeleteObject(bmp as _);
+                    -1
+                };
+                e = (cx.w, cx.h, pal.bg, key, h);
+                BG.set(e);
+            }
+            if e.4 > 0 {
+                let src = CreateCompatibleDC(dc);
+                let old = SelectObject(src, e.4 as _);
+                BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
+                SelectObject(src, old);
+                DeleteDC(src);
+                return;
+            }
+        }
+        fill(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bgc, 0);
+        return;
+    }
     let live_desktop = see_through();
     if p.desktop || live_desktop {
         // Desktop mode uses the wallpaper; the independent see-through option captures the actual desktop and apps.
@@ -3349,9 +3412,11 @@ fn apply_size_choice(i: usize) {
     }
     let size = TILE_SIZES[i];
     let keys = SEL_KEYS.with_borrow(|k| k.clone());
-    for k in keys {
-        let path = if k == DESKTOP_PIN_PATH { "desktop" } else { k.as_str() };
-        set_tile_size(path, size);
+    let paths: Vec<String> = keys.iter().map(|k| if k == DESKTOP_PIN_PATH { "desktop".to_string() } else { k.clone() }).collect();
+    if !resize_cascade(&paths, size) {
+        for path in &paths {
+            set_tile_size(path, size);
+        }
     }
     clear_selection();
 }
@@ -3407,7 +3472,7 @@ pub(super) unsafe fn tap_intercept(a: Act, _rc: RECT) -> bool {
 
 fn win81_blur_on() -> bool {
     let _part = i18n::glass::scope(i18n::glass::Part::Panels);
-    backdrop_glass()
+    i18n::glass::per_pixel_now() || backdrop_glass()
 }
 
 /// Apps view backdrop: ONE BitBlt per paint. Blur on = cached pre-blurred wallpaper + darkened accent veil bitmap
@@ -3438,6 +3503,16 @@ mod kit85_bg_cache_tests {
         assert_eq!(PATTERN_BG.get().6, 4242, "last good DIB kept for fallback blit (never zeroed/deleted)");
         assert_eq!(PATTERN_BG_RETRY.get(), 0);
         PATTERN_BG.set((0, 0, 0, 0, 0, 0, 0)); // restore (sentinel was never a real GDI handle)
+    }
+
+    #[test]
+    fn drag_group_expansion_is_capped_at_two_small_tiles_and_never_runs_away() {
+        assert_eq!(clamp_drag_group_cols(4, 0, None), 4, "no active drag leaves natural width untouched");
+        assert_eq!(clamp_drag_group_cols(4, 6, Some(4)), 6, "cross-group append opens at most +2 small cells");
+        assert_eq!(clamp_drag_group_cols(10, 10, Some(4)), 6, "group expansion during drag never exceeds base_cols + 2");
+        assert_eq!(clamp_drag_target_col(12, 4), 4, "target col clamps to group's right edge without phantom empty strips");
+        assert_eq!(clamp_drag_target_col(-3, 4), 0);
+        assert_eq!(clamp_drag_target_col(5, 0), 0, "single-tile group keeps col 0 instead of stretching rightward");
     }
 }
 
@@ -3771,7 +3846,7 @@ struct GroupRegion {
 /// The home layout, kept between paints: rebuilt only when its inputs change (see `paint`).
 #[derive(Default)]
 struct HomeLay {
-    key: (i32, i32, i32, i32, u64, u32, u32),
+    key: (i32, i32, i32, i32, u64, u32, u32, u32),
     items: Vec<(u8, usize, TileSize)>, // the tiles in group order, with the sizes they were laid out with
     placed: Vec<Placed>,               // sorted column by column: the order of the focus list
     caps: Vec<Caption>,
@@ -3853,12 +3928,28 @@ fn place_group(d: &Data, items: &[(u8, usize, TileSize)], group: usize, rows: i3
     let mut out = vec![(0, 0); items.len()];
     let mut occupied = Vec::new();
     let mut settled = vec![false; items.len()];
+    // An active drag preview overrides saved cells for its target group only; nothing is persisted until drop.
+    let preview = preview_positions(group);
     for (k, item) in items.iter().enumerate() {
+        let Some(id) = item_pin_id(item) else { continue };
+        let Some(&(_, col, row)) = preview.iter().find(|&&(pid, _, _)| pid == id) else { continue };
+        let (w, h) = item.2.cells();
+        if col >= 0 && row >= 0 && row + h <= rows {
+            out[k] = (col, row);
+            occupy(&mut occupied, col, row, w, h);
+            settled[k] = true;
+        }
+    }
+    for (k, item) in items.iter().enumerate() {
+        if settled[k] {
+            continue;
+        }
         let Some(app) = d.item(item.0, item.1) else { continue };
         let saved = if item.0 == LIST_DESKTOP { tile_position(DESKTOP_PIN_PATH).or_else(|| tile_position("desktop")) } else { tile_position(&Data::path_of(app)) };
         let Some((saved_group, col, row)) = saved else { continue };
         let (w, h) = item.2.cells();
-        if saved_group == group && col >= 0 && col <= 1024 && row >= 0 && row + h <= rows && free(&occupied, col, row, w, h) {
+        let aligned = item.2 == TileSize::Small || (col.rem_euclid(2) == 0 && row.rem_euclid(2) == 0);
+        if saved_group == group && aligned && col >= 0 && col <= 1024 && row >= 0 && row + h <= rows && free(&occupied, col, row, w, h) {
             out[k] = (col, row);
             occupy(&mut occupied, col, row, w, h);
             settled[k] = true;
@@ -4610,6 +4701,16 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let foot_top = h - sc(FOOT);
     let scale = sc(100) as f32 / 100.0;
     let bar_open = appbar_open();
+    let gpu_eligible = super::host::has_opaque_gpu()
+        && !bar_open
+        && !personalizing()
+        && !item_launching()
+        && !alphabet_open()
+        && !SORT_MENU_OPEN.get()
+        && !cx.user
+        && !cx.power
+        && GROUP_BAR.get().is_none()
+        && !super::livetile::turning_now();
 
     // ---- the body: the Apps view or the results (columns of rows), else the tile groups
     if searching || apps_view {
@@ -4635,6 +4736,11 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
         }
         let scroll = scroll_area(0, area, true);
+        if gpu_eligible && try_gpu_apps(dc, cx, d, f, &lay, searching, apps_view, scroll, slide, voff, bgc, lm, rm, top, foot_top, colw, rowh, content_w, scale, &mut v, &mut focus) {
+            LAY.set(lay);
+            super::host::mark_gpu_frame_presented();
+            return (v, focus, 1);
+        }
         // Blit-scroll reuse: when only `scroll` moved since a complete Apps body paint, shift MEM's already-drawn body
         // horizontally with one BitBlt and redraw only the newly exposed column strip. Hit rects and focus list are still
         // built identically below; only GDI icon/text/hover draws are skipped outside the exposed strip.
@@ -4655,7 +4761,10 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             && voff == 0;
         let mut shift_strip: Option<RECT> = None;
         let mut shift_blt: Option<(i32, i32, i32)> = None; // (dst_x, src_x, w) at body_box.top..body_box.bottom
-        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && !backdrop_glass() {
+        // `apps_bg_bitmap` composites `background()` under a translucent veil (`veil < 255`), so self-blitting `dc`
+        // horizontally is exact only when the underlying backdrop is spatially uniform (`pattern == 0` plain solid).
+        let uniform_apps_bg = !backdrop_glass() && !PERSON.get().blur_only && !PERSON.get().desktop && !see_through() && PERSON.get().pattern == 0;
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && uniform_apps_bg {
             if let Some(prev) = APPS_SHIFT.get() {
                 let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
                 if prev.full
@@ -4816,7 +4925,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
 
         // The layout (sizes, packing, groups and free cells) is kept between paints. A position / caption revision
         // invalidates it immediately; tile sizes are also compared every 400 ms because they live in the shared core.
-        let key = (rows, ty, lm, step, (fnv(&d.pinned, &d.used) ^ (tiles_ver() as u64) << 40) ^ (desktop_hidden() as u64) << 41, positions_ver(), groups_ver());
+        let key = (rows, ty, lm, step, (fnv(&d.pinned, &d.used) ^ (tiles_ver() as u64) << 40) ^ (desktop_hidden() as u64) << 41, positions_ver(), groups_ver(), drag_ver());
         let mut lay = HOME.take();
         let mut stale = lay.key != key;
         if !stale && CHECK.get().map_or(true, |t| t.elapsed().as_millis() > 400) {
@@ -4844,7 +4953,8 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                     let (cw, ch) = g[k].2.cells();
                     nl.placed.push(Placed { x: x0 + c * step, y: ty + r * step, w: cw * step - gap, h: ch * step - gap, a: Act::Item(g[k].0, g[k].1), list: g[k].0, i: g[k].1, size: g[k].2, group: gi });
                 }
-                let width = ncols * step - gap;
+                let layout_cols = drag_group_layout_cols(gi, ncols);
+                let width = layout_cols.max(1) * step - gap;
                 nl.groups.push(GroupRegion { x: x0, w: width, group: gi });
                 nl.caps.push(Caption { x: x0, w: width, group: Some(gi), title: title.clone() });
                 nl.end = x0 + width;
@@ -4870,6 +4980,13 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         // This is a fixed screen-space drop target, not another content group. Live free-cell placement can widen an
         // existing group while the finger moves; anchoring the target at lay.end made it run away from that same finger.
         scroll_content(0, lay.end + lm / 2);
+
+        if gpu_eligible && try_gpu_home(dc, cx, d, f, &lay, scroll, voff, bgc, lm, rm, ty, foot_top, step, gap, scale, &mut v, &mut focus) {
+            lift_scroll(0);
+            HOME.set(lay);
+            super::host::mark_gpu_frame_presented();
+            return (v, focus, 1);
+        }
 
         let named_groups = lay.caps.iter().filter(|cap| cap.group.is_some()).count();
         let sel_keys = if bar_open { SEL_KEYS.with_borrow(|k| k.clone()) } else { Vec::new() };
@@ -4903,7 +5020,10 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             && !super::livetile::turning_now();
         let mut shift_strip: Option<RECT> = None;
         let mut shift_blt: Option<(i32, i32, i32)> = None;
-        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && !backdrop_glass() {
+        // Self-blitting `dc` horizontally shifts the backdrop between/around tiles too, so it is exact only when the
+        // backdrop inside `body_box` is spatially uniform (plain solid `pattern == 0`, not art/DLL/wallpaper/glass/own-blur).
+        let uniform_home_bg = !backdrop_glass() && !PERSON.get().blur_only && !PERSON.get().desktop && !see_through() && PERSON.get().pattern == 0;
+        if plain_chrome && !icons_pending() && super::hv_idle() && clip_covers_body && uniform_home_bg {
             if let Some(prev) = HOME_SHIFT.get() {
                 let geo = (body_box.left, body_box.top, body_box.right, body_box.bottom);
                 if prev.full && prev.key == lay.key && prev.geo == geo && prev.focus == cx.focus && prev.focus_mark == focus_shown() && prev.over == cx.over && prev.bgc == bgc && prev.accent == accent() {
@@ -4984,6 +5104,13 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                 let mut r = RECT { left: hl, top: ty + voff, right: hl + hint_w, bottom: ty + 3 * step + voff };
                 let wh = wide(hint);
                 DrawTextW(dc, wh.as_ptr(), -1, &mut r, DT_LEFT | DT_WORDBREAK | DT_NOPREFIX | DT_END_ELLIPSIS);
+            }
+        }
+        // A cross-group drag previews its landing cell inside the target group; same-group previews use the lifted tile's
+        // own placed slot (drawn as `lift_slot` in the loop below).
+        if let Some(ph) = cross_group_placeholder(&lay, step, gap, ty, scroll, voff) {
+            if rc_overlaps(&draw_clip, &ph) {
+                lift_slot(dc, ph);
             }
         }
         for (k, p) in lay.placed.iter().enumerate() {
@@ -5169,6 +5296,566 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     (v, focus, cols)
 }
 
+fn gpu_hash_u16(s: &[u16]) -> u64 {
+    s.iter().fold(0xcbf29ce484222325u64, |h, &u| (h ^ u as u64).wrapping_mul(0x100000001b3))
+}
+
+fn gpu_hash_act(a: Option<Act>) -> u64 {
+    match a {
+        None => 0,
+        Some(Act::Item(l, i)) => super::gpu::tiles::hash_words(&[1, l as u64, i as u64]),
+        Some(Act::Model(m)) => super::gpu::tiles::hash_words(&[2, m as u64]),
+        Some(Act::User) => 3,
+        Some(Act::Desktop) => 4,
+        Some(Act::SearchField) => 5,
+        _ => 6,
+    }
+}
+
+unsafe fn paint_gpu_foot(dc: HDC, cx: &Ctx, f: &Fonts, cw: i32, ch: i32, bgc: u32, lm: i32, rm: i32, scale: f32, apps_view: bool, searching: bool) {
+    let _g = super::host::host_begin_paint_g(dc);
+    let dim = mix(WHITE, bgc, 0.32);
+    let mut dummy_v = Vec::new();
+    let mut dummy_f = Vec::new();
+    let note_left = if !searching {
+        paint_footer_arrow(dc, cx, lm, ch, scale, apps_view, &mut dummy_v, &mut dummy_f);
+        lm + sc(44)
+    } else {
+        lm
+    };
+    if !cx.note.is_empty() {
+        let by = ch - sc(FOOT) + sc(16);
+        SelectObject(dc, f.small);
+        text(dc, &cx.note, RECT { left: note_left, top: by, right: cw - rm, bottom: by + sc(BTN) }, dim, DT_LEFT);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_gpu_apps(
+    dc: HDC,
+    cx: &Ctx,
+    d: &Data,
+    f: &Fonts,
+    lay: &AppsLay,
+    searching: bool,
+    apps_view: bool,
+    scroll: i32,
+    slide: i32,
+    voff: i32,
+    bgc: u32,
+    lm: i32,
+    rm: i32,
+    top: i32,
+    foot_top: i32,
+    colw: i32,
+    rowh: i32,
+    content_w: i32,
+    scale: f32,
+    v: &mut Vec<(RECT, Act)>,
+    focus: &mut Vec<Act>,
+) -> bool {
+    use super::gpu::applist::{render_apps, AppHeadQuad, AppRowQuad, AppsScene};
+    use super::gpu::tiles::{hash_bytes, hash_words};
+
+    let (w, h) = (cx.w, cx.h);
+    let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
+    let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    let hit_clip = if voff != 0 { area } else { screen_rc };
+    let ipx = sc(26);
+    let bg_h = if backdrop_glass() { 0 } else { apps_bg_bitmap(dc, cx, bgc) };
+    let rc_of = |col: i32, row: i32| {
+        let x = lm + col * colw - scroll + slide;
+        RECT { left: x, top: top + row * rowh + voff, right: x + colw - sc(12), bottom: top + (row + 1) * rowh + voff - sc(2) }
+    };
+
+    let (lo, hi) = super::gpu::applist::visible_col_range(scroll, lm, colw, w);
+    let s0 = lay.ents.partition_point(|e| e.0 < lo);
+    let mut rows = Vec::new();
+    for (k, e) in lay.ents.iter().enumerate().skip(s0) {
+        if e.0 > hi {
+            break;
+        }
+        let rc = rc_of(e.0, e.1);
+        if rc.right <= 0 || rc.left >= w {
+            continue;
+        }
+        let Some(app) = d.item(e.2, e.3) else { continue };
+        let a = Act::Item(e.2, e.3);
+        push_clipped(v, apps_row_hit_rect(rc), hit_clip, a);
+        let has_icon = e.2 == LIST_DESKTOP || !super::start::icon(&app.1, ipx).is_null();
+        let selected = selection_key_of(d, a).as_deref().is_some_and(sel_for_path);
+        let rw = (rc.right - rc.left).max(0);
+        let rh = (rc.bottom - rc.top).max(0);
+        let key = hash_words(&[
+            10,
+            e.2 as u64,
+            gpu_hash_u16(&app.1),
+            hash_bytes(0, app.0.as_bytes()),
+            selected as u64,
+            has_icon as u64,
+            rw as u64,
+            rh as u64,
+            accent() as u64,
+            bgc as u64,
+        ]);
+        rows.push(AppRowQuad {
+            key,
+            idx: k,
+            x: rc.left,
+            y: rc.top,
+            w: rw,
+            h: rh,
+            selected,
+            hover_alpha: if cx.over == Some(a) { 0.08 } else { 0.0 },
+            focus_ring: cx.focus == k && focus_shown(),
+        });
+    }
+    if let Some(e) = lay.ents.get(cx.focus) {
+        let rc = rc_of(e.0, e.1);
+        if voff == 0 {
+            keep_in_view(cx, cx.focus, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
+        }
+    }
+    let mut heads = Vec::new();
+    if !lay.heads.is_empty() {
+        let first = lay.heads.partition_point(|head| head.0 < lo);
+        for (index, &(col, row, letter)) in lay.heads.iter().enumerate().skip(first).take_while(|(_, head)| head.0 <= hi) {
+            let rect = rc_of(col, row);
+            if rect.right <= 0 || rect.left >= w {
+                continue;
+            }
+            let action = Act::Model(A_HEAD + index as u16);
+            push_clipped(v, rect, hit_clip, action);
+            let hw = (rect.right - rect.left).max(0);
+            let hh = (rect.bottom - rect.top).max(0);
+            let key = hash_words(&[11, letter as u64, hw as u64, hh as u64, accent() as u64, bgc as u64]);
+            heads.push(AppHeadQuad {
+                key,
+                idx: index,
+                x: rect.left,
+                y: rect.top,
+                w: hw,
+                h: hh,
+                hover_alpha: if cx.over == Some(action) { 0.08 } else { 0.0 },
+            });
+        }
+    }
+    scroll_content(0, content_w);
+    focus.extend_from_slice(&lay.focus);
+
+    let sb = header_search_rect(w, scale);
+    focus.push(Act::SearchField);
+    v.push((sb, Act::SearchField));
+    let mut sort_rect = None;
+    if apps_view {
+        let title_font = f.get(42, 300, false);
+        let tw = text_size(dc, title_font, t_apps()).0;
+        let font = f.get(20, 300, false);
+        let slabel = if SORT.get() == 1 { t_by_used() } else { t_by_name() };
+        let sw = text_size(dc, font, slabel).0;
+        let sx0 = lm + tw + sc(22);
+        let srect = RECT { left: sx0 - sc(8), top: sc(52), right: sx0 + sw + sc(34), bottom: sc(96) };
+        focus.push(Act::Model(M_SORT_MENU));
+        v.push((srect, Act::Model(M_SORT_MENU)));
+        sort_rect = Some(srect);
+    }
+    if !searching {
+        let a = if apps_view { Act::Back } else { Act::AllApps };
+        v.push((footer_arrow_touch_rect(lm, h, scale), a));
+        focus.push(a);
+    }
+
+    let ak = APPS_KEY.get();
+    let bg_key = hash_words(&[1, w as u64, h as u64, bgc as u64, accent() as u64, ak.0 as u64, ak.1 as u64, ak.2 as u64, ak.3 as u64, pattern_gen() as u64]);
+    let head_key = hash_words(&[
+        2,
+        w as u64,
+        apps_view as u64,
+        searching as u64,
+        SORT.get() as u64,
+        hash_bytes(0, d.query.as_bytes()),
+        cx.focus as u64,
+        gpu_hash_act(cx.over),
+        d.results.len() as u64,
+        accent() as u64,
+        bgc as u64,
+    ]);
+    let foot_key = hash_words(&[
+        3,
+        w as u64,
+        h as u64,
+        apps_view as u64,
+        searching as u64,
+        hash_bytes(0, cx.note.as_bytes()),
+        cx.focus as u64,
+        gpu_hash_act(cx.over),
+        bgc as u64,
+    ]);
+    let empty_hint = (d.apps.is_empty() && !searching || (searching && d.results.is_empty()))
+        .then(|| (hash_words(&[12, w as u64, rowh as u64, bgc as u64]), lm, top, (w - rm - lm).max(1), rowh.max(1)));
+
+    let scene = AppsScene {
+        screen_w: w,
+        screen_h: h,
+        body_clip: (area.left, area.top, area.right, foot_top - sc(2)),
+        head_h: sc(HEAD),
+        foot_top,
+        bg_key,
+        head_key,
+        foot_key,
+        accent: accent(),
+        focus_stroke: sc(2) as f32,
+        rows,
+        heads,
+        empty_hint,
+    };
+
+    let clean_cx = Ctx { w: cx.w, h: cx.h, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
+    let res = super::host::with_gpu(|p| {
+        render_apps(
+            p,
+            &scene,
+            |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                paint_apps_bg_rect(sdc, &clean_cx, bgc, RECT { left: 0, top: 0, right: sw, bottom: sh }, bg_h);
+            },
+            |idx, sdc, rw, rh| {
+                let Some(e) = lay.ents.get(idx) else { return };
+                let Some(app) = d.item(e.2, e.3) else { return };
+                let _g = super::host::host_begin_paint_g(sdc);
+                if e.2 == LIST_DESKTOP {
+                    draw_desktop_monitor_glyph(sdc, sc(6), (rh - ipx) / 2, ipx, scale);
+                } else {
+                    icon_at(sdc, &app.1, sc(6), (rh - ipx) / 2, ipx);
+                }
+                let label: &str = if e.2 == LIST_DESKTOP {
+                    t8!("Рабочий стол", "Desktop", ja: "デスクトップ", pt: "Área de trabalho", zh: "桌面")
+                } else {
+                    app.0.as_str()
+                };
+                SelectObject(sdc, f.get(14, 400, false));
+                text(sdc, label, RECT { left: sc(44), top: 0, right: rw - sc(30), bottom: rh }, WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                if selection_key_of(d, Act::Item(e.2, e.3)).as_deref().is_some_and(sel_for_path) {
+                    draw_check(sdc, rw - sc(18), rh / 2, sc(9).max(5), WHITE, (scale * 2.1).max(1.6));
+                }
+            },
+            |idx, sdc, hw, hh| {
+                let Some(&(_, _, letter)) = lay.heads.get(idx) else { return };
+                let _g = super::host::host_begin_paint_g(sdc);
+                let rc = RECT { left: 0, top: 0, right: hw, bottom: hh };
+                SelectObject(sdc, f.get(20, 300, false));
+                text(sdc, &letter.to_string(), RECT { left: sc(6), ..rc }, pastel_accent(accent()), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            },
+            |sdc, ew, eh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                SelectObject(sdc, f.get(16, 300, false));
+                text(sdc, t_none(), RECT { left: 0, top: 0, right: ew, bottom: eh }, mix(WHITE, bgc, 0.32), DT_LEFT);
+            },
+            |sdc, sw, _| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                SelectObject(sdc, f.get(42, 300, false));
+                text(sdc, if searching { t_search() } else { t_apps() }, RECT { left: lm, top: sc(28), right: sw / 2, bottom: sc(92) }, WHITE, DT_LEFT);
+                fill_a(sdc, sb, WHITE, 28, 0);
+                if !d.query.is_empty() {
+                    SelectObject(sdc, f.get(14, 300, false));
+                    text(sdc, &d.query, RECT { left: sb.left + sc(12), right: sb.right - sc(34), ..sb }, WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                }
+                draw_magnifier_glyph(sdc, sb.right - sc(17), (sb.top + sb.bottom) / 2, sc(7).max(4), WHITE, (1.8 * scale).max(1.4));
+                if let Some(srect) = sort_rect {
+                    let slabel = if SORT.get() == 1 { t_by_used() } else { t_by_name() };
+                    let font = f.get(20, 300, false);
+                    let sw_t = text_size(sdc, font, slabel).0;
+                    let sx0 = srect.left + sc(8);
+                    lit(sdc, cx, Act::Model(M_SORT_MENU), HK + 10, srect, 0);
+                    SelectObject(sdc, font);
+                    text(sdc, slabel, RECT { left: sx0, right: sx0 + sw_t + sc(4), ..srect }, pastel_accent(accent()), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    let cx0 = sx0 + sw_t + sc(20);
+                    let cy0 = (srect.top + srect.bottom) / 2;
+                    with_gdip_pen(sdc, pastel_accent(accent()), (2.0 * scale).max(1.5), |g, pen| {
+                        windows_sys::Win32::Graphics::GdiPlus::GdipDrawLine(g, pen, (cx0 - sc(6)) as f32, (cy0 - sc(3)) as f32, cx0 as f32, (cy0 + sc(3)) as f32);
+                        windows_sys::Win32::Graphics::GdiPlus::GdipDrawLine(g, pen, cx0 as f32, (cy0 + sc(3)) as f32, (cx0 + sc(6)) as f32, (cy0 - sc(3)) as f32);
+                    });
+                }
+            },
+            |sdc, sw, sh| paint_gpu_foot(sdc, cx, f, sw, sh, apps_bg_color(accent()), lm, rm, scale, apps_view, searching),
+        )
+    });
+    match res {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            super::start::open_trace(&format!("gpu-apps-error {e} fallback=gdi"));
+            super::host::drop_gpu_presenter();
+            v.clear();
+            focus.clear();
+            false
+        }
+        None => {
+            v.clear();
+            focus.clear();
+            false
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn try_gpu_home(
+    dc: HDC,
+    cx: &Ctx,
+    d: &Data,
+    f: &Fonts,
+    lay: &HomeLay,
+    scroll: i32,
+    voff: i32,
+    bgc: u32,
+    lm: i32,
+    rm: i32,
+    ty: i32,
+    foot_top: i32,
+    step: i32,
+    gap: i32,
+    scale: f32,
+    v: &mut Vec<(RECT, Act)>,
+    focus: &mut Vec<Act>,
+) -> bool {
+    use super::gpu::scene::{render_home, HomeScene, SceneCaption, SceneQuad};
+    use super::gpu::tiles::{hash_bytes, hash_words};
+
+    let (w, h) = (cx.w, cx.h);
+    let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
+    let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    let hit_clip = if voff != 0 { area } else { screen_rc };
+    let named_groups = lay.caps.iter().filter(|cap| cap.group.is_some()).count();
+    let dim = mix(WHITE, bgc, 0.32);
+
+    let mut captions = Vec::new();
+    for (ci, cap) in lay.caps.iter().enumerate() {
+        let l = cap.x - scroll;
+        if l + cap.w <= 0 || l >= w {
+            continue;
+        }
+        let rect = RECT { left: l, top: ty - sc(CAP) + voff, right: l + cap.w, bottom: ty - sc(4) + voff };
+        if let Some(gi) = cap.group {
+            push_clipped(v, rect, hit_clip, Act::Model(M_GROUP + gi as u16));
+        }
+        let cw = (rect.right - rect.left).max(0);
+        let ch = (rect.bottom - rect.top).max(0);
+        let key = hash_words(&[
+            20,
+            ci as u64,
+            hash_bytes(0, cap.title.as_bytes()),
+            cw as u64,
+            ch as u64,
+            bgc as u64,
+            named_groups as u64,
+        ]);
+        captions.push(SceneCaption {
+            key,
+            idx: ci,
+            x: rect.left,
+            y: rect.top,
+            w: cw,
+            h: ch,
+            active_bar: false,
+        });
+    }
+
+    let desktop_lifted = lifted().is_some() && super::pin_index(super::start::DESKTOP_PIN_PATH) == lifted();
+    let mut tiles = Vec::new();
+    for (k, p) in lay.placed.iter().enumerate() {
+        let rc = RECT { left: p.x - scroll, top: p.y + voff, right: p.x - scroll + p.w, bottom: p.y + p.h + voff };
+        if k == cx.focus && voff == 0 {
+            keep_in_view(cx, k, RECT { left: rc.left - lm / 2, right: rc.right + lm / 2, ..rc }, 0);
+        }
+        if rc.right <= 0 || rc.left >= w {
+            continue;
+        }
+        if p.list == LIST_DESKTOP {
+            push_clipped(v, rc, hit_clip, Act::Desktop);
+            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64]);
+            tiles.push(SceneQuad {
+                key,
+                idx: k,
+                x: rc.left,
+                y: rc.top,
+                w: p.w,
+                h: p.h,
+                scale: 1.0,
+                opacity: 1.0,
+                placeholder: desktop_lifted,
+                focus_ring: cx.focus == k && focus_shown(),
+                selected: false,
+                hover_alpha: if cx.over == Some(Act::Desktop) && !desktop_lifted { 0.08 } else { 0.0 },
+            });
+            continue;
+        }
+        let Some(app) = d.item(p.list, p.i) else { continue };
+        push_clipped(v, rc, hit_clip, p.a);
+        let placeholder = lifted() == Some(p.i) && p.list == LIST_PINNED;
+        let has_icon = !placeholder && !super::start::icon(&app.1, super::start::tile_icon_px(p.size)).is_null();
+        let key = hash_words(&[
+            22,
+            p.list as u64,
+            gpu_hash_u16(&app.1),
+            p.size as u64,
+            p.w as u64,
+            p.h as u64,
+            has_icon as u64,
+            accent() as u64,
+            bgc as u64,
+        ]);
+        tiles.push(SceneQuad {
+            key,
+            idx: k,
+            x: rc.left,
+            y: rc.top,
+            w: p.w,
+            h: p.h,
+            scale: 1.0,
+            opacity: 1.0,
+            placeholder,
+            focus_ring: cx.focus == k && focus_shown(),
+            selected: false,
+            hover_alpha: if cx.over == Some(p.a) && !placeholder { 0.08 } else { 0.0 },
+        });
+    }
+    focus.extend_from_slice(&lay.focus);
+
+    let lift_data = super::start::lift_info(d, step, gap, w, h);
+    let lifted_quad = lift_data.as_ref().and_then(|&(lk, is_desk, lsize, lrc)| {
+        let lw = (lrc.right - lrc.left).max(0);
+        let lh = (lrc.bottom - lrc.top).max(0);
+        let key = if is_desk {
+            hash_words(&[23, lw as u64, lh as u64, bgc as u64, accent() as u64])
+        } else {
+            let app = d.item(LIST_PINNED, lk)?;
+            let has_icon = !super::start::icon(&app.1, super::start::tile_icon_px(lsize)).is_null();
+            hash_words(&[24, gpu_hash_u16(&app.1), lsize as u64, lw as u64, lh as u64, has_icon as u64, accent() as u64, bgc as u64])
+        };
+        Some(SceneQuad {
+            key,
+            idx: lay.placed.len(), // lifted face is painted outside the placed tile array
+            x: lrc.left,
+            y: lrc.top,
+            w: lw,
+            h: lh,
+            scale: 1.05,
+            opacity: 0.92,
+            placeholder: false,
+            focus_ring: true,
+            selected: false,
+            hover_alpha: 0.0,
+        })
+    });
+
+    let name = user_name();
+    let nfont = f.get(20, 300, false);
+    let dummy_dc = dc;
+    let _ = dummy_dc;
+    let nw = if name.is_empty() { 0 } else { text_size(dc, nfont, &name).0.min(sc(200)) };
+    let hl = header_layout(w, scale, nw);
+    focus.push(Act::User);
+    v.push((hl.user, Act::User));
+    focus.push(Act::Model(M_HDR_SEARCH));
+    v.push((hl.magnifier, Act::Model(M_HDR_SEARCH)));
+    v.push((footer_arrow_touch_rect(lm, h, scale), Act::AllApps));
+    focus.push(Act::AllApps);
+
+    let bg_key = hash_words(&[30, w as u64, h as u64, bgc as u64, accent() as u64, PERSON.get().pattern as u64, PERSON.get().desktop as u64, pattern_gen() as u64]);
+    let head_key = hash_words(&[31, w as u64, hash_bytes(0, name.as_bytes()), cx.focus as u64, gpu_hash_act(cx.over), accent() as u64, bgc as u64]);
+    let foot_key = hash_words(&[32, w as u64, h as u64, hash_bytes(0, cx.note.as_bytes()), cx.focus as u64, gpu_hash_act(cx.over), bgc as u64]);
+    let ph = cross_group_placeholder(lay, step, gap, ty, scroll, voff)
+        .map(|r| (r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)));
+
+    let scene = HomeScene {
+        screen_w: w,
+        screen_h: h,
+        body_clip: (area.left, area.top, area.right, foot_top - sc(2)),
+        head_h: sc(HEAD),
+        foot_top,
+        bg_key,
+        head_key,
+        foot_key,
+        accent: accent(),
+        focus_stroke: sc(2) as f32,
+        placeholder: ph,
+        captions,
+        tiles,
+        lifted: lifted_quad,
+    };
+
+    let clean_cx = Ctx { w: cx.w, h: cx.h, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
+    let res = super::host::with_gpu(|p| {
+        render_home(
+            p,
+            &scene,
+            |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                background(sdc, &Ctx { w: sw, h: sh, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() }, bgc);
+            },
+            |ci, sdc, cw, ch| {
+                let Some(cap) = lay.caps.get(ci) else { return };
+                let _g = super::host::host_begin_paint_g(sdc);
+                let rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
+                SelectObject(sdc, f.get(16, 300, false));
+                if let Some(gi) = cap.group {
+                    let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
+                    group_caption(sdc, cx, f.get(16, 300, false), rc, gi, &cap.title, &default, dim);
+                } else {
+                    text(sdc, &cap.title, rc, dim, DT_LEFT);
+                }
+            },
+            |idx, sdc, tw, th| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                let rc = RECT { left: 0, top: 0, right: tw, bottom: th };
+                fill(sdc, rc, bgc, 0);
+                if let Some(p) = lay.placed.get(idx) {
+                    if p.list == LIST_DESKTOP {
+                        desktop_tile(sdc, &clean_cx, f, rc);
+                    } else if let Some(app) = d.item(p.list, p.i) {
+                        tile(sdc, &clean_cx, f, p.a, None, rc, app, p.size);
+                    }
+                } else if let Some((lk, is_desk, lsize, _)) = lift_data {
+                    if is_desk {
+                        desktop_tile_lift(sdc, f, rc);
+                    } else if let Some(app) = d.item(LIST_PINNED, lk) {
+                        tile(sdc, &clean_cx, f, Act::Nop, None, rc, app, lsize);
+                    }
+                }
+            },
+            |sdc, sw, _| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                SelectObject(sdc, f.get(42, 300, false));
+                text(sdc, t_start(), RECT { left: lm, top: sc(28), right: sw / 2, bottom: sc(92) }, WHITE, DT_LEFT);
+                lit(sdc, cx, Act::User, HK + 1, hl.user, 0);
+                if nw > 0 {
+                    SelectObject(sdc, nfont);
+                    text(sdc, &name, RECT { left: hl.user.left, top: hl.avatar_ring.top, right: hl.avatar_ring.left - sc(10), bottom: hl.avatar_ring.bottom }, WHITE, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                }
+                let av_in = RECT { left: hl.avatar_ring.left + sc(5), top: hl.avatar_ring.top + sc(5), right: hl.avatar_ring.right - sc(5), bottom: hl.avatar_ring.bottom - sc(5) };
+                avatar(sdc, f, av_in);
+                rings_draw(sdc, &[hl.avatar_ring], WHITE, (1.4 * scale).max(1.2));
+                draw_magnifier_glyph(sdc, (hl.magnifier.left + hl.magnifier.right) / 2, (hl.magnifier.top + hl.magnifier.bottom) / 2, sc(10).max(6), WHITE, (2.4 * scale).max(1.6));
+            },
+            |sdc, sw, sh| paint_gpu_foot(sdc, cx, f, sw, sh, bgc, lm, rm, scale, false, false),
+        )
+    });
+    match res {
+        Some(Ok(())) => true,
+        Some(Err(e)) => {
+            super::start::open_trace(&format!("gpu-home-error {e} fallback=gdi"));
+            super::host::drop_gpu_presenter();
+            v.clear();
+            focus.clear();
+            false
+        }
+        None => {
+            v.clear();
+            focus.clear();
+            false
+        }
+    }
+}
+
 fn appbar_top_or_bottom(h: i32, scale: f32, bar_open: bool) -> i32 {
     if bar_open { h - appbar_height(h, scale) } else { h }
 }
@@ -5238,87 +5925,370 @@ fn nearest_free_cell(occ: &[u32], rows: i32, cw: i32, ch: i32, target_col: i32, 
     best.map(|(c, r, _)| (c, r))
 }
 
-/// Snaps a lifted pinned tile to a free cell of a group: dropping in ANOTHER group moves the pin into that group's pin
-/// range (updating GROUPS so it stays there) and saves its target cell for the new group ordinal. Dragging far outside
-/// every group opens the bottom app bar asking to approve a new group instead of using a static drop rectangle.
-pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
+use super::tile_motion::{self as tm, Flow, Group as GridGroup, Tile as GridTile};
+
+#[derive(Clone, Debug)]
+struct SnapTile {
+    id: usize,
+    path: String,
+    w: i32,
+    h: i32,
+    col: i32,
+    row: i32,
+}
+
+#[derive(Clone, Debug)]
+struct SnapGroup {
+    group: usize,
+    base_cols: i32,
+    tiles: Vec<SnapTile>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PreviewTile {
+    id: usize,
+    path: String,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DragPreview {
+    group: usize,
+    tiles: Vec<PreviewTile>,
+}
+
+/// Frozen layout captured at lift start; `preview` is recomputed from it on each drag frame, never persisted.
+struct DragState {
+    k: usize,
+    path: String,
+    source_group: usize,
+    rows: i32,
+    step: i32,
+    gap: i32,
+    ty: i32,
+    groups: Vec<SnapGroup>,
+    preview: Option<DragPreview>,
+}
+
+thread_local! {
+    static DRAG: RefCell<Option<DragState>> = const { RefCell::new(None) };
+    static DRAG_VER: Cell<u32> = const { Cell::new(0) };
+}
+
+fn drag_ver() -> u32 {
+    DRAG_VER.get()
+}
+
+fn bump_drag_ver() {
+    DRAG_VER.set(DRAG_VER.get().wrapping_add(1));
+}
+
+fn item_pin_id(item: &(u8, usize, TileSize)) -> Option<usize> {
+    match item.0 {
+        LIST_DESKTOP => super::pin_index(DESKTOP_PIN_PATH),
+        LIST_PINNED => Some(item.1),
+        _ => None,
+    }
+}
+
+fn preview_positions(group: usize) -> Vec<(usize, i32, i32)> {
+    DRAG.with_borrow(|slot| {
+        slot.as_ref().and_then(|st| st.preview.as_ref()).filter(|p| p.group == group)
+            .map(|p| p.tiles.iter().map(|t| (t.id, t.x, t.y)).collect()).unwrap_or_default()
+    })
+}
+
+/// Maximum column shift of a group during an active drag: at most +2 Small tile cells (1 Medium width) beyond its
+/// pre-drag `base_cols`, so dragging a tile rightward never pushes the next group endlessly away from the cursor while
+/// still opening a 2-small-tile append pocket for a cross-group tile.
+const MAX_DRAG_GROUP_EXPAND_CELLS: i32 = 2;
+
+fn clamp_drag_group_cols(raw_cols: i32, preview_cols: i32, base_cols: Option<i32>) -> i32 {
+    match base_cols {
+        Some(bc) => raw_cols.max(preview_cols).min(bc.max(2) + MAX_DRAG_GROUP_EXPAND_CELLS),
+        None => raw_cols,
+    }
+}
+
+fn clamp_drag_target_col(target_col: i32, other_cols: i32) -> i32 {
+    target_col.clamp(0, other_cols.max(0))
+}
+
+fn drag_group_layout_cols(group: usize, raw_cols: i32) -> i32 {
+    DRAG.with_borrow(|slot| {
+        let Some(st) = slot.as_ref() else { return raw_cols };
+        let base_cols = st.groups.iter().find(|g| g.group == group).map(|g| g.base_cols);
+        let preview_cols = st.preview.as_ref().filter(|p| p.group == group)
+            .and_then(|p| p.tiles.iter().map(|t| t.x + t.w).max()).unwrap_or(0);
+        clamp_drag_group_cols(raw_cols, preview_cols, base_cols)
+    })
+}
+
+/// Captures the committed layout before a drag starts. Called from `lift_begin` on the UI thread.
+pub(super) fn drag_begin(k: usize) {
     let d = unsafe { Data::now() };
-    let Some(app) = d.item(LIST_PINNED, k) else { return false };
-    let is_desktop = d.pinned.get(k).copied() == Some(DESKTOP_PIN_IDX);
-    let path = if is_desktop { DESKTOP_PIN_PATH.to_string() } else { Data::path_of(app) };
-    let (cw, ch) = if is_desktop { tile_size_or("desktop", TileSize::Wide) } else { tile_size(&path) }.cells();
-    let desktop_k = super::pin_index(DESKTOP_PIN_PATH);
-    let pin_k_now = super::pin_index(&path).unwrap_or(k);
-    let candidate = HOME.with_borrow(|lay| {
-        if lay.groups.is_empty() || lay.key.3 <= 0 || ch > lay.key.0 || ch > 32 || lay.key.0 > 32 {
-            return None;
-        }
-        let (rows, ty, step) = (lay.key.0, lay.key.1, lay.key.3);
-        let scroll = scroll_of(0);
-        let pointer = x + scroll;
-        let spans: Vec<(i32, i32)> = lay.groups.iter().map(|r| (r.x, r.x + r.w)).collect();
-        if far_outside_groups(&spans, pointer, 2 * step) {
-            return Some(None); // far outside every group -> bottom app bar approval mode
-        }
-        let region = lay.groups.iter().min_by_key(|region| {
-            if pointer < region.x { region.x - pointer } else if pointer > region.x + region.w { pointer - region.x - region.w } else { 0 }
-        })?;
-        let group = region.group;
-        let target_col = ((x - gx + scroll - region.x) as f32 / step as f32).round() as i32;
-        let target_row = (((y - gy - ty) as f32 / step as f32).round() as i32).clamp(0, rows - ch);
-        let max_col = (region.w / step + 8).max(target_col + 2).clamp(1, 128).max(0);
-        let mut occ = vec![0u32; (max_col + cw).max(1) as usize + 2];
-        for placed in &lay.placed {
-            let self_tile = if is_desktop {
-                // Home places Desktop with placed.a = Act::Item(LIST_DESKTOP, 0) (p.list == LIST_DESKTOP), never Act::Desktop.
-                placed.list == LIST_DESKTOP || placed.a == Act::Desktop || (desktop_k == Some(k) && placed.a == Act::Item(LIST_PINNED, k))
+    let state = HOME.with_borrow(|lay| {
+        let (rows, step, ty, groups) = capture_home_groups(d.as_ref(), lay)?;
+        let (_, gap_l) = crate::charms::settings::tile_grid(crate::charms::settings::tiles_flags().more_tiles);
+        let gap = sc(gap_l);
+        let source_group = groups.iter().find(|g| g.tiles.iter().any(|t| t.id == k))?.group;
+        let path = groups.iter().flat_map(|g| g.tiles.iter()).find(|t| t.id == k).map(|t| t.path.clone())
+            .or_else(|| super::pins().get(k).cloned())?;
+        Some(DragState { k, path, source_group, rows, step, gap, ty, groups, preview: None })
+    });
+    let changed = state.is_some();
+    let prev = DRAG.with_borrow_mut(|slot| std::mem::replace(&mut *slot, state));
+    if changed || prev.is_some() {
+        bump_drag_ver();
+    }
+}
+
+/// Clears an active preview without touching persisted positions (release without movement, cancel, view change).
+pub(super) fn drag_cancel() {
+    let had = DRAG.with_borrow_mut(|slot| slot.take().is_some());
+    if had {
+        bump_drag_ver();
+    }
+}
+
+/// One drag frame: recompute the target group's preview from the frozen snapshot only. Returns true when the preview
+/// layout (or the far-outside prompt) changed; nothing is written to disk here.
+pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
+    let (rows, ty, step, gap, scroll, regions) = HOME.with_borrow(|lay| {
+        let (_, gap_l) = crate::charms::settings::tile_grid(crate::charms::settings::tiles_flags().more_tiles);
+        (lay.key.0, lay.key.1, lay.key.3, sc(gap_l), scroll_of(0), lay.groups.clone())
+    });
+    if regions.is_empty() || rows <= 0 || step <= 0 {
+        return false;
+    }
+    let Some((cw, ch)) = DRAG.with_borrow(|slot| {
+        let st = slot.as_ref()?;
+        let t = st.groups.iter().flat_map(|g| g.tiles.iter()).find(|t| t.id == k)?;
+        Some((t.w, t.h))
+    }) else {
+        return false;
+    };
+    let pointer = x + scroll;
+    let spans: Vec<(i32, i32)> = regions.iter().map(|r| (r.x, r.x + r.w)).collect();
+    if far_outside_groups(&spans, pointer, 2 * step) {
+        let pin_k = DRAG.with_borrow(|slot| slot.as_ref().map(|st| super::pin_index(&st.path).unwrap_or(st.k))).unwrap_or(k);
+        let preview_changed = DRAG.with_borrow_mut(|slot| {
+            let Some(st) = slot.as_mut() else { return false };
+            if st.preview.take().is_some() {
+                bump_drag_ver();
+                true
             } else {
-                placed.a == Act::Item(LIST_PINNED, k)
-                    || (placed.a == Act::Desktop && desktop_k == Some(k))
-                    || placed.a == Act::Item(LIST_PINNED, pin_k_now)
-            };
-            if placed.group != group || self_tile {
-                continue;
+                false
             }
-            let pc = (placed.x - region.x) / step;
-            let pr = (placed.y - ty) / step;
-            let (pw, ph) = placed.size.cells();
-            for c in pc.max(0)..(pc + pw).max(0) {
-                let Some(slot) = occ.get_mut(c as usize) else { break };
-                for r in pr.max(0)..(pr + ph).min(32) {
-                    *slot |= 1u32 << r;
+        });
+        let mode = GroupBar::DropNewGroup(pin_k);
+        let bar_changed = GROUP_BAR.get() != Some(mode);
+        if bar_changed {
+            set_group_bar(mode);
+        }
+        return preview_changed || bar_changed;
+    }
+    let Some(region) = regions.iter().min_by_key(|region| {
+        if pointer < region.x { region.x - pointer } else if pointer > region.x + region.w { pointer - region.x - region.w } else { 0 }
+    }).copied() else {
+        return false;
+    };
+    let mut bar_changed = false;
+    if matches!(GROUP_BAR.get(), Some(GroupBar::DropNewGroup(_))) {
+        GROUP_BAR.set(None); // dragged back into a group: dismiss the far-outside prompt
+        bar_changed = true;
+    }
+    let group = region.group;
+    let center_x = (x - gx + scroll) as f32 + (cw * step - gap) as f32 * 0.5;
+    let center_y = (y - gy) as f32 + (ch * step - gap) as f32 * 0.5;
+    let target_col = ((center_x - region.x as f32) / step as f32 - cw as f32 * 0.5).round() as i32;
+    let target_row = ((center_y - ty as f32) / step as f32 - ch as f32 * 0.5).round() as i32;
+    let preview_changed = DRAG.with_borrow_mut(|slot| {
+        let Some(st) = slot.as_mut() else { return false };
+        let (other, origin) = if group == st.source_group {
+            let Some(src) = st.groups.iter().find(|g| g.group == group) else { return false };
+            let others: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+            let origin = src.tiles.iter().find(|t| t.id == k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h));
+            (others, origin)
+        } else {
+            let Some(dst) = st.groups.iter().find(|g| g.group == group) else { return false };
+            (dst.tiles.iter().map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect(), None)
+        };
+        let other_cols = other.iter().map(|t| t.x + t.w).max().unwrap_or(0);
+        let clamped_col = clamp_drag_target_col(target_col, other_cols);
+        let grid = GridGroup::new(Flow::Horizontal, rows, 0, other, origin);
+        let Some(solved) = grid.solve(k, cw, ch, clamped_col, target_row) else { return false };
+        let mut tiles = Vec::with_capacity(solved.len());
+        for t in solved {
+            let path = if t.id == k {
+                st.path.clone()
+            } else {
+                st.groups.iter().flat_map(|g| g.tiles.iter()).find(|s| s.id == t.id).map(|s| s.path.clone()).unwrap_or_default()
+            };
+            tiles.push(PreviewTile { id: t.id, path, x: t.x, y: t.y, w: t.w, h: t.h });
+        }
+        let next = DragPreview { group, tiles };
+        if st.preview.as_ref() == Some(&next) {
+            return false;
+        }
+        st.preview = Some(next);
+        bump_drag_ver();
+        true
+    });
+    preview_changed || bar_changed
+}
+
+/// Commits the preview once on drop, compacts the target group (and a source group the tile left), and clears the drag
+/// state. Persistence (`pins_save` / `groups_save` / `positions_save`) stays with the caller.
+pub(super) fn drag_commit() -> bool {
+    let Some(mut st) = DRAG.with_borrow_mut(|slot| slot.take()) else { return false };
+    bump_drag_ver();
+    let Some(preview) = st.preview.take() else { return false };
+    let pin_k = super::pin_index(&st.path).unwrap_or(st.k);
+    let target_group = preview.group;
+    let mut changed = false;
+    if target_group != st.source_group {
+        if !super::start::move_pin_to_group(pin_k, target_group) {
+            return false;
+        }
+        changed = true;
+        if let Some(src) = st.groups.iter().find(|g| g.group == st.source_group) {
+            let src_tiles: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != st.k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+            let compacted = tm::compact(Flow::Horizontal, &src_tiles);
+            for t in compacted {
+                let Some(path) = src.tiles.iter().find(|s| s.id == t.id).map(|s| s.path.clone()) else { continue };
+                let Some(k_now) = super::pin_index(&path) else { continue };
+                let Some(grp) = super::start::pin_group_ordinal(k_now) else { continue };
+                if set_tile_position(&path, grp, t.x, t.y) {
+                    changed = true;
                 }
             }
         }
-        nearest_free_cell(&occ, rows, cw, ch, target_col, target_row, max_col)
-            .map(|(col, row)| Some((group, col, row)))
-    });
-    let Some(inner) = candidate else { return false };
-    let pin_k = super::pin_index(&path).unwrap_or(k);
-    let Some((group, col, row)) = inner else {
-        let mode = GroupBar::DropNewGroup(pin_k);
-        let changed = GROUP_BAR.get() != Some(mode);
-        if changed {
-            set_group_bar(mode);
-        }
-        return changed;
-    };
-    if matches!(GROUP_BAR.get(), Some(GroupBar::DropNewGroup(_))) {
-        GROUP_BAR.set(None); // dragged back into a group: dismiss the far-outside prompt
     }
-    let cur_group = super::start::pin_group_ordinal(pin_k).unwrap_or(group);
-    let pos_group = if group != cur_group {
-        if super::start::move_pin_to_group(pin_k, group) {
-            let npk = super::pin_index(&path).unwrap_or(pin_k);
-            super::start::pin_group_ordinal(npk).unwrap_or(group)
-        } else {
-            group
+    let raw: Vec<GridTile> = preview.tiles.iter().map(|t| GridTile::new(t.id, t.x, t.y, t.w, t.h)).collect();
+    let compacted = tm::compact(Flow::Horizontal, &raw);
+    for t in compacted {
+        let Some(path) = preview.tiles.iter().find(|s| s.id == t.id).map(|s| s.path.clone()) else { continue };
+        let Some(k_now) = super::pin_index(&path) else { continue };
+        let Some(grp) = super::start::pin_group_ordinal(k_now) else { continue };
+        if set_tile_position(&path, grp, t.x, t.y) {
+            changed = true;
         }
+    }
+    changed
+}
+
+/// Snapshot of every named group from the last painted Home layout (cell coordinates relative to its group region).
+fn capture_home_groups(d: &Data, lay: &HomeLay) -> Option<(i32, i32, i32, Vec<SnapGroup>)> {
+    if lay.groups.is_empty() || lay.key.0 <= 0 || lay.key.3 <= 0 {
+        return None;
+    }
+    let (rows, ty, step) = (lay.key.0, lay.key.1, lay.key.3);
+    let mut groups: Vec<SnapGroup> = Vec::new();
+    for region in &lay.groups {
+        let mut tiles = Vec::new();
+        for p in &lay.placed {
+            if p.group != region.group {
+                continue;
+            }
+            let (id, path) = if p.list == LIST_DESKTOP {
+                let Some(id) = super::pin_index(DESKTOP_PIN_PATH) else { continue };
+                (id, DESKTOP_PIN_PATH.to_string())
+            } else if p.list == LIST_PINNED {
+                let Some(app) = d.item(p.list, p.i) else { continue };
+                (p.i, Data::path_of(app))
+            } else {
+                continue;
+            };
+            tiles.push(SnapTile { id, path, w: p.size.cells().0, h: p.size.cells().1, col: (p.x - region.x) / step, row: (p.y - ty) / step });
+        }
+        if !tiles.is_empty() {
+            let base_cols = tiles.iter().map(|t| t.col + t.w).max().unwrap_or(0).max(2);
+            groups.push(SnapGroup { group: region.group, base_cols, tiles });
+        }
+    }
+    Some((rows, step, ty, groups))
+}
+
+fn resize_pin_id(path: &str) -> Option<usize> {
+    if path == "desktop" || path.eq_ignore_ascii_case(DESKTOP_PIN_PATH) {
+        super::pin_index(DESKTOP_PIN_PATH)
     } else {
-        group
-    };
-    let changed = set_tile_position(&path, pos_group, col, row);
-    changed || pos_group != cur_group
+        super::pin_index(path)
+    }
+}
+
+/// Resizes selected tiles in place: each tile keeps its cell (snapped to even coordinates and clamped inside the
+/// group's rows), overlapping neighbours cascade forward along the horizontal flow, then empty strips compact and the
+/// settled cells are persisted. Returns false when the painted layout is unavailable (caller then falls back to a plain
+/// size change and the next paint packs the group).
+pub(super) fn resize_cascade(paths: &[String], size: TileSize) -> bool {
+    let d = unsafe { Data::now() };
+    let snap = HOME.with_borrow(|lay| match capture_home_groups(d.as_ref(), lay) {
+        Some((rows, _step, _ty, groups)) => Some((rows, groups)),
+        None => None,
+    });
+    let Some((rows, mut groups)) = snap else { return false };
+    let (nw, nh) = size.cells();
+    let mut touched: Vec<usize> = Vec::new();
+    let mut changed_any = false;
+    for path in paths {
+        let Some(id) = resize_pin_id(path) else { continue };
+        let Some(gi) = groups.iter().position(|g| g.tiles.iter().any(|t| t.id == id)) else { continue };
+        let Some(cur) = groups[gi].tiles.iter().find(|t| t.id == id).cloned() else { continue };
+        if cur.w == nw && cur.h == nh {
+            continue;
+        }
+        let others: Vec<GridTile> = groups[gi].tiles.iter().filter(|t| t.id != id).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
+        let grid = GridGroup::new(Flow::Horizontal, rows, 0, others, None);
+        let Some(solved) = grid.solve(id, nw, nh, cur.col, cur.row) else { continue };
+        let compacted = tm::compact(Flow::Horizontal, &solved);
+        for t in &compacted {
+            if let Some(s) = groups[gi].tiles.iter_mut().find(|s| s.id == t.id) {
+                s.col = t.x;
+                s.row = t.y;
+                s.w = t.w;
+                s.h = t.h;
+            }
+        }
+        if !touched.contains(&gi) {
+            touched.push(gi);
+        }
+        changed_any = true;
+    }
+    for gi in touched {
+        let grp = groups[gi].group;
+        for t in &groups[gi].tiles {
+            let Some(k_now) = super::pin_index(&t.path) else { continue };
+            let g = super::start::pin_group_ordinal(k_now).unwrap_or(grp);
+            set_tile_position(&t.path, g, t.col, t.row);
+        }
+    }
+    if changed_any {
+        for path in paths {
+            set_tile_size(path, size);
+        }
+    }
+    changed_any
+}
+
+/// Drop-target placeholder for a cross-group drag (same-group placements use the lifted tile's own `Placed` slot).
+fn cross_group_placeholder(lay: &HomeLay, step: i32, gap: i32, ty: i32, scroll: i32, voff: i32) -> Option<RECT> {
+    DRAG.with_borrow(|slot| {
+        let st = slot.as_ref()?;
+        let pv = st.preview.as_ref()?;
+        if pv.group == st.source_group {
+            return None;
+        }
+        let region = lay.groups.iter().find(|r| r.group == pv.group)?;
+        let t = pv.tiles.iter().find(|t| t.id == st.k)?;
+        let (w, h) = (t.w * step - gap, t.h * step - gap);
+        let (left, top) = (region.x + t.x * step - scroll, ty + t.y * step + voff);
+        Some(RECT { left, top, right: left + w, bottom: top + h })
+    })
 }
 
 /// Start opened: this model's own state starts fresh (the background is read again: the wallpaper may have changed).

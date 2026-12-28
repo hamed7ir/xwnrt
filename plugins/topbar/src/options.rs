@@ -36,11 +36,18 @@ fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u
     ISLAND_REST_LINE
 }
 
+pub(super) fn opt_default(opt: Opt) -> u32 {
+    match opt {
+        Opt::TileNames => 1,
+        Opt::StartGpu => (winrust_common::glass::build() >= 22000) as u32,
+        _ => 0,
+    }
+}
+
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
     OPT_VALS.get_or_init(|| {
         let raw = OPTS.map(|(_, f)| read_opt_file(f));
-        let mut vals = raw.map(|v| v.unwrap_or(0));
-        if raw[Opt::TileNames as usize].is_none() { vals[Opt::TileNames as usize] = 1; } // tile names shown by default
+        let mut vals = std::array::from_fn(|i| raw[i].unwrap_or_else(|| opt_default(OPTS[i].0)));
         vals[Opt::IslandRest as usize] = resolve_island_rest(
             raw[Opt::IslandRest as usize],
             raw[Opt::IslandSlim as usize],

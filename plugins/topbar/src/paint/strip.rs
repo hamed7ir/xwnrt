@@ -13,7 +13,11 @@ thread_local! {
 fn frame_key(cr: RECT, alpha: u8) -> u64 {
     let p = pal();
     let s = style();
-    super::surface::key_of((cr.right, cr.bottom, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, s.light(), format!("{s:?}"), [p.bg, p.text, p.line, p.accent, p.hover], SCALE.get().to_bits(), crate::opt(Opt::FlatBar) != 0, alpha))
+    let gk = {
+        let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+        (winrust_common::glass::effective() as u8, winrust_common::glass::strength(), winrust_common::glass::accent_tint(), winrust_common::glass::live_gen())
+    };
+    super::surface::key_of((cr.right, cr.bottom, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, s.light(), format!("{s:?}"), [p.bg, p.text, p.line, p.accent, p.hover], SCALE.get().to_bits(), crate::opt(Opt::FlatBar) != 0, alpha, gk))
 }
 
 pub(super) unsafe fn note_frame(cr: RECT, alpha: u8) {
@@ -65,7 +69,7 @@ pub(super) unsafe fn repaint(hwnd: HWND, wdc: HDC, dc: HDC, bits: *mut u32, cr: 
     if glass {
         if !liquid::repaint_strip(hwnd, bits, w, strip, draw) { return false; }
     } else {
-        if BitBlt(dc, left, 0, right - left, h, bg_layer(wdc, cr), left, 0, SRCCOPY) == 0 { return false; }
+        if BitBlt(dc, left, 0, right - left, h, bg_layer(hwnd, wdc, cr), left, 0, SRCCOPY) == 0 { return false; }
         if bits.is_null() {
             draw();
             return BitBlt(wdc, left, 0, right - left, h, dc, left, 0, SRCCOPY) != 0;

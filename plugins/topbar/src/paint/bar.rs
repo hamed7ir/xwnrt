@@ -34,7 +34,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
         liquid::home(None);
     } else {
         // the background (gradient, facets, hairlines) is the same every frame: drawn once per size / style, then copied
-        BitBlt(dc, 0, 0, cr.right, h, bg_layer(wdc, cr), 0, 0, SRCCOPY);
+        BitBlt(dc, 0, 0, cr.right, h, bg_layer(hwnd, wdc, cr), 0, 0, SRCCOPY);
         if per_pixel { BG_SNAP.with(|s| background(bits, cr.right, h, &mut s.borrow_mut())); }
     }
     let _pm = winrust_common::dwrite::premultiplied_scope(!style().glass() && alpha < 255);

@@ -399,6 +399,7 @@ pub unsafe fn open() {
     }
     if wnd.is_null() {
         wnd = draw::new_window(CLS, !offscreen());
+        SetWindowLongW(wnd, GWL_STYLE, GetWindowLongW(wnd, GWL_STYLE) | WS_CLIPCHILDREN as i32);
         let e = draw::wide("EDIT");
         edit = CreateWindowExW(0, e.as_ptr(), null(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32, 0, 0, 0, 0, wnd, std::ptr::null_mut(), super::inst(), null());
         SetWindowSubclass(edit, Some(edit_sub), 1, 0);
@@ -421,9 +422,8 @@ pub unsafe fn open() {
     KillTimer(wnd, T_SCROLL);
     stop_wheel_chase(wnd);
     let accent = start81::person_snapshot().accent;
-    // Real child EDIT control: never put the window in per-pixel DWM glass (GDI child painting writes alpha=0 and lets
-    // unblurred wallpaper show through the edit box). `glass_controls` uses `window_look(..., has_controls = true)`.
-    let own = draw::glass_controls(wnd, rest);
+    let own = draw::glass_on(wnd, rest);
+    glass::solid_child(edit, glass::is_per_pixel(wnd));
     let old = with(|s| {
         (s.open, s.t0, s.opening, s.own, s.rest, s.fade, s.raw, s.results, s.sel, s.hot, s.scroll, s.content_h, s.down, s.refocus) = (true, Some(Instant::now()), true, own, rest, 0, Vec::new(), Vec::new(), 0, -1, 0, 0, None, 0);
         s.scroll_target = 0;
@@ -650,8 +650,8 @@ unsafe fn paint(h: HWND, wdc: HDC) {
     let mut cr: RECT = std::mem::zeroed();
     GetClientRect(h, &mut cr);
     let (w, ht) = (cr.right.max(1), cr.bottom.max(1));
-    let (own, rest, fade, results, sel, hot, _, accent, scope, scope_open, scope_hot, edit) = with(|s| {
-        (s.own, s.rest, s.fade, s.results.clone(), s.sel, s.hot, s.scroll, start81::person_snapshot().accent, s.scope, s.scope_open, s.scope_hot, s.edit as HWND)
+    let (own, rest, fade, results, sel, hot, _, accent, scope, scope_open, scope_hot) = with(|s| {
+        (s.own, s.rest, s.fade, s.results.clone(), s.sel, s.hot, s.scroll, start81::person_snapshot().accent, s.scope, s.scope_open, s.scope_hot)
     });
     let tint = pane_tint_for(accent);
     let alpha = glass::panel_glass_alpha();
@@ -692,18 +692,7 @@ unsafe fn paint(h: HWND, wdc: HDC) {
     paint_search_body_into(dc, w, ht, style::pal().accent, scope, scope_open, scope_hot, &rows, sel, hot, scroll);
     match canvas.as_mut() {
         Some(c) => {
-            // Per-pixel here is only `Look::Glass` (glass_controls); keep the real child EDIT's client rect fully opaque.
-            let mut er: RECT = std::mem::zeroed();
-            let m = if !edit.is_null() && IsWindow(edit as _) != 0 {
-                GetWindowRect(edit, &mut er);
-                MapWindowPoints(null_mut(), h, &mut er as *mut RECT as *mut windows_sys::Win32::Foundation::POINT, 2);
-                Some(er)
-            } else {
-                None
-            };
-            let m = control_bands(w, ht, m);
-            glass::bands(h, m);
-            c.matte_bands(alpha, m);
+            c.matte(alpha);
             glass::present(wdc, c, fade);
         }
         None => {
@@ -712,15 +701,6 @@ unsafe fn paint(h: HWND, wdc: HDC) {
             DeleteObject(bmp as _);
             DeleteDC(dc);
         }
-    }
-}
-
-/// Glass bands [left, top, right, bottom] that leave the real child control's client rect `edit` (client coords of a
-/// window of `w` x `ht`) out of the glass. Pure, same formula as task manager's `glass_bands`.
-fn control_bands(w: i32, ht: i32, edit: Option<RECT>) -> [i32; 4] {
-    match edit {
-        Some(r) => [r.left.max(0), r.top.max(0), (w - r.right).max(0), (ht - r.bottom).max(0)],
-        None => [-1; 4],
     }
 }
 
@@ -978,7 +958,7 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             SetBkColor(dc, field_bg_for(accent));
             with(|s| s.brush)
         }
-        m if m == style::msg() => {
+        m if m == style::msg() || m == WM_SETTINGCHANGE => {
             // Live accent change: refresh the magnifier button, field background and glass tint without closing.
             let accent = start81::person_snapshot().accent;
             let new_brush = CreateSolidBrush(field_bg_for(accent)) as isize;
@@ -989,7 +969,8 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             }
             let _part = glass::scope(glass::Part::Panels);
             let rest_now = with(|s| s.rest);
-            let own_now = draw::glass_controls(h, rest_now);
+            let own_now = draw::glass_on(h, rest_now);
+            glass::solid_child(edit, glass::is_per_pixel(h));
             with(|s| s.own = own_now);
             if !edit.is_null() {
                 InvalidateRect(edit, null(), 0);
@@ -1675,23 +1656,6 @@ mod tests {
                     }
                     drop(c);
                 }
-            }
-            // control_bands leaves exactly the child EDIT rect out of the extended frame and opaque in matte_bands:
-            // no glass alpha < 255 can ever be painted under the real EDIT control.
-            let m = control_bands(320, 720, Some(rc(14, 96, 250, 120)));
-            assert_eq!(m, [14, 96, 70, 600]);
-            assert_eq!(control_bands(320, 720, None), [-1; 4]);
-            if let Some(mut c) = glass::Canvas::new(screen_dc, 320, 720) {
-                draw::fill(c.dc, rc(0, 0, 320, 720), 0x0040_2080);
-                c.snapshot();
-                c.matte_bands(120, m);
-                let px = c.raw_pixels();
-                for yy in 96..120 {
-                    for xx in 14..250 {
-                        assert_eq!(px[yy * 320 + xx] >> 24, 255, "pixel inside child EDIT ({xx},{yy}) must be alpha 255");
-                    }
-                }
-                assert_eq!(px[20 * 320 + 5] >> 24, 120, "pixel in outer glass band takes glass matte alpha");
             }
             ReleaseDC(null_mut(), screen_dc);
             settings::set_en_preview_labels(false);

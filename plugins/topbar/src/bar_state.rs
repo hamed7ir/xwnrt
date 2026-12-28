@@ -248,7 +248,7 @@ pub(crate) const OPTS: [(Opt, &str); 115] = [
     (Opt::CharmsSwitcher, "topbar-charm-switcher.txt"),
     (Opt::ShellMenus, "topbar-shell-menus.txt"),
     (Opt::WindowBlur, "topbar-window-blur.txt"),
-    (Opt::StartGpu, "topbar-start-gpu.txt"), // experiment: opaque fullscreen Start only; 0 keeps the GDI presenter
+    (Opt::StartGpu, "topbar-start-gpu.txt"), // opaque ported Start; explicit 0 keeps the GDI presenter
 ];
 thread_local! {
     pub(crate) static HOST: Cell<HWND> = const { Cell::new(null_mut()) };

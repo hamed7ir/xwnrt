@@ -41,11 +41,12 @@ pub(super) unsafe fn replace_dc_bitmap(dc: HDC, old: HBITMAP, next: HBITMAP) -> 
 }
 
 /// The bar's background for this size, side and style, redrawn only when one of them changes.
-pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
+pub(super) unsafe fn bg_layer(hwnd: HWND, wdc: HDC, cr: RECT) -> HDC {
     let h = cr.bottom;
     let p = pal();
     let flat = crate::opt(Opt::FlatBar) != 0;
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), flat));
+    let (own_key, own_wr) = super::frosted::bar_own_state(hwnd);
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], SCALE.get().to_bits(), flat, own_key));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -59,12 +60,13 @@ pub(super) unsafe fn bg_layer(wdc: HDC, cr: RECT) -> HDC {
         BG.set((dc, bmp, key));
     }
     if style().glass() {
-        // clear glass: DWM shows its blur where the bar is black, and draws the rim
         fill(dc, cr, 0, 0);
         return dc;
     }
+    if own_wr.is_some_and(|wr| super::frosted::paint_bar_own_layer(dc, cr, wr, flat)) {
+        return dc;
+    }
     if style() == i18n::style::Style::Win98 {
-        // flat button face with the white highlight on the side that faces the windows
         fill(dc, cr, p.bg, 0);
         let edge = if at_top() { h - sc(2) } else { sc(1) };
         if !vert() { fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + sc(1) }, rgb(255, 255, 255), 0); }
@@ -198,27 +200,44 @@ pub(crate) fn composite_pixel(bg: u32, fg: u32, a: u8) -> u32 {
 /// Puts the back buffer on screen (plain copy or per-pixel `alpha`); `dim_amount > 0` darkens DIB pixels in place.
 /// Taskbar glass (Part::Taskbar): syncs the extended-frame per-pixel window mode and DWM accent blur with the glass
 /// settings, returning whether the bar should paint per-pixel glass this frame. Off restores normal WS_EX_LAYERED.
-pub(super) unsafe fn glass_bar_sync(hwnd: HWND) -> bool {
+pub(crate) unsafe fn glass_bar_sync(hwnd: HWND) -> bool {
     use winrust_common::glass as g;
     let _part = g::scope(g::Part::Taskbar);
-    let on = !style().glass() && !vert() && g::per_pixel_now();
-    thread_local! {
-        static SIG: std::cell::Cell<(bool, u8, bool, u32)> = const { std::cell::Cell::new((false, 255, false, 0)) };
+    let eff = g::effective();
+    let on = !style().glass() && g::per_pixel_now();
+    if !style().glass() && eff == g::Glass::Live {
+        g::live_watch(hwnd, false);
     }
-    let sig = (on, g::glass() as u8, g::accent_tint(), pal().bg);
-    let prev = SIG.get();
+    thread_local! {
+        static SIG: RefCell<HashMap<isize, (bool, u8, u8, bool, u32, bool)>> = RefCell::new(HashMap::new());
+    }
+    let sig = (on, g::glass() as u8, eff as u8, g::accent_tint(), pal().bg, style().light());
+    // Primary and secondary bars each need their own first apply, even when their settings signatures match.
+    let prev = SIG.with_borrow(|s| s.get(&(hwnd as isize)).copied());
     // per_pixel is cheap and self-heals WS_EX_LAYERED if something re-added it since the last frame.
+    let layer_was_reset = on && GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED != 0;
     g::per_pixel(hwnd, on);
-    if prev.0 != on {
+    if prev.is_none_or(|p| p.0 != on) {
         if !on {
             layer(hwnd, bar_alpha() < 255);
         }
         InvalidateRect(hwnd, null(), 0);
     }
-    if prev != sig {
-        SIG.set(sig);
+    if prev != Some(sig) || layer_was_reset {
+        SIG.with_borrow_mut(|s| {
+            s.retain(|&h, _| IsWindow(h as HWND) != 0);
+            s.insert(hwnd as isize, sig);
+        });
         g::apply(hwnd, pal().bg); // under Part::Taskbar scope: off/Solid applies accent state 0 (clears blur)
-        g::diag_note(&format!("bar glass sync hwnd=0x{:x} on={on} kind={} eff={:?} bar_a={} taskbar_part_on={} bar_opacity={}", hwnd as isize, g::glass().name(), g::effective(), g::bar_glass_alpha(), g::part_on(g::Part::Taskbar), i18n::style::bar_opacity()));
+        if !style().glass() && eff == g::Glass::Live {
+            let mut wr: RECT = zeroed();
+            GetWindowRect(hwnd, &mut wr);
+            g::live_refresh(hwnd, wr);
+        }
+        let (wl, ex) = (GetWindowLongW(hwnd, GWL_STYLE), GetWindowLongW(hwnd, GWL_EXSTYLE));
+        let mut backdrop = 0i32;
+        let backdrop_hr = windows_sys::Win32::Graphics::Dwm::DwmGetWindowAttribute(hwnd, 38, (&mut backdrop as *mut i32).cast(), 4);
+        g::diag_note(&format!("bar glass sync policy=shared hwnd=0x{:x} on={on} kind={} eff={:?} bar_a={} taskbar_part_on={} bar_opacity={} pp={} style=0x{wl:x} ex=0x{ex:x} backdrop={backdrop} get_hr=0x{:08x}", hwnd as isize, g::glass().name(), eff, g::bar_glass_alpha(), g::part_on(g::Part::Taskbar), i18n::style::bar_opacity(), g::is_per_pixel(hwnd), backdrop_hr as u32));
     }
     on
 }
