@@ -85,7 +85,7 @@ pub(super) fn click(x: i32, y: i32, cw: i32, ch: i32) -> Option<Act> {
             Row::Detail(d) => menu::click_detail(d),
             Row::Optional(id, ..) => Some(Act::Cmd(Cmd::PickUpdate(id.clone()))),
             Row::Adapter(ad, _) => Some(Act::Adapter(ad.name.clone())),
-            Row::Switch(_, _, op) => Some(Act::Do(*op)),
+            Row::Switch(_, _, op) | Row::SwitchVal(_, _, op) => Some(Act::Do(*op)),
             Row::Info(..) | Row::Progress(..) | Row::Header(_) | Row::State(..) | Row::Hint(..) => None,
         }
     })
@@ -164,6 +164,16 @@ pub(super) unsafe fn display_or_mute(_hwnd: HWND, op: Op) {
             }
         }
         Op::BarFlag(id) => topbar_opts::toggle_flag(id),
+        Op::CtxMenuMode => {
+            topbar_opts::toggle_flag(124);
+            unsafe { refresh_page(_hwnd) };
+        }
+        Op::CtxItem(idx) => {
+            if let Some(&item) = winrust_common::ctxitems::CATALOG.get(idx as usize) {
+                winrust_common::ctxitems::toggle(item);
+                unsafe { refresh_page(_hwnd) };
+            }
+        }
         Op::Terminal => {
             use winrust_common::terminal;
             let done = if terminal::enabled() {

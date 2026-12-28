@@ -23,6 +23,8 @@ pub(crate) enum Row {
     Header(String),
     /// A switch whose state is read live (None: no such device, drawn disabled); a click does `Op`.
     Switch(String, fn() -> Option<bool>, Op),
+    /// A switch with a precomputed boolean state (rebuilt on page refresh); a click does `Op`.
+    SwitchVal(String, bool, Op),
     /// A visible Wi-Fi network and its status text: a click connects (asking for a password when it has no profile),
     /// a right click disconnects or forgets a saved one.
     Wifi(wifi::Net, String),
@@ -124,6 +126,8 @@ pub(crate) enum Op {
     Look(u8), Aurora, Terminal, // WinRust look settings (look.rs), the Aurora backdrop toggle (glass/back.rs), the WinRust look in Windows Terminal
     BarOpt(u8), // a %APPDATA% choice of topbar, see topbar_opts
     BarFlag(u8), // a %APPDATA% toggle of topbar, see topbar_opts
+    CtxMenuMode, // toggles switch 124 (Win11-style Explorer context menu) and refreshes the menu page
+    CtxItem(u8), // toggles one WinRust custom context menu item (`winrust_common::ctxitems::CATALOG[i]`)
     WinRustAutoUpdate, // turns WinRust's scheduled auto-update on/off
     WinRustNotifyOnly, // switch between silent auto-install and notify-before-install
     PictureScreen, LiveScreen, // which display "Choose a picture…" and the video rows act on
@@ -182,6 +186,7 @@ pub(crate) enum Cmd {
     BarAction(u8),
     UiFont,
     ResetUiFont,
+    ResetCtxItems,
     /// Opens Windows Settings > Default apps on the page of this registered app; `true`: it is already the default.
     DefaultApps(String, bool),
     /// Defender's command line tool with these arguments.

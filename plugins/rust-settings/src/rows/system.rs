@@ -91,10 +91,31 @@ pub(crate) fn wu_rows() -> Vec<Row> {
 }
 
 pub(crate) fn menu_rows() -> Vec<Row> {
+    fn ctx_mode() -> Option<bool> { crate::topbar_opts::flag_state(124) }
+    let custom_on = ctx_mode() == Some(true);
     let mut rows = vec![
-        Row::Header(t!("Пункты программ в меню правой кнопки", "What programs add to the right-click menu", ar: "ما تضيفه البرامج إلى قائمة النقر بزر الماوس الأيمن", ja: "プログラムが右クリック メニューに追加する項目", pt: "O que os programas adicionam ao menu do botão direito", zh: "程序添加到右键菜单的项目", es: "Lo que los programas añaden al menú contextual", de: "Was Programme zum Rechtsklick-Menü hinzufügen", fr: "Quels programmes ajoutent des éléments au menu contextuel", tr: "Programların sağ tık menüsüne ekledikleri", tw: "程式新增至右鍵選單的項目", uk: "Пункти програм у меню правої кнопки").into()),
-        Row::Info(t!("Когда подействует", "Takes effect", ar: "يسري مفعوله", ja: "反映されるタイミング", pt: "Quando vale", zh: "生效时间", es: "Se aplica", de: "Wirksam", fr: "Prise en compte", tr: "Şu zaman uygulanır", tw: "生效時機", uk: "Коли подіє").into(), t!("после перезапуска проводника или входа", "after the file manager restarts or you sign in again", ar: "بعد إعادة تشغيل مدير الملفات أو تسجيل الدخول مرة أخرى", ja: "ファイル マネージャーの再起動か再サインイン後", pt: "após reiniciar o gerenciador de arquivos ou entrar de novo", zh: "重启文件管理器或重新登录后", es: "cuando se reinicia el administrador de archivos o vuelves a iniciar sesión", de: "nach einem Neustart des Dateimanagers oder erneuter Anmeldung", fr: "après le redémarrage du gestionnaire de fichiers ou une nouvelle ouverture de session", tr: "dosya yöneticisi yeniden başlayınca veya tekrar oturum açınca", tw: "重新啟動檔案管理器或重新登入後", uk: "після перезапуску Провідника або повторного входу").into()),
+        Row::Header(t!("Контекстное меню WinRust (стиль Windows 11)", "WinRust context menu (Windows 11 style)", zh: "WinRust 右键菜单（Windows 11 样式）", ja: "WinRust コンテキスト メニュー (Windows 11 スタイル)").into()),
+        Row::Switch(t!("Использовать контекстное меню WinRust", "Use WinRust Windows 11-style context menu", zh: "使用 WinRust Windows 11 样式右键菜单", ja: "WinRust の Windows 11 風コンテキスト メニューを使う").into(), ctx_mode, Op::CtxMenuMode),
     ];
+    if custom_on {
+        rows.push(Row::Info(
+            t!("Когда подействует", "Takes effect", zh: "生效时间", ja: "反映されるタイミング").into(),
+            t!("сразу при следующем правом клике, перезапуск не нужен", "immediately on next right-click, no restart needed", zh: "下次右键点击时立即生效，无需重启", ja: "次回の右クリックから即座に反映（再起動不要）").into(),
+        ));
+        let disabled = winrust_common::ctxitems::load_disabled();
+        for (idx, &item) in winrust_common::ctxitems::CATALOG.iter().enumerate() {
+            let on = winrust_common::ctxitems::is_enabled_in(disabled, item);
+            let title = format!("{} ({})", winrust_common::ctxitems::label(item), winrust_common::ctxitems::scope_label(item));
+            rows.push(Row::SwitchVal(title, on, Op::CtxItem(idx as u8)));
+        }
+        rows.push(Row::Item(
+            t!("Сбросить пункты меню WinRust по умолчанию", "Reset WinRust menu items to defaults", zh: "将 WinRust 菜单项重置为默认", ja: "WinRust メニュー項目を既定に戻す").into(),
+            String::new(),
+            Cmd::ResetCtxItems,
+        ));
+    }
+    rows.push(Row::Header(t!("Расширения оболочки Windows", "Windows Shell extensions", zh: "Windows 外壳扩展", ja: "Windows シェル拡張").into()));
+    rows.push(Row::Info(t!("Когда подействует", "Takes effect", ar: "يسري مفعوله", ja: "反映されるタイミング", pt: "Quando vale", zh: "生效时间", es: "Se aplica", de: "Wirksam", fr: "Prise en compte", tr: "Şu zaman uygulanır", tw: "生效時機", uk: "Коли подіє").into(), t!("после перезапуска проводника или входа", "after the file manager restarts or you sign in again", ar: "بعد إعادة تشغيل مدير الملفات أو تسجيل الدخول مرة أخرى", ja: "ファイル マネージャーの再起動か再サインイン後", pt: "após reiniciar o gerenciador de arquivos ou entrar de novo", zh: "重启文件管理器或重新登录后", es: "cuando se reinicia el administrador de archivos o vuelves a iniciar sesión", de: "nach einem Neustart des Dateimanagers oder erneuter Anmeldung", fr: "après le redémarrage du gestionnaire de fichiers ou une nouvelle ouverture de session", tr: "dosya yöneticisi yeniden başlayınca veya tekrar oturum açınca", tw: "重新啟動檔案管理器或重新登入後", uk: "після перезапуску Провідника або повторного входу").into()));
     for e in menu::entries() {
         let open = menu::is_open(&e.clsid);
         let details = e.details.clone();

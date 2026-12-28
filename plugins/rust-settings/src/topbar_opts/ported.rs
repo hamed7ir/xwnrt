@@ -9,6 +9,11 @@ use winrust_common::style as st;
 const BLUR_OPT_FILE: &str = "topbar-window-blur.txt";
 const EXPLORER_MENUS_FILE: &str = "topbar-explorer-menus.txt";
 const START_GPU_FILE: &str = "topbar-start-gpu.txt";
+fn start_gpu_enabled() -> bool {
+    super::appdata_dir().and_then(|d| super::read_opt_in(&d, START_GPU_FILE))
+        .map_or_else(|| g::build() >= 22000, |value| value != 0)
+}
+
 const OPACITY_LEVELS: [u8; 5] = [100, 85, 70, 55, 40];
 
 pub(super) fn state(id: u8) -> bool {
@@ -35,7 +40,8 @@ pub(super) fn state(id: u8) -> bool {
         122 => super::windows_touch::enabled(),
         123 => super::file_picker::enabled(),
         124 => read_opt(EXPLORER_MENUS_FILE) == 1,
-        125 => read_opt(START_GPU_FILE) != 0,
+        125 => start_gpu_enabled(),
+        126 => st::start81_personalization().blur_only,
         _ => false,
     }
 }
@@ -73,7 +79,19 @@ pub(super) fn toggle(id: u8) {
         122 => super::windows_touch::toggle(),
         123 => super::file_picker::toggle(),
         124 => write_opt(EXPLORER_MENUS_FILE, (read_opt(EXPLORER_MENUS_FILE) == 0) as u32, 0),
-        125 => write_opt(START_GPU_FILE, (read_opt(START_GPU_FILE) == 0) as u32, 0),
+        125 => {
+            if let Some(dir) = super::appdata_dir() {
+                let value = if start_gpu_enabled() { "0" } else { "1" };
+                let _ = std::fs::write(dir.join(START_GPU_FILE), value);
+            }
+            reload_topbar(0);
+        }
+        126 => {
+            let mut p = st::start81_personalization();
+            p.blur_only = !p.blur_only;
+            st::set_start81_personalization(p);
+            reload_topbar(0);
+        }
         _ => {}
     }
 }
@@ -115,9 +133,6 @@ pub(super) fn choose(id: u8, i: usize) {
             if let Some(&k) = g::options().get(i) {
                 g::set_glass(k);
                 if k != g::Glass::Solid {
-                    // Picking a glass kind implies Start/panel glass on, so the choice is visible right away.
-                    if !g::part_on(g::Part::Panels) { g::set_part_on(g::Part::Panels, true); }
-                    if !g::part_on(g::Part::Taskbar) { g::set_part_on(g::Part::Taskbar, true); }
                     if read_opt(BLUR_OPT_FILE) == 0 { write_opt(BLUR_OPT_FILE, 1, 0); }
                 }
             }
@@ -147,8 +162,11 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::ch_h::<110>(
             t!("Вид меню «Пуск»", "Start menu style"),
             t!("Windows 8.1 (весь экран плиток), Windows 10, Windows 11 или Windows 7. Применяется к нашему меню «Пуск» при следующем открытии.", "Windows 8.1 (full-screen tiles), Windows 10, Windows 11 or Windows 7. Applies to our Start menu on next open.")),
+        super::sections::sw_h::<126>(
+            t!("Фон «Пуска» Windows 8.1: только размытие", "Windows 8.1 Start: blur-only background"),
+            t!("Вкл: вместо узора полноэкранный «Пуск» Windows 8.1 использует выбранный вид системного стекла / размытия (DWM-размытие, акрил, Mica или размытие WinRust). Выкл: выбранный узор или обои.", "On: instead of a pattern, fullscreen Windows 8.1 Start uses your active Glass & blur setting (Windows blur, acrylic, Mica, or WinRust blur). Off: the selected pattern or wallpaper.")),
         super::sections::sw_h::<125>(
-            t!("Эксперимент: GPU-вывод полноэкранного «Пуска»", "Experiment: GPU presentation for fullscreen Start"),
+            t!("GPU-вывод меню «Пуск»", "GPU rendering for Start"),
             t!("Только непрозрачный полноэкранный «Пуск» Windows 8.1 без попиксельного стекла: прежние GDI-рисовалки, вывод через D3D11/D2D. Выкл: обычный GDI-вывод. При любой ошибке GPU кадр сразу выводится через GDI; вид размытия не меняется. Применяется при следующем открытии.", "Opaque fullscreen Windows 8.1 Start only, without per-pixel glass: existing GDI painters presented through D3D11/D2D. Off: normal GDI presentation. Any GPU error falls back to GDI for that frame; blur kinds never change. Applies on next open.")),
         super::sections::sw_h::<98>(
             t!("Панель чудо-кнопок и чармы", "Charms bar and system charms"),
@@ -169,8 +187,8 @@ pub(crate) fn rows() -> Vec<Row> {
             t!("Контекстные меню xwnrt", "Shell context menus"),
             t!("Вкл: наши рисованные меню в «Пуске» и переключателе. Выкл: стандартные меню Windows.", "On: our custom menus in Start and the switcher. Off: standard Windows menus.")),
         super::sections::sw_h::<124>(
-            t!("Меню Проводника и рабочего стола xwnrt", "xwnrt File Explorer and desktop context menus"),
-            t!("Вкл: полные меню WinRust для файлов, папок и рабочего стола в нашем рисованном окне: «Создать», вид, сортировка, операции с файлами и все остальные параметры. Выкл: прежние меню. «Дополнительные параметры» и Shift по-прежнему открывают полное меню Windows с расширениями приложений.", "On: complete WinRust file, folder and desktop menus in our custom popup: New, View, Sort, file operations and every existing option. Off: the previous menus. Show more options and Shift still open the full Windows menu with app extensions.")),
+            t!("Меню Проводника и рабочего стола в стиле Windows 11 (xwnrt)", "Windows 11-style File Explorer and desktop context menus (xwnrt)"),
+            t!("Вкл: наши прежние меню в стиле Windows 11 с верхней панелью быстрых значков (Вырезать, Копировать, Переименовать, Удалить / Вид, Сортировка, Обновить), встроенными пунктами Windows и активным размытием. Выкл: стандартные меню WinRust.", "On: our pre-0.9.0 Windows 11-style context menus with top quick-action icon tiles (Cut, Copy, Rename, Delete / View, Sort by, Refresh), inline Windows Shell items, and your active blur. Off: default WinRust menus.")),
         super::sections::sw_h::<123>(
             t!("Выбор файлов xwnrt (открытие / сохранение / папка)", "xwnrt file picker (Open / Save / folder)"),
             t!("Вкл: наш диалог выбора файлов; upstream-компаньон останавливается, но не удаляется. Выкл: диалоги Windows; upstream-компаньон доступен через picker-on.cmd. Может потребоваться разрешение администратора.", "On: our file picker; the upstream companion stops but is not deleted. Off: Windows dialogs; the upstream companion remains available with picker-on.cmd. Administrator approval may be requested.")),

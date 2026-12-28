@@ -118,6 +118,11 @@ pub(crate) unsafe fn run_cmd(hwnd: HWND, label: &str, cmd: Cmd) {
                 Err(e) => say(e),
             }
         }
+        Cmd::ResetCtxItems => {
+            winrust_common::ctxitems::reset_defaults();
+            refresh_page(hwnd);
+            say(t!("Пункты контекстного меню сброшены", "Context menu items reset to defaults", zh: "右键菜单项已重置为默认", ja: "コンテキスト メニュー項目を既定に戻しました").into());
+        }
         Cmd::Wallpaper => {
                         match backdrop::choose(hwnd) {
                             Ok(true) => say(t!("Обои изменены", "Wallpaper changed", zh: "壁纸已更换", ja: "壁紙を変更しました", pt: "Plano de fundo alterado", es: "Fondo de pantalla cambiado", de: "Hintergrundbild geändert", fr: "Fond d’écran modifié", tr: "Duvar kâğıdı değiştirildi", tw: "桌布已變更", uk: "Шпалери змінено", ar: "تغيّرت الخلفية").into()),

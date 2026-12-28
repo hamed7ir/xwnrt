@@ -141,15 +141,15 @@ pub fn entries() -> Vec<Entry> {
 }
 
 pub fn set(clsid: &str, on: bool) {
-    unsafe {
+    let rc = unsafe {
         if on {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, sys::wide(BLOCKED).as_ptr(), sys::wide(clsid).as_ptr());
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, sys::wide(BLOCKED).as_ptr(), sys::wide(clsid).as_ptr())
         } else {
             let data = sys::wide("WinRust");
-            let rc = RegSetKeyValueW(HKEY_CURRENT_USER, sys::wide(BLOCKED).as_ptr(), sys::wide(clsid).as_ptr(), REG_SZ, data.as_ptr() as _, (data.len() * 2) as u32);
-            debug_assert_eq!(rc, ERROR_SUCCESS);
+            RegSetKeyValueW(HKEY_CURRENT_USER, sys::wide(BLOCKED).as_ptr(), sys::wide(clsid).as_ptr(), REG_SZ, data.as_ptr() as _, (data.len() * 2) as u32)
         }
-    }
+    };
+    winrust_common::trace::log("settings", &format!("win11_ctx shell-extension clsid={clsid} enabled={on} ok={} result={rc}", rc == ERROR_SUCCESS));
 }
 
 #[cfg(test)]

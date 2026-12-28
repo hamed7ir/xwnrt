@@ -87,6 +87,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             return;
         }
         glass::sync_controls(hwnd);
+        glass::sync_frame(hwnd);
         let material = glass::look();
         if nav_dirty && material == winrust_common::glass::Look::Solid && paint_sidebar(hwnd, dc, rc, ps.rcPaint) {
             EndPaint(hwnd, &ps);
@@ -170,7 +171,7 @@ pub(crate) unsafe fn paint(hwnd: HWND) {
             paint_pick(mem, a, &t, cw, ch);
         });
         let copied = if let Some(c) = canvas.as_mut() {
-            c.matte_bands(winrust_common::glass::window_glass_alpha(), glass::canvas_bands());
+            c.matte(winrust_common::glass::window_glass_alpha());
             winrust_common::glass::present(dc, c, 255);
             true
         } else {

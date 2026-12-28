@@ -34,6 +34,9 @@ pub(crate) fn reglass(app: &App) {
     let tint = app.ui.borrow().th.bg.c();
     let look = unsafe { winrust_common::glass::window_look(h as _, tint, controls != 0) };
     LOOK.set(match look { Look::Solid => 0, Look::Own => 1, Look::Glass => 2 });
+    for edit in [app.search.handle.hwnd(), app.run_input.handle.hwnd()].into_iter().flatten() {
+        unsafe { winrust_common::glass::solid_child(edit as _, look == Look::Glass) };
+    }
     if look == Look::Own {
         unsafe { winrust_common::backdrop::live_capture(h as _) };
     }
@@ -50,18 +53,7 @@ pub(super) fn sync(app: &App) {
     }
 }
 
-/// Clear glass needs the native edit's rectangle kept solid. Mica is a backdrop and can sit behind native controls;
-/// Acrylic/Windows blur/Aero have already selected Look::Solid when an edit is present.
-pub(super) fn bands(app: &App, w: i32, h: i32) -> [i32; 4] {
-    if winrust_common::glass::effective() != winrust_common::glass::Glass::Clear {
-        return [-1; 4];
-    }
-    match control_mask(app) {
-        0 => [-1; 4],
-        1 | 2 => {
-            let r = if control_mask(app) == 1 { app.search_rect.get() } else { app.run_rect.get() };
-            [r.l.max(0), r.t.max(0), (w - r.r).max(0), (h - r.b).max(0)]
-        }
-        _ => [0; 4], // two separated native edits cannot be represented by one central solid rectangle
-    }
+/// Native edits stay opaque across the see-through materials via `solid_child`.
+pub(super) fn bands(_app: &App, _w: i32, _h: i32) -> [i32; 4] {
+    [-1; 4]
 }

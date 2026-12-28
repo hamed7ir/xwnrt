@@ -83,6 +83,11 @@ pub(super) unsafe fn paint_rows(mem: HDC, a: &App, t: Theme, view: RECT, scroll:
                     row_label(ink, label, hint, r, lr, if v.is_some() { t.fg } else { t.dim }, t.dim, &p);
                     switch(i, inner, r, v);
                 }
+                Row::SwitchVal(label, v, _) => {
+                    let lr = if hint.is_some() { RECT { right: inner.right - p(58), ..inner } } else { inner };
+                    row_label(ink, label, hint, r, lr, t.fg, t.dim, &p);
+                    switch(i, inner, r, Some(*v));
+                }
                 Row::Info(label, value) => {
                     // the label keeps what it needs (up to half the row), the value gets the rest
                     let lw = text_width(mem, body, label).min((inner.right - inner.left) / 2);

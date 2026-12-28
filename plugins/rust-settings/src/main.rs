@@ -180,13 +180,13 @@ fn main() {
         RegisterClassW(&wc);
         let p = winrust_common::place::centered(1010 * dpi / 96, 740 * dpi / 96);
         let hwnd = CreateWindowExW(0, class.as_ptr(), wide(t!("Параметры", "Settings", ar: "الإعدادات", ja: "設定", pt: "Configurações", zh: "设置", es: "Configuración", de: "Einstellungen", fr: "Paramètres", tr: "Ayarlar", tw: "設定", uk: "Параметри")).as_ptr(), WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, p.x, p.y, p.w, p.h, null_mut(), null_mut(), inst, null());
-        glass::reglass(hwnd);
         frame(hwnd);
         winrust_common::icons::apply(hwnd, 1);
         MAIN.store(hwnd as isize, std::sync::atomic::Ordering::Relaxed);
         bright::refresh(ping);
         // SWP_FRAMECHANGED: Windows asks for the client area again, only then it takes the caption's place
         SetWindowPos(hwnd, null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+        glass::reglass(hwnd);
         wifi::watch(hwnd);
         UpdateWindow(hwnd);
         if let Some(ver) = apply_ver {

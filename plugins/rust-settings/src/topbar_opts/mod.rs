@@ -202,7 +202,7 @@ pub(super) fn toggle_start_power_in(dir: &std::path::Path, power_id: u8) -> u32 
     next
 }
 
-pub(super) fn flag_state(id: u8) -> Option<bool> {
+pub(crate) fn flag_state(id: u8) -> Option<bool> {
     let on = match id {
         0 => read_opt("topbar-island.txt") != 0,
         1 => island_hud_on(),
@@ -215,7 +215,7 @@ pub(super) fn flag_state(id: u8) -> Option<bool> {
         56 => clock_format().date_first,
         57 => clock_format().inline,
         70..=77 => return enhancements::flag(id),
-        97..=108 | 114..=125 => ported::state(id),
+        97..=108 | 114..=126 => ported::state(id),
         60..=69 => return editors::extra_flag_state(id),
         START_POWER_FLAG_BASE..=96 => appdata_dir().is_none_or(|d| start_power_shown_in(&d, id - START_POWER_FLAG_BASE)),
         _ => {
@@ -261,7 +261,7 @@ pub(crate) fn toggle_flag(id: u8) {
             set_clock_format(f);
         }
         70..=77 => enhancements::toggle(id),
-        97..=108 | 114..=125 => ported::toggle(id),
+        97..=108 | 114..=126 => ported::toggle(id),
         60..=69 => editors::extra_toggle_flag(id),
         START_POWER_FLAG_BASE..=96 => {
             if let Some(d) = appdata_dir() {

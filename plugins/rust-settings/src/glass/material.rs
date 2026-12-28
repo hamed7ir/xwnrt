@@ -5,7 +5,6 @@ use std::cell::Cell;
 
 thread_local! {
     static LOOK: Cell<u8> = const { Cell::new(0) }; // 0 solid, 1 own, 2 Windows/per-pixel
-    static BANDS: Cell<[i32; 4]> = const { Cell::new([-1; 4]) };
     static CONTROLS: Cell<u8> = const { Cell::new(u8::MAX) };
 }
 
@@ -17,30 +16,39 @@ pub(crate) fn look() -> winrust_common::glass::Look {
     }
 }
 
-/// Reapply after creation, a WinRust style broadcast, or Windows' transparency setting changing. Acrylic, Windows blur
-/// and Aero stay solid while a native search edit exists; Mica and Clear retain their own explicitly selected material.
+/// Reapply after creation, a WinRust style broadcast, or Windows' transparency setting changing.
+/// Native edits stay opaque across the see-through materials via `solid_child`.
 pub(crate) unsafe fn reglass(hwnd: HWND) {
-    use winrust_common::glass::{self, Glass, Look};
-    let controls = [sidebar::NAV_SEARCH, APP_SEARCH].into_iter().any(|id| unsafe { !GetDlgItem(hwnd, id).is_null() });
+    use winrust_common::glass::{self, Look};
+    let edits = [sidebar::NAV_SEARCH, APP_SEARCH].map(|id| unsafe { GetDlgItem(hwnd, id) });
+    let controls = edits.iter().any(|h| !h.is_null());
     CONTROLS.set(controls as u8);
-    let kind = glass::effective();
+    if glass::build() >= 22000 {
+        use windows_sys::Win32::Graphics::Dwm::{DWMNCRP_DISABLED, DWMWA_NCRENDERING_POLICY, DwmSetWindowAttribute};
+        // Match Explorer's working custom frame before applying the client backdrop.
+        let policy = DWMNCRP_DISABLED;
+        let hr = unsafe { DwmSetWindowAttribute(hwnd, DWMWA_NCRENDERING_POLICY as u32, (&policy as *const i32).cast(), 4) };
+        glass::diag_note(&format!("settings custom frame hwnd=0x{:x} nc_policy={policy} hr=0x{:08x}", hwnd as isize, hr as u32));
+    }
     let look = unsafe { glass::window_look(hwnd, theme().bg, controls) };
     LOOK.set(match look { Look::Solid => 0, Look::Own => 1, Look::Glass => 2 });
-    if look == Look::Glass {
-        // Mica is a backdrop behind native controls. Clear cannot protect arbitrary edit rectangles with one set of
-        // bands, so keep that window solid rather than letting desktop pixels bleed through the edit.
-        let m = if controls && kind == Glass::Clear { [0; 4] } else { [-1; 4] };
-        BANDS.set(m);
-        unsafe { glass::bands(hwnd, m) };
+    for edit in edits {
+        unsafe { glass::solid_child(edit, look == Look::Glass) };
     }
+    unsafe { sync_frame(hwnd) };
     if look == Look::Own {
         unsafe { winrust_common::backdrop::live_capture(hwnd) };
     }
     unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
-pub(crate) fn canvas_bands() -> [i32; 4] {
-    BANDS.get()
+/// Extend the top DWM band over the canvas after the custom caption has been laid out.
+pub(crate) unsafe fn sync_frame(hwnd: HWND) {
+    if look() != winrust_common::glass::Look::Glass { return; }
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) } != 0 && client.bottom > 0 {
+        unsafe { winrust_common::glass::bands(hwnd, [0, client.bottom, 0, 0]) };
+    }
 }
 
 /// Search edits come and go with the page. Reconcile the material before a frame without reapplying it on every paint.
