@@ -264,20 +264,19 @@ struct LaunchGeometry {
     shear: f32,
 }
 
-/// Expansion towards the screen centre plus a signed horizontal projection: its sign change is the vertical-axis turn.
+/// Smooth upright expansion towards the screen centre (never flips negative/mirrored).
 fn launch_geometry(rect: RECT, screen_w: i32, screen_h: i32, t: f32) -> LaunchGeometry {
     let t = t.clamp(0.0, 1.0);
     let e = 1.0 - (1.0 - t).powi(3);
     let (rw, rh) = ((rect.right - rect.left).max(1) as f32, (rect.bottom - rect.top).max(1) as f32);
     let target = ((screen_w as f32 * 0.54 / rw).min(screen_h as f32 * 0.54 / rh)).clamp(1.35, 4.0);
     let scale = 1.0 + (target - 1.0) * e;
-    let angle = t * std::f32::consts::PI;
     LaunchGeometry {
         cx: (rect.left + rect.right) as f32 / 2.0 * (1.0 - e) + screen_w as f32 / 2.0 * e,
         cy: (rect.top + rect.bottom) as f32 / 2.0 * (1.0 - e) + screen_h as f32 / 2.0 * e,
-        half_w: rw * scale * angle.cos() / 2.0,
-        half_h: rh * scale * (1.0 + angle.sin().abs() * 0.04) / 2.0,
-        shear: rh * scale * angle.sin() * 0.075,
+        half_w: rw * scale / 2.0,
+        half_h: rh * scale / 2.0,
+        shear: 0.0,
     }
 }
 
@@ -1568,9 +1567,8 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
         let Some(launch) = slot.as_mut() else { return };
         let elapsed = now_ms().saturating_sub(launch.began);
         let t = (elapsed as f32 / LAUNCH_MS as f32).clamp(0.0, 1.0);
-        if t < 1.0 {
-            BUSY.set(true);
-        }
+        // Keep BUSY armed until take_finished_item() consumes LAUNCH so the animation can never stall on screen.
+        BUSY.set(true);
         let (tw, th) = (launch.rect.right - launch.rect.left, launch.rect.bottom - launch.rect.top);
         if launch.bitmap == 0 {
             let mem = CreateCompatibleDC(dc);
@@ -1650,33 +1648,23 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
         } else {
             fill_a(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), ((veil_t * 228.0) as u8).max(1), 0);
         }
-        if launch.image <= 0 {
+        if launch.bitmap <= 0 {
             return;
         }
         let g = launch_geometry(launch.rect, cx.w, cx.h, t);
-        let points = [
-            PointF { X: g.cx - g.half_w, Y: g.cy - g.half_h + g.shear },
-            PointF { X: g.cx + g.half_w, Y: g.cy - g.half_h - g.shear },
-            PointF { X: g.cx - g.half_w, Y: g.cy + g.half_h + g.shear },
-        ];
-        let shared = paint_g_for(dc);
-        let mut own: *mut GpGraphics = null_mut();
-        let graphics = if !shared.is_null() {
-            shared
-        } else if GdipCreateFromHDC(dc, &mut own) == 0 && !own.is_null() {
-            own
-        } else {
-            return;
-        };
-        // Bilinear on a cached GpBitmap is visually clean for this 460 ms scale/turn and far cheaper on Cortex-A9 than
-        // per-frame HighQualityBicubic with a fresh GpGraphics + GpBitmap wrapper each frame.
-        GdipSetInterpolationMode(graphics, InterpolationModeBilinear);
-        GdipSetCompositingQuality(graphics, CompositingQualityHighSpeed);
-        GdipDrawImagePoints(graphics, launch.image as *mut GpImage, points.as_ptr(), 3);
-        GdipSetInterpolationMode(graphics, InterpolationModeDefault);
-        GdipSetCompositingQuality(graphics, CompositingQualityDefault);
-        if !own.is_null() {
-            GdipDeleteGraphics(graphics);
+        let dw = (g.half_w * 2.0).round().max(1.0) as i32;
+        let dh = (g.half_h * 2.0).round().max(1.0) as i32;
+        let dx = (g.cx - g.half_w).round() as i32;
+        let dy = (g.cy - g.half_h).round() as i32;
+        // StretchBlt directly from the cached compatible bitmap: always upright, never mirrored, and fast on ARM32.
+        let src = CreateCompatibleDC(dc);
+        if !src.is_null() {
+            let old = SelectObject(src, launch.bitmap as _);
+            SetStretchBltMode(dc, HALFTONE);
+            SetBrushOrgEx(dc, 0, 0, null_mut());
+            StretchBlt(dc, dx, dy, dw, dh, src, 0, 0, tw, th, SRCCOPY);
+            SelectObject(src, old);
+            DeleteDC(src);
         }
     });
 }
@@ -7121,12 +7109,12 @@ mod tests {
         let first = launch_geometry(rect, 1280, 720, 0.0);
         assert_eq!((first.cx, first.cy, first.half_w, first.half_h, first.shear), (175.0, 275.0, 75.0, 75.0, 0.0));
         let middle = launch_geometry(rect, 1280, 720, 0.5);
-        assert!(middle.half_w.abs() < 0.001, "the vertical turn is edge-on halfway through");
-        assert!(middle.half_h > first.half_h, "the tile expands while it turns");
+        assert!(middle.half_w > first.half_w, "the tile expands upright without mirroring");
+        assert!(middle.half_h > first.half_h, "the tile expands while moving to centre");
         assert!(middle.cx > first.cx && middle.cy > first.cy);
         let last = launch_geometry(rect, 1280, 720, 1.0);
         assert_eq!((last.cx, last.cy), (640.0, 360.0));
-        assert!(last.half_w < 0.0, "the second half shows the turned face");
+        assert!(last.half_w > middle.half_w, "the tile stays upright and positive");
         assert!(last.half_h > first.half_h);
     }
 
