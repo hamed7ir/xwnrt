@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Direct2D::{
 };
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_10_0, D3D_FEATURE_LEVEL_10_1,
-    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_3,
+    D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_9_1, D3D_FEATURE_LEVEL_9_2,
+    D3D_FEATURE_LEVEL_9_3,
 };
 use windows::Win32::Graphics::Direct3D11::{
     ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
@@ -228,6 +229,8 @@ fn create_d3d_hardware(
         D3D_FEATURE_LEVEL_10_1.0,
         D3D_FEATURE_LEVEL_10_0.0,
         D3D_FEATURE_LEVEL_9_3.0,
+        D3D_FEATURE_LEVEL_9_2.0,
+        D3D_FEATURE_LEVEL_9_1.0,
     ];
     let (adapter_ptr, driver_type) = match adapter {
         Some(a) => (a.as_raw(), D3D_DRIVER_TYPE_UNKNOWN.0),

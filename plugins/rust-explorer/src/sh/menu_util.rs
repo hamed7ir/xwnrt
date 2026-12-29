@@ -55,8 +55,9 @@ pub(crate) fn system_zip_name() -> Option<String> {
         let mut fi: crate::SHFILEINFOW = unsafe { std::mem::zeroed() };
         let ok = unsafe { crate::SHGetFileInfoW(wide(&f).as_ptr(), 0, &mut fi, size_of::<crate::SHFILEINFOW>() as u32, crate::SHGFI_DISPLAYNAME) };
         if ok != 0 {
-            let end = fi.szDisplayName.iter().position(|&c| c == 0).unwrap_or(fi.szDisplayName.len());
-            let s = String::from_utf16_lossy(&fi.szDisplayName[..end]);
+            let disp = fi.szDisplayName;
+            let end = disp.iter().position(|&c| c == 0).unwrap_or(disp.len());
+            let s = String::from_utf16_lossy(&disp[..end]);
             if !s.is_empty() { return Some(s); }
         }
         f.file_stem().map(|s| s.to_string_lossy().into_owned())

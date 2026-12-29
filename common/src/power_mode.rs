@@ -58,6 +58,9 @@ fn powrprof_module() -> HMODULE {
 }
 
 fn powrprof(name: &[u8]) -> Option<usize> {
+    if crate::glass::build() < 16299 {
+        return None;
+    }
     let module = powrprof_module();
     if module.is_null() {
         return None;

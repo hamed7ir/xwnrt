@@ -98,7 +98,7 @@ fn parse_links(buf: &[u64]) -> Vec<(u64, String)> {
     for _ in 0..int(4) {
         let Some(name) = b.get(o + 20..o + 20 + 2 * int(o + 16)) else { break };
         let units: Vec<u16> = name.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
-        names.push(((int(o + 8) | int(o + 12) << 32) as u64 & REC_MASK, String::from_utf16_lossy(&units)));
+        names.push((((int(o + 8) as u64) | ((int(o + 12) as u64) << 32)) & REC_MASK, String::from_utf16_lossy(&units)));
         if int(o) == 0 { break; }
         o += int(o);
     }

@@ -47,9 +47,29 @@ pub fn physical_pixels() -> ThreadAwareness {
     ThreadAwareness { set, previous }
 }
 
+/// Enables Per-Monitor V2 DPI awareness dynamically, falling back to Per-Monitor V1 or SetProcessDPIAware
+/// on older Windows builds (such as 15035 or 8.1) without static entry-point imports.
+pub fn init_per_monitor_v2() {
+    type SetCtx = unsafe extern "system" fn(*mut c_void) -> i32;
+    type SetLegacy = unsafe extern "system" fn() -> i32;
+    if let Some(p) = user32_proc(c"SetProcessDpiAwarenessContext") {
+        let f: SetCtx = unsafe { std::mem::transmute(p) };
+        if unsafe { f(-4isize as *mut c_void) } != 0 {
+            return;
+        }
+        if unsafe { f(-3isize as *mut c_void) } != 0 {
+            return;
+        }
+    }
+    if let Some(p) = user32_proc(c"SetProcessDPIAware") {
+        let f: SetLegacy = unsafe { std::mem::transmute(p) };
+        unsafe { f() };
+    }
+}
+
 impl Drop for ThreadAwareness {
     fn drop(&mut self) {
-        if let Some(set) = self.set {
+        if let Some(set) = self.set && !self.previous.is_null() {
             unsafe { set(self.previous) };
         }
     }

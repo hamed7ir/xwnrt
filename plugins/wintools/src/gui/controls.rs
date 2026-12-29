@@ -129,9 +129,11 @@ pub fn expand(h: HWND, item: HTREEITEM) {
 }
 
 thread_local!(static FOCUS: Cell<isize> = const { Cell::new(0) }); // the control that had the keyboard when the window lost it
+thread_local!(static FOCUS_HOST: Cell<isize> = const { Cell::new(0) });
 
 /// For a window of controls: the keyboard goes back to the control that had it, not to the frame, and Tab moves on.
 pub fn keep_focus(main: HWND) {
+    FOCUS_HOST.set(main as isize);
     unsafe { SetWindowSubclass(main, Some(focus_proc), FOCUS_ID, 0) };
 }
 
@@ -160,7 +162,7 @@ unsafe extern "system" fn focus_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM, 
 /// Tab in `control`, for a window with `keep_focus`: false = not ours.
 pub fn next_control(main: HWND, control: HWND) -> bool {
     unsafe {
-        if GetParent(control) != main || GetWindowSubclass(main, Some(focus_proc), FOCUS_ID, null_mut()) == 0 {
+        if GetParent(control) != main || FOCUS_HOST.get() != main as isize {
             return false;
         }
         SetFocus(GetNextDlgTabItem(main, control, (GetKeyState(VK_SHIFT as i32) < 0) as i32));

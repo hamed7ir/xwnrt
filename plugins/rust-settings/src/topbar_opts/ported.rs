@@ -49,7 +49,7 @@ fn read_gpu_adapter_pref() -> String {
 }
 fn start_gpu_enabled() -> bool {
     super::appdata_dir().and_then(|d| super::read_opt_in(&d, START_GPU_FILE))
-        .map_or_else(|| g::build() >= 22000, |value| value != 0)
+        .map_or_else(|| cfg!(target_arch = "arm") || g::build() >= 22000, |value| value != 0)
 }
 
 const OPACITY_LEVELS: [u8; 5] = [100, 85, 70, 55, 40];
@@ -80,6 +80,7 @@ pub(super) fn state(id: u8) -> bool {
         124 => read_opt(EXPLORER_MENUS_FILE) == 1,
         125 => start_gpu_enabled(),
         126 => st::start81_personalization().blur_only,
+        128 => super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0),
         _ => false,
     }
 }
@@ -129,6 +130,10 @@ pub(super) fn toggle(id: u8) {
             p.blur_only = !p.blur_only;
             st::set_start81_personalization(p);
             reload_topbar(0);
+        }
+        128 => {
+            let cur = super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0);
+            write_opt("topbar-start-live.txt", (!cur) as u32, 0);
         }
         _ => {}
     }
@@ -216,6 +221,9 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::ch_h::<110>(
             t!("Вид меню «Пуск»", "Start menu style"),
             t!("Windows 8.1 (весь экран плиток), Windows 10, Windows 11 или Windows 7. Применяется к нашему меню «Пуск» при следующем открытии.", "Windows 8.1 (full-screen tiles), Windows 10, Windows 11 or Windows 7. Applies to our Start menu on next open.")),
+        super::sections::sw_h::<128>(
+            t!("Живые плитки в меню «Пуск»", "Live tiles on Start"),
+            t!("Вкл: отображать живые плитки и анимацию для UWP/WinRT приложений. Выкл: только статичные значки приложений.", "On: show live tiles and animations for UWP/WinRT apps. Off: static app logos only.")),
         super::sections::sw_h::<126>(
             t!("Фон «Пуска» Windows 8.1: только размытие", "Windows 8.1 Start: blur-only background"),
             t!("Вкл: вместо узора полноэкранный «Пуск» Windows 8.1 использует выбранный вид системного стекла / размытия (DWM-размытие, акрил, Mica или размытие WinRust). Выкл: выбранный узор или обои.", "On: instead of a pattern, fullscreen Windows 8.1 Start uses your active Glass & blur setting (Windows blur, acrylic, Mica, or WinRust blur). Off: the selected pattern or wallpaper.")),

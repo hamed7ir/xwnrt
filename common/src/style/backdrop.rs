@@ -157,10 +157,11 @@ pub unsafe fn set_glass(hwnd: windows_sys::Win32::Foundation::HWND, tint: u32, a
     let u: Vec<u16> = "user32.dll\0".encode_utf16().collect();
     let Some(f) = (unsafe { GetProcAddress(GetModuleHandleW(u.as_ptr()), c"SetWindowCompositionAttribute".as_ptr() as *const u8) }) else { return };
     let f: Swca = unsafe { std::mem::transmute(f) };
-    // ACCENT_ENABLE_ACRYLICBLURBEHIND (4) takes an ABGR tint; ACCENT_DISABLED (0) takes the glass away
+    // ACCENT_ENABLE_ACRYLICBLURBEHIND (4) shipped in Win10 1803 (17134); earlier builds (e.g. 15035) only support ACCENT_ENABLE_BLURBEHIND (3).
     let (r, g, b) = (tint & 255, (tint >> 8) & 255, (tint >> 16) & 255);
     let mut a = match alpha {
-        Some(al) => Accent { state: 4, flags: 2, color: (al as u32) << 24 | b << 16 | g << 8 | r, anim: 0 },
+        Some(al) if crate::glass::build() >= 17134 => Accent { state: 4, flags: 2, color: (al as u32) << 24 | b << 16 | g << 8 | r, anim: 0 },
+        Some(_) => Accent { state: 3, flags: 0, color: 0, anim: 0 },
         None => Accent { state: 0, flags: 0, color: 0, anim: 0 },
     };
     let mut d = Data { attr: 19 /* WCA_ACCENT_POLICY */, data: &mut a, size: std::mem::size_of::<Accent>() };

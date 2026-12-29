@@ -1,7 +1,7 @@
 //! Previa do clipe oficial, do catalogo aberto da Apple, sem login e sem som. Quem toca e o proprio Windows, na placa de video: nada de navegador.
 use crate::{gpu::*, log, media::Snap};
 use std::{collections::HashMap, sync::{Arc, atomic::{AtomicU8, Ordering::Relaxed}, mpsc::*}, time::{Duration, Instant}};
-use windows::{Data::Json::JsonObject, Foundation::Uri, Web::Http::HttpClient, Win32::{Foundation::RECT, Globalization::*, Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Media::MediaFoundation::*, System::Com::*}, core::*};
+use windows::{Data::Json::JsonObject, Foundation::Uri, Web::Http::HttpClient, Win32::{Foundation::RECT, Globalization::{NormalizationD, NormalizeString}, Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM, Media::MediaFoundation::*, System::{Com::*, LibraryLoader::{GetModuleHandleW, GetProcAddress}}}, core::*};
 
 // ---------- achar ----------
 
@@ -33,7 +33,14 @@ impl Videos {
 /// Endereco da previa do clipe na Apple, ou vazio. So aceita o mesmo titulo e o mesmo artista: nada de ao vivo, remix ou outra musica.
 pub fn apple(title: &str, artist: &str) -> Result<String> {
     let mut geo = [0u16; 8];
-    unsafe { GetUserDefaultGeoName(&mut geo) };
+    unsafe {
+        if let Ok(k) = GetModuleHandleW(w!("kernel32.dll")) {
+            if let Some(p) = GetProcAddress(k, s!("GetUserDefaultGeoName")) {
+                let f: unsafe extern "system" fn(*mut u16, i32) -> i32 = std::mem::transmute(p);
+                f(geo.as_mut_ptr(), geo.len() as i32);
+            }
+        }
+    }
     let country = if geo[0] >= 65 && geo[1] >= 65 && geo[2] == 0 { String::from_utf16_lossy(&geo[..2]) } else { "US".into() };
     let ask = format!("https://itunes.apple.com/search?country={country}&media=musicVideo&entity=musicVideo&limit=25&term={}", Uri::EscapeComponent(&HSTRING::from(format!("{} {artist}", short(title))))?.to_string_lossy());
     let text = HttpClient::new()?.GetStringAsync(&Uri::CreateUri(&HSTRING::from(ask))?)?.join()?;

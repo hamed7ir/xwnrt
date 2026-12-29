@@ -58,12 +58,20 @@ pub(crate) fn preferred_session(manager: &Manager) -> Option<Session> {
 pub(super) fn manager() -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager> {
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager as M;
     static KEPT: std::sync::Mutex<Option<M>> = std::sync::Mutex::new(None);
+    static UNAVAILABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     static MTA: std::sync::Once = std::sync::Once::new();
+    if UNAVAILABLE.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
     // the threads that use it come and go: COM stays up without them
     MTA.call_once(|| unsafe { let _ = windows::Win32::System::Com::CoIncrementMTAUsage(); });
     let mut kept = KEPT.lock().unwrap();
     if kept.as_ref().is_none_or(|m| m.GetSessions().is_err()) {
         *kept = M::RequestAsync().and_then(|a| a.join()).ok();
+        if kept.is_none() && winrust_common::glass::build() < 17763 {
+            // GSMTC shipped in Win10 1809 (17763); latch failure on 15035 so polling doesn't stall every 1.5 s.
+            UNAVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
     kept.clone()
 }

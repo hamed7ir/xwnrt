@@ -3,7 +3,7 @@
 mod app; mod backdrop; mod bars; mod clip; mod cover; mod customize; mod design; mod gfx; mod gpu; mod hotkeys; mod media; mod mirror; mod scene; mod settings; mod theme; mod title; mod volume; mod widget;
 
 use std::{io::Write, sync::OnceLock};
-use windows::{Win32::{Globalization::GetUserDefaultUILanguage, System::Threading::*, UI::HiDpi::*}, core::*};
+use windows::{Win32::{Globalization::GetUserDefaultUILanguage, System::{LibraryLoader::{GetModuleHandleW, GetProcAddress}, Threading::*}}, core::*};
 
 /// Portugues quando o Windows esta em portugues; ingles no resto.
 pub fn t<'a>(en: &'a str, pt: &'a str) -> &'a str {
@@ -29,7 +29,12 @@ fn main() {
         }
         if let Some(i) = args.iter().position(|a| a == "--style") { settings::set_glass(args.get(i + 1).is_some_and(|s| s == "glass")) }
         if back.is_none() && !bars::single(w!("ViewBarSpotify.rust")) { return }
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if let Ok(u) = GetModuleHandleW(w!("user32.dll")) {
+            if let Some(p) = GetProcAddress(u, s!("SetProcessDpiAwarenessContext")) {
+                let f: unsafe extern "system" fn(isize) -> i32 = std::mem::transmute(p);
+                let _ = f(-4);
+            }
+        }
         let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED);
     }
     let born = std::time::Instant::now();

@@ -533,8 +533,26 @@ fn drain_desktop_bg() -> bool {
     false
 }
 
+/// Captures the live desktop synchronously right before `ShowWindow(Start)` covers the screen.
+/// Uses fast `COLORONCOLOR` downscale into a 360px-tall bitmap (< 3 ms even on Tegra 4) so the
+/// Desktop tile always reflects the current desktop instead of racing Start's own fullscreen window.
+fn refresh_desktop_bg_sync() {
+    if cfg!(test) { return; }
+    if PREVIEW_SCREEN.load(Relaxed) != 0 { return; }
+    drain_desktop_bg();
+    let (bmp, w, h) = unsafe { capture_desktop() };
+    if bmp != 0 && w > 0 && h > 0 {
+        let old = DESKTOP_BG.replace((bmp, w, h));
+        DESKTOP_GEN.set(DESKTOP_GEN.get().wrapping_add(1));
+        if old.0 != 0 && old.0 != bmp {
+            unsafe { DeleteObject(old.0 as _) };
+        }
+    }
+}
+
 /// Refreshes the Desktop tile's tiny screen thumbnail OFF the UI thread: a full 1080p HALFTONE + CAPTUREBLT screen
 /// capture used to block fly::toggle before CreateWindowExW on every open. Cached DESKTOP_BG shows immediately.
+#[allow(dead_code)]
 fn spawn_desktop_bg_capture() {
     if cfg!(test) { return; }
     if PREVIEW_SCREEN.load(Relaxed) != 0 { return; }
@@ -551,6 +569,7 @@ fn spawn_desktop_bg_capture() {
             }
         }
         DESKTOP_CAP_BUSY.store(false, std::sync::atomic::Ordering::Release);
+        super::invalidate_starts();
     });
 }
 
@@ -1349,15 +1368,15 @@ unsafe fn capture_desktop() -> (isize, i32, i32) {
     if w <= 0 || h <= 0 {
         return (0, 0, 0);
     }
-    // Keep the monitor's own aspect ratio and enough pixels for a large tile at 150% DPI. The tile crops this later.
-    let th = 540;
+    // Keep the monitor's own aspect ratio at 360px height with fast COLORONCOLOR so capturing before ShowWindow
+    // takes < 3 ms even on Tegra 4 while staying sharp for Medium/Wide/Large tiles.
+    let th = 360;
     let tw = ((w as i64 * th as i64 + h as i64 / 2) / h as i64).clamp(1, 7680) as i32;
     let scr = GetDC(null_mut());
     let mem = CreateCompatibleDC(scr);
     let bmp = CreateCompatibleBitmap(scr, tw, th);
     let old = SelectObject(mem, bmp);
-    SetStretchBltMode(mem, HALFTONE);
-    SetBrushOrgEx(mem, 0, 0, null_mut());
+    SetStretchBltMode(mem, COLORONCOLOR as i32);
     let ok = StretchBlt(mem, 0, 0, tw, th, scr, 0, 0, w, h, SRCCOPY | 0x4000_0000);
     SelectObject(mem, old);
     DeleteDC(mem);
@@ -4768,8 +4787,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         && !SORT_MENU_OPEN.get()
         && !cx.user
         && !cx.power
-        && GROUP_BAR.get().is_none()
-        && !super::livetile::turning_now();
+        && GROUP_BAR.get().is_none();
 
     // ---- the body: the Apps view or the results (columns of rows), else the tile groups
     if searching || apps_view {
@@ -5742,6 +5760,8 @@ unsafe fn try_gpu_home(
     use super::gpu::scene::{render_home, HomeScene, SceneCaption, SceneQuad};
     use super::gpu::tiles::{hash_bytes, hash_words};
 
+    drain_desktop_bg();
+    let desktop_gen = DESKTOP_GEN.get() as u64;
     let (w, h) = (cx.w, cx.h);
     let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };
     let screen_rc = RECT { left: 0, top: 0, right: w, bottom: h };
@@ -5797,7 +5817,7 @@ unsafe fn try_gpu_home(
         if p.list == LIST_DESKTOP {
             push_clipped(v, rc, hit_clip, Act::Desktop);
             let desk_selected = bar_open && sel_has(&sel_keys, DESKTOP_PIN_PATH);
-            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64, alpha_glass as u64]);
+            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64, alpha_glass as u64, desktop_gen]);
             tiles.push(SceneQuad {
                 key,
                 idx: k,
@@ -5819,6 +5839,7 @@ unsafe fn try_gpu_home(
         let placeholder = lifted() == Some(p.i) && p.list == LIST_PINNED;
         let has_icon = !placeholder && !super::start::icon(&app.1, super::start::tile_icon_px(p.size)).is_null();
         let tile_selected = bar_open && selection_key_of(d, p.a).is_some_and(|sk| sel_has(&sel_keys, &sk));
+        let live_state = if placeholder { 0 } else { super::livetile::gpu_tile_state(app, p.size) };
         let key = hash_words(&[
             22,
             p.list as u64,
@@ -5832,6 +5853,7 @@ unsafe fn try_gpu_home(
             alpha_glass as u64,
             accent() as u64,
             bgc as u64,
+            live_state,
         ]);
         tiles.push(SceneQuad {
             key,
@@ -5855,7 +5877,7 @@ unsafe fn try_gpu_home(
         let lw = (lrc.right - lrc.left).max(0);
         let lh = (lrc.bottom - lrc.top).max(0);
         let key = if is_desk {
-            hash_words(&[23, lw as u64, lh as u64, bgc as u64, accent() as u64])
+            hash_words(&[23, lw as u64, lh as u64, bgc as u64, accent() as u64, desktop_gen])
         } else {
             let app = d.item(LIST_PINNED, lk)?;
             let has_icon = !super::start::icon(&app.1, super::start::tile_icon_px(lsize)).is_null();
@@ -6511,8 +6533,8 @@ pub(super) fn begin() {
     unload_dll_keep_cache();
     BG_KEY.set(None); // background() re-validates BG by (w, h, bgc, background_key) and keeps the 8 MB bitmap if unchanged
     drop_see_composed();
-    // Keep cached DESKTOP_BG on screen at once; refresh it on a worker thread.
-    spawn_desktop_bg_capture();
+    // Capture the live desktop synchronously right before ShowWindow(Start) covers it so the Desktop tile always updates.
+    refresh_desktop_bg_sync();
     let see = SEE_BMP.get();
     if see.2 > 0 {
         unsafe { DeleteObject(see.2 as _) };

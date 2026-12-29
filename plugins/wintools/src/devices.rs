@@ -82,7 +82,8 @@ fn load() {
     let mut groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (i, d) in devs.iter().enumerate() {
         let mut b = [0u16; 256];
-        let ok = unsafe { SetupDiGetClassDescriptionW(&d.data.ClassGuid, b.as_mut_ptr(), 256, null_mut()) } != 0;
+        let class_guid = d.data.ClassGuid;
+        let ok = unsafe { SetupDiGetClassDescriptionW(&class_guid, b.as_mut_ptr(), 256, null_mut()) } != 0;
         groups.entry(if ok { from_w(&b) } else { t!("Другие устройства", "Other devices", ar: "أجهزة أخرى", tw: "其他裝置", uk: "Інші пристрої", es: "Otros dispositivos", fr: "Autres périphériques", de: "Andere Geräte", tr: "Diğer aygıtlar").into() }).or_default().push(i);
     }
     DEVS.set(devs.clone());

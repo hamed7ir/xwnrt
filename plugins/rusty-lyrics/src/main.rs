@@ -33,7 +33,6 @@ use windows_sys::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::CreateMutexW;
-use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 use winrust_common::style;
@@ -91,7 +90,7 @@ fn main() {
     let show = (args.first().map(String::as_str) == Some("--show")).then(|| args.get(1).map(String::as_str) != Some("off"));
     let _ = settings::prepare(show);
     if args.first().map(String::as_str) == Some("--settings") {
-        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        winrust_common::dpi::init_per_monitor_v2();
         return window::run();
     }
     let Some(set) = settings::Settings::read().filter(|s| s.show) else { return }; // one that is running sees the file, too
@@ -99,7 +98,7 @@ fn main() {
         // the search starts its mods again whenever it restarts itself: one of us is enough
         CreateMutexW(null(), 0, w!("rusty-lyrics"));
         if GetLastError() == ERROR_ALREADY_EXISTS { return; }
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        winrust_common::dpi::init_per_monitor_v2();
         CoInitializeEx(null(), COINIT_MULTITHREADED as u32);
         std::thread::spawn(player::watch);
         RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: GetModuleHandleW(null()), hCursor: LoadCursorW(null_mut(), IDC_ARROW), lpszClassName: view::CLASS, ..std::mem::zeroed() });

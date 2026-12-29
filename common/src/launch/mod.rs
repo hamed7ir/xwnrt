@@ -96,7 +96,7 @@ fn plan_program(target: &str, is_elevated: bool) -> Option<ProgramAction> {
 /// `control.exe appwiz.cpl` finds the applet in System32 and hosts it the way the Run box does; a bare `.cpl` file
 /// handed to ShellExecuteW has no "open" verb on Windows 11 (SE_ERR_NOASSOC, returns 31), so it is mapped to `control.exe`.
 pub fn program(target: &str) -> bool {
-    match plan_program(target, elevated()) {
+    match plan_program(target, elevated() && uac_enabled()) {
         None => false,
         Some(ProgramAction::DeElevate { cmdline, cwd }) => as_session_user(&cmdline, cwd.as_deref()) || runas_basic(&cmdline, cwd.as_deref()),
         Some(ProgramAction::Explorer { exe, target }) => executable_args(Path::new(&exe), &[target.as_str()]),
@@ -109,7 +109,7 @@ pub fn program(target: &str) -> bool {
 pub fn executable_args(exe: &Path, args: &[&str]) -> bool {
     use std::process::Stdio;
     let dir = exe_dir(exe);
-    if elevated() {
+    if elevated() && uac_enabled() {
         let cmdline = args_cmdline(exe, args);
         return as_session_user(&cmdline, dir.as_deref()) || runas_basic(&cmdline, dir.as_deref());
     }
@@ -208,10 +208,14 @@ fn runas_basic(arg: &str, dir: Option<&Path>) -> bool {
         .is_ok()
 }
 
+pub fn uac_enabled() -> bool {
+    crate::reg::get_dword(r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System", "EnableLUA") != Some(0)
+}
+
 fn start_line(line: &str, exe: &str, params: &str, start_in: Option<&Path>) -> bool {
     // a shortcut's Start in wins over the program's own folder; a console program gets neither
     let dir = start_in.map(Path::to_path_buf).or_else(|| exe_dir(Path::new(exe)));
-    if elevated() {
+    if elevated() && uac_enabled() {
         // never the bar's own rights, and no ShellExecute fallback (it would start an app that wants admin silently elevated)
         return as_session_user(line, dir.as_deref()) || runas_basic(line, dir.as_deref());
     }
@@ -249,7 +253,7 @@ pub fn executable_cmdline(exe: &Path, args: &str) -> bool {
         return executable_args(exe, &[]);
     }
     let dir = exe_dir(exe);
-    if elevated() {
+    if elevated() && uac_enabled() {
         let cmdline = format!("{} {args}", quoted_arg(&exe.to_string_lossy()));
         return as_session_user(&cmdline, dir.as_deref()) || runas_basic(&cmdline, dir.as_deref());
     }

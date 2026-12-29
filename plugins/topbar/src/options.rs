@@ -38,8 +38,8 @@ fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u
 
 pub(super) fn opt_default(opt: Opt) -> u32 {
     match opt {
-        Opt::TileNames => 1,
-        Opt::StartGpu => (winrust_common::glass::build() >= 22000) as u32,
+        Opt::TileNames | Opt::StartLiveTiles => 1,
+        Opt::StartGpu => (cfg!(target_arch = "arm") || winrust_common::glass::build() >= 22000) as u32,
         _ => 0,
     }
 }

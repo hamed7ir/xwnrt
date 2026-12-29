@@ -20,6 +20,7 @@ pub(super) unsafe fn open_app_search(hwnd: HWND) {
         let style = WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32;
         let ed = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, e.left, e.top, e.right - e.left, e.bottom - e.top, hwnd, APP_SEARCH as HMENU, GetModuleHandleW(null()), null());
         if ed.is_null() { return; }
+        winrust_common::glass::solid_child(ed, crate::glass::look() == winrust_common::glass::Look::Glass);
         SendMessageW(ed, WM_SETFONT, font as usize, 0);
         SendMessageW(ed, EM_LIMITTEXT, 256, 0);
         EDIT_PROC.store(SetWindowLongPtrW(ed, GWLP_WNDPROC, edit_proc as *const () as isize), std::sync::atomic::Ordering::Relaxed);
@@ -35,6 +36,29 @@ fn ctrl() -> bool { unsafe { GetKeyState(VK_CONTROL as i32) < 0 && GetKeyState(V
 /// The field's own procedure, which keeps Enter and Esc (a single-line edit only beeps at them) for the window.
 pub(super) unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        let orig = std::mem::transmute::<isize, WNDPROC>(EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed));
+        if msg == WM_PAINT && crate::glass::look() == winrust_common::glass::Look::Glass {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            if !dc.is_null() {
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(h, &mut r);
+                let (w, hh) = (r.right - r.left, r.bottom - r.top);
+                const PRF_CLIENT: usize = 0x0000_0004;
+                const PRF_ERASEBKGND: usize = 0x0000_0008;
+                if w > 0 && hh > 0 {
+                    if let Some(mut c) = winrust_common::glass::Canvas::new(dc, w, hh) {
+                        CallWindowProcW(orig, h, WM_PRINTCLIENT, c.dc as WPARAM, (PRF_CLIENT | PRF_ERASEBKGND) as LPARAM);
+                        c.opaque();
+                        BitBlt(dc, 0, 0, w, hh, c.dc, 0, 0, SRCCOPY);
+                    } else {
+                        CallWindowProcW(orig, h, WM_PRINTCLIENT, dc as WPARAM, (PRF_CLIENT | PRF_ERASEBKGND) as LPARAM);
+                    }
+                }
+                EndPaint(h, &ps);
+            }
+            return 0;
+        }
         if GetDlgCtrlID(h) == sidebar::NAV_SEARCH {
             match (msg, wp as u16) {
                 (WM_KEYDOWN, VK_RETURN | VK_ESCAPE | VK_UP | VK_DOWN) => { PostMessageW(GetParent(h), WM_NAV_KEY, wp, 0); return 0; }
@@ -62,8 +86,24 @@ pub(super) unsafe extern "system" fn edit_proc(h: HWND, msg: u32, wp: WPARAM, lp
                 0
             }
             WM_CHAR if wp == 13 || wp == 27 || (matches!(wp, 1 | 6 | 9 | 11) && GetDlgCtrlID(h) == APP_SEARCH) => 0,
-            WM_CHAR if wp == winrust_common::edits::CTRL_BACKSPACE => { winrust_common::edits::delete_word(h); 0 }
-            _ => CallWindowProcW(std::mem::transmute::<isize, WNDPROC>(EDIT_PROC.load(std::sync::atomic::Ordering::Relaxed)), h, msg, wp, lp),
+            WM_CHAR if wp == winrust_common::edits::CTRL_BACKSPACE => {
+                winrust_common::edits::delete_word(h);
+                if crate::glass::look() == winrust_common::glass::Look::Glass {
+                    InvalidateRect(h, null(), 0);
+                    UpdateWindow(h);
+                }
+                0
+            }
+            _ => {
+                let res = CallWindowProcW(orig, h, msg, wp, lp);
+                if crate::glass::look() == winrust_common::glass::Look::Glass
+                    && matches!(msg, WM_CHAR | WM_KEYDOWN | WM_PASTE | WM_CUT | WM_SETTEXT | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_SETFOCUS | WM_KILLFOCUS | EM_SETSEL)
+                {
+                    InvalidateRect(h, null(), 0);
+                    UpdateWindow(h);
+                }
+                res
+            }
         }
     }
 }

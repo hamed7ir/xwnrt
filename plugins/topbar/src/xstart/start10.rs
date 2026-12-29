@@ -1112,11 +1112,13 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
                 tile_items.push(Tile10Item::Tile(p.k, p.size));
                 let ipx = match p.size { TileSize::Small => sc(24), TileSize::Large => sc(48), _ => sc(36) };
                 let has_ic = !icon(&app.1, ipx).is_null();
+                let live_state = super::livetile::gpu_tile_state(app, p.size);
                 let key = hash_words(&[
                     102, p.k as u64, p.size as u64, has_ic as u64, t_glass as u64, t_names as u64,
                     hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
                     (r.right - r.left) as u64, (r.bottom - r.top) as u64,
                     pal().accent as u64, pal().bg as u64, pal().text as u64, tile_rad() as u64,
+                    live_state,
                 ]);
                 tile_sprites.push(PanelSprite {
                     key, idx, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top,

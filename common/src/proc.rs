@@ -14,7 +14,7 @@ use windows_sys::Win32::{
 // PEB / RTL_USER_PROCESS_PARAMETERS offsets differ between 64-bit and 32-bit (x86 / ARM32).
 const PEB_PARAMS: usize = if size_of::<usize>() == 8 { 0x20 } else { 0x10 };
 const fn params_cmdline_offset(pointer_width: usize) -> usize {
-    if pointer_width == 8 { 0x70 } else { 0x3C }
+    if pointer_width == 8 { 0x70 } else { 0x40 }
 }
 const PARAMS_CMDLINE: usize = params_cmdline_offset(size_of::<usize>());
 
@@ -263,7 +263,7 @@ mod tests {
 
     #[test]
     fn command_line_layout_and_lengths_are_safe_on_arm32() {
-        assert_eq!(params_cmdline_offset(4), 0x3C);
+        assert_eq!(params_cmdline_offset(4), 0x40);
         assert_eq!(params_cmdline_offset(8), 0x70);
         assert_eq!(PARAMS_CMDLINE, params_cmdline_offset(size_of::<usize>()));
         assert_eq!(command_line_len(2, 2), Some(2));

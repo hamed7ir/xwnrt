@@ -213,16 +213,33 @@ pub fn adapters() -> Vec<Adapter> {
                 break;
             }
             i += 1;
-            // DXGI_ADAPTER_DESC1 (x64): Description[128] u16 @0, VendorId @256, DedicatedVideoMemory @272, SharedSystemMemory @288, LUID @296, Flags @304
+            // DXGI_ADAPTER_DESC1 layout depends on pointer width (SIZE_T is 8 bytes on 64-bit, 4 bytes on 32-bit ARM32/x86).
             let mut d = [0u8; 312];
             let get_desc1: unsafe extern "system" fn(*mut c_void, *mut u8) -> i32 = vtbl(ad, 10);
             if get_desc1(ad, d.as_mut_ptr()) == 0 {
                 let w: Vec<u16> = d[..256].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&c| c != 0).collect();
                 let name = String::from_utf16_lossy(&w);
-                let u64_at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
-                let flags = u32::from_le_bytes([d[304], d[305], d[306], d[307]]);
-                let luid = (u32::from_le_bytes([d[296], d[297], d[298], d[299]]), i32::from_le_bytes([d[300], d[301], d[302], d[303]]));
-                let key = AdapterKey { name: name.clone(), dedicated: u64_at(272), shared: u64_at(288), address: adapter_address(luid) };
+                #[cfg(target_pointer_width = "64")]
+                let (dedicated, shared, luid, flags) = {
+                    let u64_at = |o: usize| u64::from_le_bytes(d[o..o + 8].try_into().unwrap());
+                    (
+                        u64_at(272),
+                        u64_at(288),
+                        (u32::from_le_bytes([d[296], d[297], d[298], d[299]]), i32::from_le_bytes([d[300], d[301], d[302], d[303]])),
+                        u32::from_le_bytes([d[304], d[305], d[306], d[307]]),
+                    )
+                };
+                #[cfg(target_pointer_width = "32")]
+                let (dedicated, shared, luid, flags) = {
+                    let u32_at = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap());
+                    (
+                        u32_at(272) as u64,
+                        u32_at(280) as u64,
+                        (u32_at(284), i32::from_le_bytes([d[288], d[289], d[290], d[291]])),
+                        u32_at(292),
+                    )
+                };
+                let key = AdapterKey { name: name.clone(), dedicated, shared, address: adapter_address(luid) };
                 // одна карта под несколькими adapter ID — дубль; две одинаковые карты различаются адресом (#59, #1152)
                 let dup = keys.iter().any(|k| k.same(&key));
                 if flags & 2 == 0 && !dup && !name.to_lowercase().contains("basic render") {
@@ -233,8 +250,8 @@ pub fn adapters() -> Vec<Adapter> {
                         dx: directx_level(ad),
                         vendor: u32::from_le_bytes([d[256], d[257], d[258], d[259]]),
                         luid,
-                        dedicated: u64_at(272),
-                        shared: u64_at(288),
+                        dedicated,
+                        shared,
                         name,
                         npu: false,
                     });

@@ -127,6 +127,9 @@ pub(crate) fn program_files() -> PathBuf {
 
 // shortcut: Windows makes at most one restore point per 24 h and it needs System Protection on; failures are ignored.
 pub(crate) fn checkpoint() -> Result<(), String> {
+    if cfg!(target_arch = "arm") {
+        return Ok(());
+    }
     // a stuck System Restore must not hold the whole install (#331); powershell is left to finish on its own
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || tx.send(run("powershell", &["-NoProfile", "-Command", "Checkpoint-Computer -Description 'Plugin Launcher' -RestorePointType MODIFY_SETTINGS"])));

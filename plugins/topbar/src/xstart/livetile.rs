@@ -348,9 +348,17 @@ fn turn_state(w: usize, t: u32) -> (usize, bool) {
     if t < first { (0, false) } else { (1 + ((t - first) / period) as usize, (t - first) % period == 0) }
 }
 
+/// Global opt-in setting for live tiles (`topbar-start-live.txt`, default ON = 1).
+pub(super) fn global_enabled() -> bool {
+    crate::options::opt(crate::Opt::StartLiveTiles) != 0
+}
+
 /// Once a second while Start is open. true = paint again: new content arrived, a wave of tiles turns, the minute of a
 /// clock tile (or the day of a calendar tile) changed.
 pub(super) fn tick() -> bool {
+    if !global_enabled() {
+        return false;
+    }
     let t = TICKS.get() + 1;
     TICKS.set(t);
     let mut ch = FRESH.swap(false, SeqCst);
@@ -514,6 +522,9 @@ impl Entry {
     }
     /// The tile at `size` draws a face (live tile on, the app has content for this size).
     pub(super) fn shows(&self, _app: &(String, Vec<u16>), sz: TileSize) -> bool {
+        if !global_enabled() {
+            return false;
+        }
         let Some(si) = size_index(sz) else { return false };
         if is_off(&self.path) {
             return false;
@@ -525,10 +536,60 @@ impl Entry {
     }
 }
 
-/// Right-click menu: "Turn live tile off / on" for an app with live content (None: nothing to switch).
+/// Tracks live-tile visibility (`MASK` / `BUILTIN` / `BUSY`) and returns a stable cache-key token
+/// for GPU-cached tiles so wave turns, wpndatabase/feed reads, badge updates, and clock/calendar
+/// ticks invalidate the cached tile texture while keeping 100% cache hits when idle or scrolling.
+pub(super) fn gpu_tile_state(app: &(String, Vec<u16>), sz: TileSize) -> u64 {
+    if !global_enabled() {
+        return 0;
+    }
+    let live_gen = GEN.load(SeqCst) as u64;
+    let look = lookup(app);
+    let off = is_off(&look.path) as u64;
+    let has_badge = look.tiles.as_ref().is_some_and(|t| t.badge.is_some()) as u64;
+    let Some(si) = size_index(sz) else {
+        return (live_gen << 2) | (off << 1) | has_badge;
+    };
+    if !look.shows(app, sz) {
+        return (live_gen << 2) | (off << 1) | has_badge;
+    }
+    let (n, builtin_stamp) = match &look.tiles {
+        Some(t) if t.has_faces() => (t.faces[si].len(), 0u32),
+        _ => {
+            let stamp = minute_stamp();
+            BUILTIN.set((true, stamp));
+            (1usize, stamp)
+        }
+    };
+    if n == 0 {
+        return (live_gen << 2) | (off << 1) | has_badge;
+    }
+    let wave = (look.hash % WAVES as u64) as usize;
+    if n > 1 {
+        MASK.set(MASK.get() | (1 << wave));
+    }
+    let (raw, turned) = turn_state(wave, TICKS.get());
+    let cur = (raw % n) as u64;
+    let mut anim_step = 0u64;
+    if n > 1 && turned && !super::start::scroll_motion_active() {
+        let prog = (unsafe { now_ms() }.saturating_sub(TURN_T0.get()) as f32 / TURN_MS as f32).clamp(0.0, 1.0);
+        if prog < 1.0 {
+            BUSY.set(true);
+            anim_step = 1 + (prog * 12.0).round() as u64;
+        }
+    }
+    let mut h = live_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cur << 32) ^ (anim_step << 24) ^ (builtin_stamp as u64);
+    h ^= (off << 1) | has_badge;
+    h
+}
+
+/// Right-click menu: "Turn live tile off / on" for any UWP/WinRT app or app with live content.
 pub(super) fn menu_label(app: &(String, Vec<u16>)) -> Option<&'static str> {
+    if !global_enabled() {
+        return None;
+    }
     let e = lookup(app);
-    if !e.has_live() {
+    if !e.has_live() && e.uwp.is_none() {
         return None;
     }
     Some(if is_off(&e.path) {

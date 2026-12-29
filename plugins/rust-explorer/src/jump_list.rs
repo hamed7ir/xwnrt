@@ -61,7 +61,8 @@ unsafe fn link(exe: &Path, it: &Item) -> Result<IShellLinkW> { unsafe {
     // the stock icons: a folder's own one would have to be asked from a disk that may not answer
     let mut icon = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
     if SHGetStockIconInfo(if it.path.starts_with(r"\\") { SIID_SERVERSHARE } else { SIID_FOLDER }, SHGSI_ICONLOCATION, &mut icon).is_ok() {
-        link.SetIconLocation(PCWSTR(icon.szPath.as_ptr()), icon.iIcon)?;
+        let sz_path = icon.szPath;
+        link.SetIconLocation(PCWSTR(sz_path.as_ptr()), icon.iIcon)?;
     }
     let store: IPropertyStore = link.cast()?;
     store.SetValue(&TITLE, &PROPVARIANT::from(BSTR::from(&it.title)))?;

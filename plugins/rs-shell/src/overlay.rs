@@ -32,11 +32,149 @@ pub(crate) fn replace_on() -> bool {
 pub(crate) struct DesktopPolicy {
     pub(crate) replace: bool,
     pub(crate) custom_desktop: bool,
+    pub(crate) warm: bool,
 }
 
 impl DesktopPolicy {
     pub(crate) fn new(replace: bool, native: bool) -> Self {
-        Self { replace: replace && !native, custom_desktop: !native }
+        Self::with_warm(replace, native, false)
+    }
+
+    pub(crate) fn with_warm(replace: bool, native: bool, warm: bool) -> Self {
+        let warm = warm && !native;
+        Self { replace: replace && !native && !warm, custom_desktop: !native, warm }
+    }
+}
+
+/// True when Windows provides `ShellAppRuntime.exe` (Win10 1809+ / Win11).
+/// Absent on Windows 10 Build 15035 (ARM32), where killing Explorer breaks UWP/Store apps.
+fn has_shell_app_runtime() -> bool {
+    std::env::var_os("SystemRoot")
+        .map(|r| PathBuf::from(r).join(r"System32\ShellAppRuntime.exe").exists())
+        .unwrap_or(false)
+}
+
+/// Warm hidden Explorer mode: keeps `explorer.exe` alive as the real shell for UWP/Store apps
+/// while placing WinRust's `rs-desktop` on top and hiding Explorer's taskbar/desktop underneath.
+/// Enabled automatically when `ShellAppRuntime.exe` is absent (15035 ARM32) unless opted out via
+/// `HKCU\Software\rs-shell\WarmShell = 0`.
+pub(crate) fn warm_shell() -> bool {
+    replace_on() && !has_shell_app_runtime() && reg::get_dword(r"HKCU\Software\rs-shell", "WarmShell") != Some(0)
+}
+
+mod warm_chrome {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    use windows_sys::core::BOOL;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetMessageW, GetShellWindow,
+        GetWindow, GetWindowThreadProcessId, IsWindowVisible, SetTimer, SetWindowPos, ShowWindow,
+        TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GW_HWNDPREV, MSG, OBJID_WINDOW,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, WM_TIMER,
+    };
+
+    const WINEVENT_OUTOFCONTEXT: u32 = 0;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn pid_of(h: HWND) -> u32 {
+        let mut p = 0u32;
+        unsafe { GetWindowThreadProcessId(h, &mut p) };
+        p
+    }
+
+    fn shell_pid() -> Option<u32> {
+        let h = unsafe { GetShellWindow() };
+        if h.is_null() { None } else { Some(pid_of(h)) }
+    }
+
+    fn class_of(h: HWND) -> String {
+        let mut buf = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+    }
+
+    fn top_level(cls: &str) -> Vec<HWND> {
+        struct Ctx<'a> { cls: &'a str, out: Vec<HWND> }
+        unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+            let ctx = unsafe { &mut *(lp as *mut Ctx) };
+            if class_of(h).eq_ignore_ascii_case(ctx.cls) {
+                ctx.out.push(h);
+            }
+            1
+        }
+        let mut ctx = Ctx { cls, out: Vec::new() };
+        unsafe { EnumWindows(Some(cb), &mut ctx as *mut Ctx as LPARAM) };
+        ctx.out
+    }
+
+    fn place_under(h: HWND, after: HWND) {
+        if after.is_null() || h == after || unsafe { GetWindow(h, GW_HWNDPREV) } == after {
+            return;
+        }
+        unsafe {
+            SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+        }
+    }
+
+    pub(super) fn suppress_explorer_chrome() {
+        let Some(sp) = shell_pid() else { return };
+        let ours = unsafe { FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()) };
+        let ours = if !ours.is_null() && pid_of(ours) != sp { ours } else { null_mut() };
+        for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+            for t in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp) {
+                if unsafe { IsWindowVisible(t) } != 0 {
+                    unsafe { ShowWindow(t, SW_HIDE) };
+                }
+                place_under(t, ours);
+            }
+        }
+        if !ours.is_null() {
+            for cls in ["Progman", "WorkerW"] {
+                for d in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp && h != ours) {
+                    place_under(d, ours);
+                }
+            }
+        }
+    }
+
+    unsafe extern "system" fn on_show(
+        _hook: *mut c_void, _event: u32, h: HWND, object: i32, child: i32, _thread: u32, _time: u32,
+    ) {
+        if object == OBJID_WINDOW && child == CHILDID_SELF as i32 && !h.is_null() && Some(pid_of(h)) == shell_pid() {
+            let cls = class_of(h);
+            if cls == "Progman" || cls == "WorkerW" || cls.starts_with("Shell_TrayWnd") {
+                suppress_explorer_chrome();
+            }
+        }
+    }
+
+    pub(super) fn start() {
+        std::thread::spawn(|| unsafe {
+            #[link(name = "user32", kind = "raw-dylib")]
+            unsafe extern "system" {
+                fn SetWinEventHook(
+                    event_min: u32, event_max: u32, module: *mut c_void,
+                    callback: Option<unsafe extern "system" fn(*mut c_void, u32, HWND, i32, i32, u32, u32)>,
+                    process: u32, thread: u32, flags: u32,
+                ) -> *mut c_void;
+            }
+            crate::shell::log("warm hidden Explorer chrome watch starting");
+            suppress_explorer_chrome();
+            SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT);
+            SetTimer(null_mut(), 1, 1000, None);
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_TIMER {
+                    suppress_explorer_chrome();
+                }
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        });
     }
 }
 
@@ -78,10 +216,14 @@ pub(crate) fn overlay() {
         log("overlay already running: duplicate start skipped");
         return;
     }
-    let policy = DesktopPolicy::new(replace_on(), reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1));
+    let policy = DesktopPolicy::with_warm(
+        replace_on(),
+        reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1),
+        warm_shell(),
+    );
     let replace = policy.replace;
-    log(&format!("overlay start (replace explorer: {replace}, native desktop: {})", !policy.custom_desktop));
-    if !policy.custom_desktop && winrust_common::proc::shell_explorers().is_empty() {
+    log(&format!("overlay start (replace explorer: {replace}, native desktop: {}, warm shell: {})", !policy.custom_desktop, policy.warm));
+    if (!policy.custom_desktop || policy.warm) && winrust_common::proc::shell_explorers().is_empty() {
         start_native_explorer();
     }
     // Explorer kept as the shell: it must be up before the bar and our desktop (each waits for it too), or it never becomes the
@@ -106,6 +248,9 @@ pub(crate) fn overlay() {
     if policy.custom_desktop && desktop.exists() && !up() {
         let ok = winrust_common::launch::executable_args(&desktop, &["--desktop"]);
         log(&format!("desktop spawn (user token) -> {ok}"));
+    }
+    if policy.warm {
+        warm_chrome::start();
     }
     if replace {
         // Explorer is being replaced: this thread watches, the main one owns Win+D / Win+E
@@ -141,9 +286,10 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         // Explorer is ended; after that the slower 3 s watch is enough.
         thread::sleep(if replace && !killed { Duration::from_secs(1) } else { Duration::from_secs(3) });
         schedule::apply(); // turns Night Light on and off at the user's times while the session runs
-        if !policy.custom_desktop && native_retry.elapsed() >= Duration::from_secs(15) {
+        if (!policy.custom_desktop || policy.warm) && native_retry.elapsed() >= Duration::from_secs(15) {
             native_retry = Instant::now();
             if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
+            if policy.warm { warm_chrome::suppress_explorer_chrome(); }
         }
         if replace && !killed {
             // both our surfaces must be on screen before the system's one goes away

@@ -97,12 +97,16 @@ unsafe fn msix_app_id(lnk: &str) -> Option<String> {
 /// from normal windows (UIPI). Elevated, the bar therefore has `topbar --activate <id>` do it with the desktop user's token.
 /// Never with the bar's admin token: when the helper cannot start, false lets the caller's own fallback run.
 pub(super) unsafe fn activate_app(aumid: &str) -> bool {
-    if winrust_common::proc::elevated() {
+    if winrust_common::proc::elevated() && winrust_common::launch::uac_enabled() {
         let Ok(exe) = std::env::current_exe() else { return false };
         AllowSetForegroundWindow(u32::MAX); // ASFW_ANY: the helper's app has to come to the front
         return winrust_common::launch::executable_args(&exe, &["--activate", aumid]);
     }
-    activate_here(aumid)
+    if activate_here(aumid) {
+        return true;
+    }
+    let explorer = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into())).join("explorer.exe");
+    Command::new(explorer).arg(format!(r"shell:AppsFolder\{aumid}")).spawn().is_ok()
 }
 
 /// `topbar --activate <app id>`: the app id after the flag, None without one.
