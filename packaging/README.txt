@@ -32,11 +32,12 @@ Optional scripts
 
 Windows 10 ARM32 (Build 15035) note
 -----------------------------------
-Windows 10 Build 15035 ARM32 has a known OS-level UAC bug where EnableLUA=1
-causes "The parameter is incorrect" on Task Manager and "Run as administrator".
-Per OpenSurfaceRT's 15035 guidance, install.cmd sets EnableLUA=0 on Build 15035
-(and leaves it 0 on uninstall so Task Manager and admin prompts stay usable).
-Windows 11 x64 UAC settings are never touched.
+Windows 10 Build 15035 ARM32 has a known AppInfo bug where a missing
+EnableAutoApproveIntegrityContinuity value causes consent.exe broker launch
+to fail with "The parameter is incorrect" when UAC (EnableLUA=1) is enabled.
+install.cmd sets EnableAutoApproveIntegrityContinuity=0 on Build 15035 (and
+leaves it set on uninstall) so full native UAC stays working without disabling
+EnableLUA. Windows 11 x64 UAC settings are never touched.
 
 Recovery
 --------
