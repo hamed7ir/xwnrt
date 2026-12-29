@@ -87,6 +87,9 @@ pub(crate) unsafe fn item_menu(h: HWND, _dir: &Path, paths: &[PathBuf], extra: &
     match Shell::items(h, paths) {
         Some(s) => {
             m.shell(s);
+            if paths.len() == 1 {
+                m.intercept(&["runas"]);
+            }
         }
         None if folder.is_none() => {
             if on(C::Open) { m.item(MENU_OPEN, "\u{E8E5}", open_label()).bold(); }
@@ -187,6 +190,7 @@ unsafe fn finish_item_menu(h: HWND, mut m: Menu, mask: u64, folder: Option<&Path
             return (None, share_entries);
         }
         Pick::Item(id) => sh::MenuChoice::Custom(id),
+        Pick::Verb(ref v) if v.eq_ignore_ascii_case("runas") && one.is_some() => sh::MenuChoice::Custom(MENU_RUNAS),
         Pick::Verb(_) => sh::MenuChoice::Shell { mutates: true },
         Pick::Ran(_) => sh::MenuChoice::Shell { mutates: true },
     };
@@ -254,6 +258,7 @@ pub(crate) unsafe fn track_bg(h: HWND, hm: HMENU, dir: &Path, real_dir: bool, pt
         if let Some(s) = Shell::background(h, dir) {
             out.sep();
             out.shell(s);
+            out.intercept(&["cmd", "powershell"]);
             for ci in [C::Terminal, C::CmdPrompt, C::CmdAdmin, C::PsAdmin, C::VsCode] {
                 ctx_shell::filter(&mut out, mask, ci, false);
             }
@@ -271,6 +276,8 @@ pub(crate) unsafe fn track_bg(h: HWND, hm: HMENU, dir: &Path, real_dir: bool, pt
     PostMessageW(h, WM_NULL, 0, 0);
     match pick {
         Pick::Item(id) => id as i32,
+        Pick::Verb(ref v) if v.eq_ignore_ascii_case("cmd") => 17,
+        Pick::Verb(ref v) if v.eq_ignore_ascii_case("powershell") => { open_ps(h, dir); 0 }
         Pick::Ran(_) => { reload_kept(h); 0 }
         _ => 0,
     }

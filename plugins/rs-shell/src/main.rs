@@ -123,10 +123,11 @@ mod tests {
     #[test]
     fn native_desktop_overrides_replacement_and_prevents_desktop_respawn() {
         for replace in [false, true] {
-            assert_eq!(DesktopPolicy::new(replace, true), DesktopPolicy { replace: false, custom_desktop: false });
+            assert_eq!(DesktopPolicy::new(replace, true), DesktopPolicy { replace: false, custom_desktop: false, warm: false });
         }
-        assert_eq!(DesktopPolicy::new(true, false), DesktopPolicy { replace: true, custom_desktop: true });
-        assert_eq!(DesktopPolicy::new(false, false), DesktopPolicy { replace: false, custom_desktop: true });
+        assert_eq!(DesktopPolicy::new(true, false), DesktopPolicy { replace: true, custom_desktop: true, warm: false });
+        assert_eq!(DesktopPolicy::new(false, false), DesktopPolicy { replace: false, custom_desktop: true, warm: false });
+        assert_eq!(DesktopPolicy::with_warm(true, false, true), DesktopPolicy { replace: false, custom_desktop: true, warm: true });
     }
     #[test]
     fn replace_policy_always_implies_custom_desktop() {

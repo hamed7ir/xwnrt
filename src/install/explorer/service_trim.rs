@@ -136,6 +136,8 @@ pub(super) fn give_back_services() {
 
 pub(super) fn apply_service_trim() {
     apply_service_trim_services(&WinServiceOps, |name, msg| soft(name, Err(msg)));
+    // On 32-bit ARM32 (Build 15035, 2 GB RAM / 2 GB user VA), do not merge all svchost services into one process.
+    #[cfg(not(target_pointer_width = "32"))]
     soft(SPLIT_VALUE, backup_and_set((SPLIT_KEY, SPLIT_VALUE), (RX_STATE, SPLIT_VALUE),
         0x4000000, trim_read, trim_write, remove_dword).map(|_| ()));
 }

@@ -356,6 +356,7 @@ thread_local! {
     static SWITCH: Cell<Option<std::time::Instant>> = const { Cell::new(None) }; // the Apps view's short slide-in
     static DESKTOP_BG: Cell<(isize, i32, i32)> = const { Cell::new((0, 0, 0)) }; // bitmap and its actual pixel size when Start opened
     static DESKTOP_GEN: Cell<u32> = const { Cell::new(0) }; // bumped whenever DESKTOP_BG is replaced (handle reuse safe)
+    static DESKTOP_WP_MODE: Cell<bool> = const { Cell::new(false) }; // last mode used to build DESKTOP_BG
     static DESKTOP_TILE_BG: Cell<(isize, i32, i32, isize, u32)> = const { Cell::new((0, 0, 0, 0, 0)) }; // pre-scaled (bmp, w, h, src_bmp, gen)
     static DESKTOP_MIGRATED: Cell<bool> = const { Cell::new(false) }; // old file-based hide flag migrated to the pin list
     static SEE_THROUGH: Cell<Option<bool>> = const { Cell::new(None) }; // cached see-through setting
@@ -539,11 +540,20 @@ fn refresh_desktop_bg_sync() {
     if cfg!(test) { return; }
     if PREVIEW_SCREEN.load(Relaxed) != 0 { return; }
     drain_desktop_bg();
+    let wp_only = crate::charms::settings::tiles_flags().desktop_wallpaper_only;
+    DESKTOP_WP_MODE.set(wp_only);
     let (bmp, w, h) = unsafe { capture_desktop() };
     if bmp != 0 && w > 0 && h > 0 {
         let old = DESKTOP_BG.replace((bmp, w, h));
         DESKTOP_GEN.set(DESKTOP_GEN.get().wrapping_add(1));
         if old.0 != 0 && old.0 != bmp {
+            unsafe { DeleteObject(old.0 as _) };
+        }
+    } else if wp_only {
+        // Wallpaper-only mode with no picture wallpaper: clear any prior live preview so it shows the clean fallback tile.
+        let old = DESKTOP_BG.replace((0, 0, 0));
+        DESKTOP_GEN.set(DESKTOP_GEN.get().wrapping_add(1));
+        if old.0 != 0 {
             unsafe { DeleteObject(old.0 as _) };
         }
     }
@@ -1359,9 +1369,28 @@ unsafe fn preview_desktop() -> (isize, i32, i32) {
     (bmp as isize, w, h)
 }
 
+unsafe fn capture_desktop_wallpaper() -> (isize, i32, i32) {
+    let Some(path) = winrust_common::wallpaper::bmp(false) else {
+        return (0, 0, 0);
+    };
+    let hbmp = winrust_common::wallpaper::bitmap(&path);
+    if hbmp == 0 {
+        return (0, 0, 0);
+    }
+    let mut bm: BITMAP = std::mem::zeroed();
+    if GetObjectW(hbmp as _, size_of::<BITMAP>() as i32, (&mut bm as *mut BITMAP).cast()) == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        DeleteObject(hbmp as _);
+        return (0, 0, 0);
+    }
+    (hbmp, bm.bmWidth, bm.bmHeight)
+}
+
 unsafe fn capture_desktop() -> (isize, i32, i32) {
     if PREVIEW_SCREEN.load(Relaxed) != 0 {
         return preview_desktop();
+    }
+    if crate::charms::settings::tiles_flags().desktop_wallpaper_only {
+        return capture_desktop_wallpaper();
     }
     let (w, h) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
     if w <= 0 || h <= 0 {
@@ -1441,6 +1470,10 @@ fn cover_crop(sw: i32, sh: i32, dw: i32, dh: i32) -> (i32, i32, i32, i32) {
 }
 
 unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
+    let wp_only = crate::charms::settings::tiles_flags().desktop_wallpaper_only;
+    if DESKTOP_WP_MODE.get() != wp_only {
+        refresh_desktop_bg_sync();
+    }
     fill_a(dc, rc, accent(), 220, tile_rad());
     let (bmp, sw, sh) = DESKTOP_BG.get();
     if bmp != 0 && sw > 0 && sh > 0 {
@@ -5749,6 +5782,10 @@ unsafe fn try_gpu_home(
     use super::gpu::tiles::{hash_bytes, hash_words};
 
     drain_desktop_bg();
+    let wp_only = crate::charms::settings::tiles_flags().desktop_wallpaper_only;
+    if DESKTOP_WP_MODE.get() != wp_only {
+        refresh_desktop_bg_sync();
+    }
     let desktop_gen = DESKTOP_GEN.get() as u64;
     let (w, h) = (cx.w, cx.h);
     let area = RECT { left: 0, top: sc(HEAD), right: w, bottom: h };

@@ -516,11 +516,12 @@ pub(crate) struct TilesFlags {
     pub more_tiles: bool,
     pub more_apps: bool,
     pub admin_tools: bool,
+    pub desktop_wallpaper_only: bool,
 }
 
 impl TilesFlags {
-    /// Shot 35 defaults: more tiles off, more apps on, administrative tools on.
-    pub(crate) const DEFAULT: Self = Self { more_tiles: false, more_apps: true, admin_tools: true };
+    /// Shot 35 defaults: more tiles off, more apps on, administrative tools on, desktop wallpaper-only off.
+    pub(crate) const DEFAULT: Self = Self { more_tiles: false, more_apps: true, admin_tools: true, desktop_wallpaper_only: false };
 }
 
 pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
@@ -532,6 +533,7 @@ pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
                 "more_tiles" => f.more_tiles = on,
                 "more_apps" => f.more_apps = on,
                 "admin_tools" => f.admin_tools = on,
+                "desktop_wallpaper_only" => f.desktop_wallpaper_only = on,
                 _ => {}
             }
         }
@@ -541,10 +543,11 @@ pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
 
 pub(crate) fn format_tiles_flags(f: TilesFlags) -> String {
     format!(
-        "more_tiles={}\nmore_apps={}\nadmin_tools={}\n",
+        "more_tiles={}\nmore_apps={}\nadmin_tools={}\ndesktop_wallpaper_only={}\n",
         if f.more_tiles { 1 } else { 0 },
         if f.more_apps { 1 } else { 0 },
-        if f.admin_tools { 1 } else { 0 }
+        if f.admin_tools { 1 } else { 0 },
+        if f.desktop_wallpaper_only { 1 } else { 0 }
     )
 }
 
@@ -553,6 +556,7 @@ pub(crate) fn toggle_tile_flag(f: &mut TilesFlags, idx: usize) -> bool {
         0 => &mut f.more_tiles,
         1 => &mut f.more_apps,
         2 => &mut f.admin_tools,
+        3 => &mut f.desktop_wallpaper_only,
         _ => return false,
     };
     *slot = !*slot;
@@ -563,7 +567,8 @@ pub(crate) fn tile_flag(f: TilesFlags, idx: usize) -> bool {
     match idx {
         0 => f.more_tiles,
         1 => f.more_apps,
-        _ => f.admin_tools,
+        2 => f.admin_tools,
+        _ => f.desktop_wallpaper_only,
     }
 }
 
@@ -1111,12 +1116,12 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
         let mut body: Vec<(RECT, Hit)> = Vec::new();
         let content_bottom_l: i32;
         if view == View::Tiles {
-            for i in 0..3usize {
+            for i in 0..4usize {
                 body.push((rc(mx, by(16 + i as i32 * 60), right, by(16 + i as i32 * 60 + 52)), Hit::TileToggle(i)));
             }
-            body.push((rc(mx, by(196), right, by(248)), Hit::TileNamesToggle));
-            body.push((rc(mx, by(296), mx + l(100), by(328)), Hit::ClearTiles));
-            content_bottom_l = 344;
+            body.push((rc(mx, by(256), right, by(308)), Hit::TileNamesToggle));
+            body.push((rc(mx, by(356), mx + l(100), by(388)), Hit::ClearTiles));
+            content_bottom_l = 404;
         } else if view == View::Networks {
             // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
@@ -1586,6 +1591,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             lbl("Show more tiles on the Start screen", t!("Показывать больше плиток на начальном экране", "Show more tiles on the Start screen", ja: "スタート画面にタイルをさらに表示", pt: "Mostrar mais mosaicos no ecrã Iniciar", zh: "在开始屏幕上显示更多磁贴")),
             lbl("Show more apps in Apps view", t!("Показывать больше приложений в списке приложений", "Show more apps in Apps view", ja: "アプリ ビューでアプリをさらに表示", pt: "Mostrar mais aplicações na vista Aplicações", zh: "在应用视图中显示更多应用")),
             lbl("Show administrative tools", t!("Показывать средства администрирования", "Show administrative tools", ja: "管理ツールを表示", pt: "Mostrar ferramentas administrativas", zh: "显示管理工具")),
+            lbl("Desktop tile: wallpaper only", t!("Плитка рабочего стола: только обои", "Desktop tile: wallpaper only", ja: "デスクトップ タイル: 壁紙のみ", pt: "Mosaico Ambiente de Trabalho: só papel de parede", zh: "桌面磁贴：仅显示壁纸")),
         ];
         for &(r, hit) in items.iter() {
             if !in_view(&r) {
@@ -1594,7 +1600,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             match hit {
                 Hit::TileToggle(i) => {
                     let on = tile_flag(m.tiles, i);
-                    draw::text(dc, caps[i.min(2)], rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, caps[i.min(3)], rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, right, r.top, 26);
                     paint_switch_anim(g, 10 + i as u32, sr, on, p.accent, scale);
@@ -1604,7 +1610,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     draw::text(dc, lbl("Show app names on tiles", t!("Показывать названия приложений на плитках", "Show app names on tiles", ja: "タイルにアプリ名を表示", pt: "Mostrar nomes das aplicações nos mosaicos", zh: "在磁贴上显示应用名称")), rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, right, r.top, 26);
-                    paint_switch_anim(g, 13, sr, on, p.accent, scale);
+                    paint_switch_anim(g, 14, sr, on, p.accent, scale);
                 }
                 Hit::ClearTiles => {
                     let a = if hot == hit { 95 } else { 52 };
@@ -1616,9 +1622,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             }
         }
         let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
-        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(264), right, by(288)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(324), right, by(348)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
         if m.tiles_cleared {
-            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(296), right, by(328)), SOFT_TEXT, fonts.small, DT_LEFT);
+            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(356), right, by(388)), SOFT_TEXT, fonts.small, DT_LEFT);
         }
         RestoreDC(dc, saved);
         if let Some(br) = find_item(items, Hit::Back) {
@@ -4033,15 +4039,16 @@ mod phase4_tests {
 
     #[test]
     fn tiles_flags_defaults_text_roundtrip_and_start_hooks_are_pure() {
-        assert_eq!(TilesFlags::DEFAULT, TilesFlags { more_tiles: false, more_apps: true, admin_tools: true });
+        assert_eq!(TilesFlags::DEFAULT, TilesFlags { more_tiles: false, more_apps: true, admin_tools: true, desktop_wallpaper_only: false });
         assert_eq!(parse_tiles_flags(""), TilesFlags::DEFAULT);
-        assert_eq!(parse_tiles_flags("more_tiles=1\nmore_apps=0\nadmin_tools=0\n"), TilesFlags { more_tiles: true, more_apps: false, admin_tools: false });
+        assert_eq!(parse_tiles_flags("more_tiles=1\nmore_apps=0\nadmin_tools=0\ndesktop_wallpaper_only=1\n"), TilesFlags { more_tiles: true, more_apps: false, admin_tools: false, desktop_wallpaper_only: true });
         assert_eq!(parse_tiles_flags(" more_tiles = 1 \n"), TilesFlags { more_tiles: true, ..TilesFlags::DEFAULT });
-        for bits in 0..8u8 {
+        for bits in 0..16u8 {
             let f = TilesFlags {
                 more_tiles: bits & 1 != 0,
                 more_apps: bits & 2 != 0,
                 admin_tools: bits & 4 != 0,
+                desktop_wallpaper_only: bits & 8 != 0,
             };
             assert_eq!(parse_tiles_flags(&format_tiles_flags(f)), f);
         }
@@ -4049,9 +4056,10 @@ mod phase4_tests {
         assert!(toggle_tile_flag(&mut f, 0));
         assert!(!toggle_tile_flag(&mut f, 1));
         assert!(!toggle_tile_flag(&mut f, 2));
+        assert!(toggle_tile_flag(&mut f, 3));
         assert!(!toggle_tile_flag(&mut f, 9));
-        assert_eq!(f, TilesFlags { more_tiles: true, more_apps: false, admin_tools: false });
-        assert_eq!((tile_flag(f, 0), tile_flag(f, 1), tile_flag(f, 2)), (true, false, false));
+        assert_eq!(f, TilesFlags { more_tiles: true, more_apps: false, admin_tools: false, desktop_wallpaper_only: true });
+        assert_eq!((tile_flag(f, 0), tile_flag(f, 1), tile_flag(f, 2), tile_flag(f, 3)), (true, false, false, true));
 
         assert_eq!(apps_row_pitch(true), 38);
         assert_eq!(apps_row_pitch(false), 46);

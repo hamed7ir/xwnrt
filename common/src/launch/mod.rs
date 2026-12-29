@@ -267,8 +267,100 @@ pub fn executable_cmdline(exe: &Path, args: &str) -> bool {
 
 /// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
 /// (High integrity), but there the group is deny-only.
-fn elevated() -> bool {
+pub fn elevated() -> bool {
     unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+/// Strips extended-length `\\?\` / `\\?\UNC\` prefixes that `ShellExecuteExW`, `cmd.exe`, and PowerShell
+/// `Set-Location` reject with `ERROR_INVALID_PARAMETER` ("The parameter is incorrect").
+pub fn clean_dos_path(p: &Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if s.len() > 8 && s[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
+        std::path::PathBuf::from(format!(r"\\{}", &s[8..]))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        std::path::PathBuf::from(rest)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+/// Runs `path` elevated (or directly if already elevated, e.g. UAC off on Windows 10 15035).
+/// Avoids `ERROR_INVALID_PARAMETER` on fresh Windows 10 15035 builds by:
+/// - stripping `\\?\` prefixes,
+/// - routing `.bat`/`.cmd` scripts through `cmd.exe /c`,
+/// - skipping the `runas` verb when already elevated,
+/// - retrying with `hwnd = NULL`, `lpDirectory = NULL`, and `SEE_MASK_INVOKEIDLIST | SEE_MASK_NOASYNC`
+///   if the first `ShellExecuteExW` call fails with anything other than `ERROR_CANCELLED`.
+pub fn run_as_admin(hwnd: *mut core::ffi::c_void, path: &Path, params: Option<&str>, dir: Option<&Path>) -> bool {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::{
+        Foundation::{ERROR_CANCELLED, GetLastError},
+        UI::{
+            Shell::{SEE_MASK_FLAG_NO_UI, SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
+            WindowsAndMessaging::SW_SHOWNORMAL,
+        },
+    };
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let clean = clean_dos_path(path);
+    let clean_dir = dir.map(clean_dos_path).or_else(|| clean.parent().map(clean_dos_path));
+    let ext = clean.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let is_lnk = ext == "lnk";
+    let is_batch = matches!(ext.as_str(), "bat" | "cmd");
+    let already_admin = elevated();
+
+    let (target_file, target_params) = if is_batch && params.is_none_or(|s| s.is_empty()) {
+        (system_program("cmd.exe"), format!("/c \"{}\"", clean.display()))
+    } else {
+        (clean.to_string_lossy().into_owned(), params.unwrap_or("").to_string())
+    };
+    let verb_str = if already_admin { "open" } else { "runas" };
+    let (v, f, a) = (wide(verb_str), wide(&target_file), wide(&target_params));
+    let d_w = clean_dir.as_ref().filter(|p| !p.as_os_str().is_empty()).map(|p| wide(&p.to_string_lossy()));
+    let a_ptr = if target_params.is_empty() { null() } else { a.as_ptr() };
+    let d_ptr = d_w.as_ref().map_or(null(), |w| w.as_ptr());
+
+    unsafe {
+        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
+        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if is_lnk { SEE_MASK_INVOKEIDLIST } else { 0 };
+        sei.hwnd = hwnd as _;
+        sei.lpVerb = v.as_ptr();
+        sei.lpFile = f.as_ptr();
+        sei.lpParameters = a_ptr;
+        sei.lpDirectory = d_ptr;
+        sei.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut sei) != 0 {
+            return true;
+        }
+        if GetLastError() == ERROR_CANCELLED {
+            return false;
+        }
+        // Retry with NULL hwnd/lpDirectory + SEE_MASK_INVOKEIDLIST (fixes ERROR_INVALID_PARAMETER on 15035
+        // when owner is a toolwindow/desktop or lpDirectory is rejected by the elevation handler).
+        let mut retry: SHELLEXECUTEINFOW = std::mem::zeroed();
+        retry.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+        retry.fMask = SEE_MASK_NOASYNC | SEE_MASK_INVOKEIDLIST | SEE_MASK_FLAG_NO_UI;
+        retry.hwnd = null_mut();
+        retry.lpVerb = v.as_ptr();
+        retry.lpFile = f.as_ptr();
+        retry.lpParameters = a_ptr;
+        retry.lpDirectory = null();
+        retry.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut retry) != 0 {
+            return true;
+        }
+        if GetLastError() == ERROR_CANCELLED {
+            return false;
+        }
+        if already_admin {
+            // Default verb fallback when already elevated (some types have no explicit "open" verb).
+            retry.lpVerb = null();
+            if ShellExecuteExW(&mut retry) != 0 {
+                return true;
+            }
+        }
+        ShellExecuteW(null_mut(), v.as_ptr(), f.as_ptr(), a_ptr, null(), SW_SHOWNORMAL) as isize > 32
+    }
 }
 
 /// The shell's own "open" association: the last resort, and the normal way for `.msc` / `.bat`.
@@ -301,6 +393,13 @@ mod tests {
         system_program, url,
     };
     use std::path::Path;
+
+    #[test]
+    fn clean_dos_path_strips_extended_prefixes() {
+        assert_eq!(super::clean_dos_path(Path::new(r"\\?\C:\Users\hamed\Desktop")), Path::new(r"C:\Users\hamed\Desktop"));
+        assert_eq!(super::clean_dos_path(Path::new(r"\\?\UNC\srv\share\dir")), Path::new(r"\\srv\share\dir"));
+        assert_eq!(super::clean_dos_path(Path::new(r"C:\Windows\System32")), Path::new(r"C:\Windows\System32"));
+    }
 
     #[test]
     fn console_programs_keep_the_home_folder() {

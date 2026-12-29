@@ -24,6 +24,7 @@ const IID_ISHELLFOLDER: GUID = GUID::from_u128(0x000214e6_0000_0000_c000_0000000
 /// The shell's command ids go from FIRST to LAST in its HMENU (ours never mix with them: rows know where they came from).
 pub(super) const FIRST: u32 = 1;
 const CMIC_MASK_UNICODE: u32 = 0x4000; // not in windows-sys
+const CMIC_MASK_ASYNCOK: u32 = 0x0010_0000;
 const LAST: u32 = 0x7FFF;
 
 type Raw = *mut c_void;
@@ -126,9 +127,31 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain([0]).collect()
 }
 
+fn wide_to_acp(w: &[u16]) -> Vec<u8> {
+    use windows_sys::Win32::Globalization::{CP_ACP, WideCharToMultiByte};
+    if w.is_empty() {
+        return Vec::new();
+    }
+    unsafe {
+        let len = WideCharToMultiByte(CP_ACP, 0, w.as_ptr(), w.len() as i32, null_mut(), 0, std::ptr::null(), null_mut());
+        if len <= 0 {
+            return Vec::new();
+        }
+        let mut out = vec![0u8; len as usize];
+        let written = WideCharToMultiByte(CP_ACP, 0, w.as_ptr(), w.len() as i32, out.as_mut_ptr(), len, std::ptr::null(), null_mut());
+        if written <= 0 {
+            Vec::new()
+        } else {
+            out.truncate(written as usize);
+            out
+        }
+    }
+}
+
 fn parse(p: &Path) -> Option<Pidl> {
+    let clean = crate::launch::clean_dos_path(p);
     let mut pidl = null_mut();
-    let hr = unsafe { SHParseDisplayName(wide(&p.to_string_lossy()).as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
+    let hr = unsafe { SHParseDisplayName(wide(&clean.to_string_lossy()).as_ptr(), null_mut(), &mut pidl, 0, null_mut()) };
     (hr >= 0 && !pidl.is_null()).then_some(Pidl(pidl))
 }
 
@@ -172,7 +195,14 @@ impl Shell {
             if hr < 0 || cm.is_null() {
                 return None;
             }
-            Self::query(Com(cm), Vec::new())
+            let dir = paths[0]
+                .as_ref()
+                .parent()
+                .map(crate::launch::clean_dos_path)
+                .filter(|d| !d.as_os_str().is_empty())
+                .map(|d| wide(&d.to_string_lossy()))
+                .unwrap_or_default();
+            Self::query(Com(cm), dir, false)
         }
     }
 
@@ -180,7 +210,8 @@ impl Shell {
     pub fn background(owner: HWND, dir: &Path) -> Option<Shell> {
         unsafe {
             CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
-            let pidl = parse(dir)?;
+            let clean = crate::launch::clean_dos_path(dir);
+            let pidl = parse(&clean)?;
             let mut desk = null_mut();
             if SHGetDesktopFolder(&mut desk) < 0 || desk.is_null() {
                 return None;
@@ -200,7 +231,7 @@ impl Shell {
             if (folder.vt::<FolderVt>().create_view_object)(folder.0, owner, &IID_ICONTEXTMENU, &mut cm) < 0 || cm.is_null() {
                 return None;
             }
-            Self::query(Com(cm), wide(&dir.to_string_lossy()))
+            Self::query(Com(cm), wide(&clean.to_string_lossy()), true)
         }
     }
 
@@ -214,9 +245,10 @@ impl Shell {
             return None;
         }
         CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED as u32);
+        let clean = crate::launch::clean_dos_path(dir);
         let mut cm = null_mut();
         let hr = ((**(view as *const *const ViewVt)).get_item_object)(view, SVGIO_BACKGROUND, &IID_ICONTEXTMENU, &mut cm);
-        (hr >= 0 && !cm.is_null()).then(|| Self::query(Com(cm), wide(&dir.to_string_lossy()))).flatten()
+        (hr >= 0 && !cm.is_null()).then(|| Self::query(Com(cm), wide(&clean.to_string_lossy()), true)).flatten()
     }
 
     /// Borrows an already populated HMENU and its IContextMenu, adding COM references but leaving menu ownership with
@@ -241,14 +273,14 @@ impl Shell {
         })
     }
 
-    unsafe fn query(cm: Com, dir: Vec<u16>) -> Option<Shell> {
+    unsafe fn query(cm: Com, dir: Vec<u16>, bg: bool) -> Option<Shell> {
         unsafe {
             let menu = CreatePopupMenu();
             if menu.is_null() {
                 return None;
             }
             let shift = GetKeyState(VK_SHIFT as i32) < 0;
-            let flags = CMF_NORMAL | if shift { CMF_EXTENDEDVERBS } else { 0 };
+            let flags = CMF_NORMAL | if bg { CMF_EXPLORE } else { 0 } | if shift { CMF_EXTENDEDVERBS } else { 0 };
             let s = Shell { menu, cm2: cm.query(&IID_ICONTEXTMENU2), cm3: cm.query(&IID_ICONTEXTMENU3), cm, dir, owns_menu: true, host_ids: false };
             let hr = (s.cm.vt::<CmVt>().query_context_menu)(s.cm.0, menu, 0, FIRST, LAST, flags);
             (hr >= 0).then_some(s)
@@ -299,19 +331,21 @@ impl Shell {
         }
         unsafe {
             let off = (id - FIRST) as usize;
-            let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+            let mut mask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE | CMIC_MASK_ASYNCOK;
             if GetKeyState(VK_SHIFT as i32) < 0 {
                 mask |= CMIC_MASK_SHIFT_DOWN;
             }
             if GetKeyState(VK_CONTROL as i32) < 0 {
                 mask |= CMIC_MASK_CONTROL_DOWN;
             }
+            let dir_a = wide_to_acp(&self.dir);
             let ci = CMINVOKECOMMANDINFOEX {
                 cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
                 fMask: mask,
                 hwnd: owner,
                 lpVerb: off as *const u8, // MAKEINTRESOURCEA: the command's offset
                 lpVerbW: off as *const u16,
+                lpDirectory: if dir_a.is_empty() { std::ptr::null() } else { dir_a.as_ptr() },
                 lpDirectoryW: if self.dir.is_empty() { std::ptr::null() } else { self.dir.as_ptr() },
                 nShow: SW_SHOWNORMAL,
                 ptInvoke: pt,

@@ -69,12 +69,15 @@ mod warm_chrome {
     use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetMessageW, GetShellWindow,
-        GetWindow, GetWindowThreadProcessId, IsWindowVisible, SetTimer, SetWindowPos, ShowWindow,
-        TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GW_HWNDPREV, MSG, OBJID_WINDOW,
-        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, WM_TIMER,
+        GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetTimer,
+        SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GW_HWNDPREV,
+        MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE,
+        WM_TIMER,
     };
 
     const WINEVENT_OUTOFCONTEXT: u32 = 0;
+    const CORE: &str = "Windows.UI.Core.CoreWindow";
+    const MULTITASK: &str = "MultitaskingViewFrame";
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
@@ -95,6 +98,57 @@ mod warm_chrome {
         let mut buf = [0u16; 64];
         let n = unsafe { GetClassNameW(h, buf.as_mut_ptr(), buf.len() as i32) };
         if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+    }
+
+    fn title_of(h: HWND) -> String {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
+        if n <= 0 { String::new() } else { String::from_utf16_lossy(&buf[..n as usize]) }
+    }
+
+    fn is_action_center_or_taskview(h: HWND) -> bool {
+        let cls = class_of(h);
+        if cls == MULTITASK {
+            return true;
+        }
+        if cls != CORE {
+            return false;
+        }
+        if !winrust_common::proc::exe_name(pid_of(h))
+            .is_some_and(|n| n.eq_ignore_ascii_case("ShellExperienceHost.exe"))
+        {
+            return false;
+        }
+        matches!(
+            title_of(h).to_lowercase().as_str(),
+            "action center"
+                | "notification center"
+                | "new notification"
+                | "центр уведомлений"
+                | "アクション センター"
+                | "central de ações"
+                | "操作中心"
+                | "task view"
+                | "представление задач"
+                | "タスク ビュー"
+                | "visão de tarefas"
+                | "任务视图"
+        )
+    }
+
+    fn suppress_one_shell_overlay(h: HWND) {
+        if is_action_center_or_taskview(h) && unsafe { IsWindowVisible(h) != 0 } {
+            crate::shell::log(&format!("warm: hiding Windows overlay window {:X}", h as usize));
+            unsafe { ShowWindow(h, SW_HIDE) };
+        }
+    }
+
+    pub(super) fn suppress_shell_overlays() {
+        for cls in [CORE, MULTITASK] {
+            for h in top_level(cls) {
+                suppress_one_shell_overlay(h);
+            }
+        }
     }
 
     fn top_level(cls: &str) -> Vec<HWND> {
@@ -144,10 +198,13 @@ mod warm_chrome {
     unsafe extern "system" fn on_show(
         _hook: *mut c_void, _event: u32, h: HWND, object: i32, child: i32, _thread: u32, _time: u32,
     ) {
-        if object == OBJID_WINDOW && child == CHILDID_SELF as i32 && !h.is_null() && Some(pid_of(h)) == shell_pid() {
-            let cls = class_of(h);
-            if cls == "Progman" || cls == "WorkerW" || cls.starts_with("Shell_TrayWnd") {
-                suppress_explorer_chrome();
+        if object == OBJID_WINDOW && child == CHILDID_SELF as i32 && !h.is_null() {
+            suppress_one_shell_overlay(h);
+            if Some(pid_of(h)) == shell_pid() {
+                let cls = class_of(h);
+                if cls == "Progman" || cls == "WorkerW" || cls.starts_with("Shell_TrayWnd") {
+                    suppress_explorer_chrome();
+                }
             }
         }
     }
@@ -164,12 +221,14 @@ mod warm_chrome {
             }
             crate::shell::log("warm hidden Explorer chrome watch starting");
             suppress_explorer_chrome();
+            suppress_shell_overlays();
             SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT);
             SetTimer(null_mut(), 1, 1000, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 if msg.message == WM_TIMER {
                     suppress_explorer_chrome();
+                    suppress_shell_overlays();
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);

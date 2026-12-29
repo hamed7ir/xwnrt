@@ -41,6 +41,8 @@ if exist "%ProgramFiles%\topbar\topbar.exe" (
 schtasks /Delete /TN "WinRust-update" /F >nul 2>&1
 schtasks /Delete /TN "topbar" /F >nul 2>&1
 schtasks /Delete /TN "reshell" /F >nul 2>&1
+ver | findstr /l /c:".15035" >nul
+if not errorlevel 1 reg delete "HKLM\SOFTWARE\Policies\Microsoft\Windows\EdgeUI" /v AllowEdgeSwipe /f >nul 2>&1
 taskkill /f /im reshell.exe >nul 2>&1
 tasklist /fi "imagename eq explorer.exe" | find /i "explorer.exe" >nul
 if errorlevel 1 start "" explorer.exe

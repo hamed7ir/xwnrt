@@ -157,6 +157,16 @@ schtasks /Change /TN "WinRust-update" /DISABLE >>"%LOG%" 2>&1
 schtasks /Delete /TN "WinRust-update" /F >>"%LOG%" 2>&1
 for %%F in (topbar-tile-start.txt topbar-charms-bar.txt topbar-charm-switcher.txt topbar-shell-menus.txt topbar-window-blur.txt topbar-explorer-menus.txt) do >"%APPDATA%\%%F" echo 1
 del /f /q "%APPDATA%\topbar-start-gpu.txt" >nul 2>&1
+ver | findstr /l /c:".15035" >nul
+if not errorlevel 1 (
+  reg add "HKLM\SOFTWARE\Policies\Microsoft\Windows\EdgeUI" /v AllowEdgeSwipe /t REG_DWORD /d 0 /f >>"%LOG%" 2>&1
+  call :say   Windows 10 15035: disabled native edge swipes ^(Task View / Action Center^) for WinRust touch charms
+  reg query "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLUA 2>nul | findstr /r /c:"0x1$" >nul
+  if not errorlevel 1 (
+    reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System" /v EnableLUA /t REG_DWORD /d 0 /f >>"%LOG%" 2>&1
+    call :say   Windows 10 15035: set EnableLUA=0 ^(Build 15035 ARM32 UAC returns parameter-incorrect when EnableLUA=1; takes effect after restart^)
+  )
+)
 call :say   xwnrt shell switches and Windows 11-style context menu ON; GPU Start ON
 
 set "PICKER_DEST=%ProgramFiles%\rust-picker"

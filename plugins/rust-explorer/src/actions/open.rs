@@ -90,13 +90,14 @@ pub(crate) fn try_fallback_after_ex(ok: bool, error: u32) -> bool {
 /// `runas` verb (#3106).
 pub(crate) unsafe fn shell_execute_path(hw: HWND, path: &Path, params: Option<&str>, run_as_admin: bool) {
     // like Explorer: the program starts in the file's folder (games look for files next to it)
-    let file = w(&path.to_string_lossy());
-    let dir = path.parent().map(|d| w(&d.to_string_lossy()));
+    let clean = winrust_common::launch::clean_dos_path(path);
+    let file = w(&clean.to_string_lossy());
+    let dir = clean.parent().map(|d| w(&d.to_string_lossy()));
     let dir_ptr = dir.as_ref().map_or(ptr::null(), |d| d.as_ptr());
     let params_w = params.filter(|s| !s.is_empty()).map(w);
     let params_ptr = params_w.as_ref().map_or(ptr::null(), |p| p.as_ptr());
     unsafe {
-        match plan_shell_verb(is_lnk(path), run_as_admin) {
+        match plan_shell_verb(is_lnk(&clean), run_as_admin) {
             ShellVerbPlan::LinkRunAs => {
                 let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
                 sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -109,8 +110,7 @@ pub(crate) unsafe fn shell_execute_path(hw: HWND, path: &Path, params: Option<&s
                 sei.nShow = SW_SHOWNORMAL;
                 let ok = ShellExecuteExW(&mut sei) != 0;
                 if try_fallback_after_ex(ok, windows_sys::Win32::Foundation::GetLastError()) {
-                    let r = ShellExecuteW(hw, w("runas").as_ptr(), file.as_ptr(), params_ptr, dir_ptr, SW_SHOWNORMAL);
-                    if try_default_verb(r as isize, windows_sys::Win32::Foundation::GetLastError()) {
+                    if !winrust_common::launch::run_as_admin(hw as _, &clean, params, clean.parent()) {
                         ShellExecuteW(hw, ptr::null(), file.as_ptr(), params_ptr, dir_ptr, SW_SHOWNORMAL);
                     }
                 }

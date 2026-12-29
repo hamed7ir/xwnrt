@@ -4055,7 +4055,7 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             }
         }
         Pick::Item(2) if file => {
-            ShellExecuteW(null_mut(), wide("runas").as_ptr(), app.1.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            let _ = winrust_common::launch::run_as_admin(null_mut(), std::path::Path::new(&path), None, None);
             true
         }
         Pick::Item(3) if file => {

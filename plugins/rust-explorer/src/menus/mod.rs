@@ -125,11 +125,16 @@ fn script_verbs(path: &Path) -> (bool, bool) {
 }
 
 fn run_verb(h: HWND, path: &Path, verb: &str) {
-    let (f, v) = (w(&path.to_string_lossy()), w(verb));
-    let dir = path.parent().map(|d| w(&d.to_string_lossy()));
+    if verb.eq_ignore_ascii_case("runas") {
+        let _ = winrust_common::launch::run_as_admin(h as _, path, None, None);
+        return;
+    }
+    let clean = winrust_common::launch::clean_dos_path(path);
+    let (f, v) = (w(&clean.to_string_lossy()), w(verb));
+    let dir = clean.parent().map(|d| w(&d.to_string_lossy()));
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
     sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    if is_lnk(path) { sei.fMask = SEE_MASK_INVOKEIDLIST; } // resolve shell-link context verbs
+    sei.fMask = 0x0000_0100 | if is_lnk(&clean) { SEE_MASK_INVOKEIDLIST } else { 0 }; // SEE_MASK_NOASYNC
     sei.hwnd = h;
     sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.nShow = SW_SHOWNORMAL;
     sei.lpDirectory = dir.as_ref().map_or(ptr::null(), |d| d.as_ptr());

@@ -11,7 +11,7 @@ use windows_sys::Win32::{
     },
     UI::{
         Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP},
-        Shell::{DefSubclassProc, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass, ShellExecuteW},
+        Shell::{DefSubclassProc, SHFILEINFOW, SHGFI_ICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SetWindowSubclass},
         WindowsAndMessaging::*,
     },
 };
@@ -842,9 +842,7 @@ unsafe fn context_menu(h: HWND, i: i32, x: i32, y: i32, keyboard: bool) {
         Pick::Item(MI_OPEN) => launch(i),
         Pick::Item(MI_RUNAS) => {
             super::close_all(None);
-            let w = draw::wide(&path);
-            let verb = draw::wide("runas");
-            ShellExecuteW(h, verb.as_ptr(), w.as_ptr(), null(), null(), SW_SHOWNORMAL);
+            let _ = winrust_common::launch::run_as_admin(null_mut(), std::path::Path::new(&path), None, None);
         }
         Pick::Item(MI_PIN) => crate::fly::start_toggle(&path),
         Pick::Item(MI_LOCATION) => winrust_common::reveal(&path),

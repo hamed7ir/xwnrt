@@ -1,15 +1,33 @@
 //! Console, terminal, VS Code, shortcut target, and shared menu label helpers.
 use crate::*;
 
+/// Starts `exe` with `args` through `ShellExecuteExW(SEE_MASK_NOASYNC)` with no working directory so Windows
+/// initializes a fresh console cleanly even on Windows 10 15035 when `CreateProcessW` fails.
+fn open_console_shell(exe: &Path, args: &str) -> bool {
+    let (f, a, v) = (w(&exe.to_string_lossy()), w(args), w("open"));
+    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    sei.fMask = 0x0000_0100 | 0x0000_0400; // SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI
+    sei.lpVerb = v.as_ptr();
+    sei.lpFile = f.as_ptr();
+    sei.lpParameters = if args.is_empty() { ptr::null() } else { a.as_ptr() };
+    sei.nShow = SW_SHOWNORMAL;
+    unsafe { ShellExecuteExW(&mut sei) != 0 }
+}
+
 /// Opens a command prompt in `dir`.
 pub(crate) fn open_cmd(dir: &Path) {
+    let clean = winrust_common::launch::clean_dos_path(dir);
     let comspec = env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
-    let d = dir.to_string_lossy();
+    let d = clean.to_string_lossy();
     // cmd refuses a network folder as its current folder and opens in C:\Windows: `pushd` gives the folder a drive letter
-    let _ = match system32().filter(|_| d.starts_with(r"\\") && !d.starts_with(r"\\?\")) {
+    let res = match system32().filter(|_| d.starts_with(r"\\")) {
         Some(sys) => spawn_console(Path::new(&comspec), &cmd_args(&d), &sys, SW_SHOWNORMAL),
-        None => spawn_console(Path::new(&comspec), "", dir, SW_SHOWNORMAL),
+        None => spawn_console(Path::new(&comspec), "", &clean, SW_SHOWNORMAL),
     };
+    if res.is_err() {
+        let _ = open_console_shell(Path::new(&comspec), &cmd_args(&d));
+    }
 }
 
 /// Starts the console program `exe` with `args` in `dir`, in a console of its own and with that console's input and output.
@@ -17,7 +35,13 @@ pub(crate) fn open_cmd(dir: &Path) {
 pub(crate) fn spawn_console(exe: &Path, args: &str, dir: &Path, show: i32) -> std::io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::Threading::{CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTF_USESHOWWINDOW, STARTUPINFOW};
-    let (mut cmd, cwd) = (w(&format!("\"{}\" {args}", exe.display())), w(&dir.to_string_lossy()));
+    let clean_dir = winrust_common::launch::clean_dos_path(dir);
+    let cmd_str = if args.is_empty() {
+        format!("\"{}\"", exe.display())
+    } else {
+        format!("\"{}\" {args}", exe.display())
+    };
+    let (mut cmd, cwd) = (w(&cmd_str), w(&clean_dir.to_string_lossy()));
     unsafe {
         let mut si: STARTUPINFOW = std::mem::zeroed();
         si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -56,21 +80,32 @@ pub(crate) fn system32() -> Option<PathBuf> {
 /// Windows PowerShell in `dir`.
 pub(crate) fn open_ps(h: HWND, dir: &Path) {
     let Some(sys) = system32() else { return };
-    if let Err(e) = spawn_console(&sys.join(POWERSHELL), "", dir, SW_SHOWNORMAL) { warn(h, &e.to_string()); }
+    let clean = winrust_common::launch::clean_dos_path(dir);
+    let exe = sys.join(POWERSHELL);
+    if let Err(e) = spawn_console(&exe, "", &clean, SW_SHOWNORMAL) {
+        let args = format!("-NoExit -Command \"{}\"", ps_cd(&clean.to_string_lossy()));
+        if !open_console_shell(&exe, &args) {
+            warn(h, &e.to_string());
+        }
+    }
 }
 
 /// cmd or Windows PowerShell as administrator in `dir` (UAC asks), by full path from System32. An elevated System32
 /// program starts in System32 whatever folder is asked for, so the folder goes in its arguments.
 pub(crate) fn open_admin(h: HWND, dir: &Path, ps: bool) {
     let Some(sys) = system32() else { return };
-    let d = dir.to_string_lossy();
+    let clean = winrust_common::launch::clean_dos_path(dir);
+    let d = clean.to_string_lossy();
     let (exe, args) = if ps { (sys.join(POWERSHELL), format!("-NoExit -Command \"{}\"", ps_cd(&d))) } else { (sys.join("cmd.exe"), cmd_args(&d)) };
-    let (f, a, v, cwd) = (w(&exe.to_string_lossy()), w(&args), w("runas"), w(&d));
-    let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-    sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-    sei.hwnd = h;
-    sei.lpVerb = v.as_ptr(); sei.lpFile = f.as_ptr(); sei.lpParameters = a.as_ptr(); sei.lpDirectory = cwd.as_ptr(); sei.nShow = SW_SHOWNORMAL;
-    unsafe { ShellExecuteExW(&mut sei) }; // "No" in the prompt: nothing opens, nothing to report
+    if winrust_common::launch::elevated() {
+        if spawn_console(&exe, &args, &sys, SW_SHOWNORMAL).is_ok() {
+            return;
+        }
+        if open_console_shell(&exe, &args) {
+            return;
+        }
+    }
+    let _ = winrust_common::launch::run_as_admin(h as _, &exe, Some(&args), None);
 }
 
 pub(crate) fn cmd_admin_label() -> &'static str { t!("Открыть cmd от имени администратора", "Open cmd as administrator", ar: "فتح cmd كمسؤول", ja: "管理者としてコマンド プロンプトを開く", pt: "Abrir cmd como administrador", zh: "以管理员身份打开命令提示符", es: "Abrir cmd como administrador", de: "cmd als Administrator öffnen", fr: "Ouvrir l’invite de commandes en tant qu’administrateur", tr: "cmd'yi yönetici olarak aç", tw: "以系統管理員身分開啟命令提示字元", uk: "Відкрити cmd від імені адміністратора") }
