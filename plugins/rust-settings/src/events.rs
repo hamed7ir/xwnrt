@@ -72,10 +72,21 @@ pub(crate) unsafe fn on_gesture(hwnd: HWND, wp: WPARAM, lp: LPARAM) -> LRESULT {
             };
         }
         let dpi = APP.with_borrow(|a| a.dpi.max(96) as u32);
-        if let Some(dy) = winrust_common::touch::vertical_pan_logical(hwnd, lp, dpi) {
+        if let Some((dy, start_x)) = winrust_common::touch::vertical_pan_logical_at(hwnd, lp, dpi) {
             if dy != 0 {
-                APP.with_borrow_mut(|a| a.hover = None);
-                clamp_scroll(hwnd, dy);
+                let on_sidebar = start_x >= 0 && start_x < SIDE * dpi as i32 / 96;
+                if on_sidebar {
+                    let mut rc: RECT = std::mem::zeroed();
+                    GetClientRect(hwnd, &mut rc);
+                    APP.with_borrow_mut(|a| {
+                        let max = sidebar::max_scroll(&sidebar::entries(&a.pages, &a.nav_query), rc.bottom * 96 / a.dpi.max(1));
+                        a.nav_scroll = (a.nav_scroll + dy).clamp(0, max);
+                        a.nav_hover = None;
+                    });
+                } else {
+                    APP.with_borrow_mut(|a| a.hover = None);
+                    clamp_scroll(hwnd, dy);
+                }
                 InvalidateRect(hwnd, null(), 0);
             }
             0

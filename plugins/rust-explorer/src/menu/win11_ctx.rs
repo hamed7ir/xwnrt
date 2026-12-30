@@ -84,11 +84,23 @@ pub(crate) unsafe fn item_menu(h: HWND, _dir: &Path, paths: &[PathBuf], extra: &
         if !desk() && on(C::OpenTab) { m.item(MENU_OPEN_TAB, "\u{E7C3}", open_tab_label()); }
         if on(C::OpenWin) { m.item(OPEN_NEW_WIN, "\u{E8A7}", t!("Открыть в новом окне", "Open in new window", ja: "新しいウィンドウで開く", pt: "Abrir em nova janela", zh: "在新窗口中打开")); }
     }
+    let runas_file = one.is_some_and(|p| {
+        p.is_file() && (menus::script_verbs(p).0 || link_target(p).as_deref().is_some_and(|t| t.is_file() && menus::script_verbs(t).0))
+    });
     match Shell::items(h, paths) {
         Some(s) => {
             m.shell(s);
             if paths.len() == 1 {
-                m.intercept(&["runas"]);
+                m.intercept(&["runas", "runasuser"]);
+            }
+            if runas_file {
+                // Replace the Shell's own "Run as administrator" with MENU_RUNAS so .exe/.cmd/.bat/.ps1/.msi/.lnk
+                // always route through our elevated launcher (fixing 15035 IContextMenu::InvokeCommand failures and
+                // adding Run as administrator for .ps1/.msi where Windows Shell omits the verb).
+                m.hide_verbs(&["runas", "runasuser"]);
+                for label in ["Run as administrator", "Запуск от имени администратора"] {
+                    m.hide_label(label);
+                }
             }
         }
         None if folder.is_none() => {
@@ -98,6 +110,9 @@ pub(crate) unsafe fn item_menu(h: HWND, _dir: &Path, paths: &[PathBuf], extra: &
             }
         }
         None => {}
+    }
+    if runas_file {
+        m.item(MENU_RUNAS, "\u{E7EF}", t!("Запуск от имени администратора", "Run as administrator", ar: "تشغيل كمسؤول", ja: "管理者として実行", pt: "Executar como administrador", zh: "以管理员身份运行", es: "Ejecutar como administrador", de: "Als Administrator ausführen", fr: "Exécuter en tant qu’administrateur", tr: "Yönetici olarak çalıştır", tw: "以系統管理員身分執行", ko: "관리자 권한으로 실행", uk: "Запуск від імені адміністратора", pl: "Uruchom jako administrator"));
     }
     ctx_shell::filter_items(&mut m, mask, paths, folder, one, extra, shortcut);
     m.ctxitems_mask(mask);
@@ -174,7 +189,9 @@ unsafe fn finish_item_menu(h: HWND, mut m: Menu, mask: u64, folder: Option<&Path
     m.clean_seps();
     if !m.has_items() { return (Some(sh::MenuChoice::Dismissed), share_entries); }
 
-    let choice = match wm::popup(h, m, At::Point(at.x, at.y)) {
+    let picked = wm::popup(h, m, At::Point(at.x, at.y));
+    winrust_common::launch::runas_trace(&format!("win11_ctx item_menu pick={picked:?} one={one:?}"));
+    let choice = match picked {
         Pick::None => sh::MenuChoice::Dismissed,
         Pick::Item(OPEN_NEW_WIN) => {
             if let Some(p) = folder { let _ = std::process::Command::new(env::current_exe().unwrap_or_default()).arg(p).spawn(); }
@@ -190,7 +207,7 @@ unsafe fn finish_item_menu(h: HWND, mut m: Menu, mask: u64, folder: Option<&Path
             return (None, share_entries);
         }
         Pick::Item(id) => sh::MenuChoice::Custom(id),
-        Pick::Verb(ref v) if v.eq_ignore_ascii_case("runas") && one.is_some() => sh::MenuChoice::Custom(MENU_RUNAS),
+        Pick::Verb(ref v) if (v.eq_ignore_ascii_case("runas") || v.eq_ignore_ascii_case("runasuser")) && one.is_some() => sh::MenuChoice::Custom(MENU_RUNAS),
         Pick::Verb(_) => sh::MenuChoice::Shell { mutates: true },
         Pick::Ran(_) => sh::MenuChoice::Shell { mutates: true },
     };
@@ -258,7 +275,7 @@ pub(crate) unsafe fn track_bg(h: HWND, hm: HMENU, dir: &Path, real_dir: bool, pt
         if let Some(s) = Shell::background(h, dir) {
             out.sep();
             out.shell(s);
-            out.intercept(&["cmd", "powershell"]);
+            out.intercept(&["cmd", "powershell", "cmdadmin", "cmdasadmin", "powershelladmin", "powershellasadmin"]);
             for ci in [C::Terminal, C::CmdPrompt, C::CmdAdmin, C::PsAdmin, C::VsCode] {
                 ctx_shell::filter(&mut out, mask, ci, false);
             }
@@ -273,11 +290,14 @@ pub(crate) unsafe fn track_bg(h: HWND, hm: HMENU, dir: &Path, real_dir: bool, pt
     ITEMS.with_borrow_mut(Vec::clear);
     if !out.has_items() { return 0; }
     let pick = wm::popup(h, out, At::Point(pt.x, pt.y));
+    winrust_common::launch::runas_trace(&format!("win11_ctx track_bg pick={pick:?} dir={dir:?}"));
     PostMessageW(h, WM_NULL, 0, 0);
     match pick {
         Pick::Item(id) => id as i32,
         Pick::Verb(ref v) if v.eq_ignore_ascii_case("cmd") => 17,
+        Pick::Verb(ref v) if v.eq_ignore_ascii_case("cmdadmin") || v.eq_ignore_ascii_case("cmdasadmin") => 33,
         Pick::Verb(ref v) if v.eq_ignore_ascii_case("powershell") => { open_ps(h, dir); 0 }
+        Pick::Verb(ref v) if v.eq_ignore_ascii_case("powershelladmin") || v.eq_ignore_ascii_case("powershellasadmin") => 34,
         Pick::Ran(_) => { reload_kept(h); 0 }
         _ => 0,
     }

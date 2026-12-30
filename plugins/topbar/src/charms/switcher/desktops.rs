@@ -470,6 +470,8 @@ pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
 unsafe fn refresh(window: HWND) {
     place(window, with(|state| state.fade), true);
     InvalidateRect(window, null(), 0);
+    // Commit card borders in the same frame as DwmUpdateThumbnailProperties so thumbnails never outrun chrome.
+    UpdateWindow(window);
 }
 
 pub(super) unsafe fn paint(dc: HDC) {

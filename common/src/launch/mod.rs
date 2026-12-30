@@ -264,6 +264,7 @@ pub fn open_files_with(exe: &str, args: &str, files: &[String]) -> bool {
 /// callers that ran `FreeConsole()` do not fail `Command::spawn` with `ERROR_INVALID_HANDLE`.
 fn runas_basic(arg: &str, dir: Option<&Path>) -> bool {
     use std::{os::windows::process::CommandExt, process::Stdio};
+    runas_trace(&format!("WARNING: falling back to runas /trustlevel:0x20000 for {arg}"));
     any_machine(|machine| {
         let mut c = Command::new(system_program("runas"));
         c.args(machine).args(["/trustlevel:0x20000", arg]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -340,10 +341,28 @@ pub fn executable_cmdline(exe: &Path, args: &str) -> bool {
     c.spawn().is_ok()
 }
 
-/// This process really has admin rights: the Administrators group is on. The "basic user" token says it is elevated too
-/// (High integrity), but there the group is deny-only.
+/// This process really has admin rights: both the Administrators group is active (`IsUserAnAdmin`)
+/// and the process token is actually elevated (`TokenElevation.TokenIsElevated != 0`).
 pub fn elevated() -> bool {
-    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    unsafe {
+        if windows_sys::Win32::UI::Shell::IsUserAnAdmin() == 0 {
+            return false;
+        }
+        let mut tok: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenElevation, &mut elev as *mut _ as *mut _, size_of::<TOKEN_ELEVATION>() as u32, &mut len);
+        CloseHandle(tok);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
 }
 
 /// Strips extended-length `\\?\` / `\\?\UNC\` prefixes that `ShellExecuteExW`, `cmd.exe`, and PowerShell
@@ -356,6 +375,22 @@ pub fn clean_dos_path(p: &Path) -> std::path::PathBuf {
         std::path::PathBuf::from(rest)
     } else {
         p.to_path_buf()
+    }
+}
+
+/// Appends a single diagnostic line to `%LOCALAPPDATA%\WinRust\runas-trace.log` (capped at 64 KiB)
+/// so elevation issues on devices like Windows 10 ARM32 Build 15035 can be diagnosed without a debugger.
+pub fn runas_trace(msg: &str) {
+    use std::io::Write;
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return };
+    let dir = std::path::PathBuf::from(base).join("WinRust");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("runas-trace.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 65_536) {
+        let _ = std::fs::remove_file(&path);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        let _ = writeln!(f, "[pid={}] {msg}", std::process::id());
     }
 }
 
@@ -381,14 +416,32 @@ pub fn run_as_admin(hwnd: *mut core::ffi::c_void, path: &Path, params: Option<&s
     let ext = clean.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let is_lnk = ext == "lnk";
     let is_batch = matches!(ext.as_str(), "bat" | "cmd");
+    let is_ps1 = ext == "ps1";
+    let is_msi = ext == "msi";
     let already_admin = elevated();
 
     let (target_file, target_params) = if is_batch && params.is_none_or(|s| s.is_empty()) {
-        (system_program("cmd.exe"), format!("/c \"{}\"", clean.display()))
+        if let Some(d) = clean_dir.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            (system_program("cmd.exe"), format!("/V:OFF /S /C \"pushd \"{}\" & \"{}\"{}\"", d.display(), clean.display(), ""))
+        } else {
+            (system_program("cmd.exe"), format!("/V:OFF /S /C \"\"{}\"{}\"", clean.display(), ""))
+        }
+    } else if is_ps1 && params.is_none_or(|s| s.is_empty()) {
+        let ps_escape = |s: &str| s.replace('\'', "''");
+        let ps_path = ps_escape(&clean.to_string_lossy());
+        let cmd = if let Some(d) = clean_dir.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+            format!("-NoProfile -ExecutionPolicy Bypass -Command \"Set-Location -LiteralPath '{}'; & '{}'\"", ps_escape(&d.to_string_lossy()), ps_path)
+        } else {
+            format!("-NoProfile -ExecutionPolicy Bypass -File \"{}\"", clean.display())
+        };
+        (system_program(r"WindowsPowerShell\v1.0\powershell.exe"), cmd)
+    } else if is_msi && params.is_none_or(|s| s.is_empty()) {
+        (system_program("msiexec.exe"), format!("/i \"{}\"", clean.display()))
     } else {
         (clean.to_string_lossy().into_owned(), params.unwrap_or("").to_string())
     };
     let verb_str = if already_admin { "open" } else { "runas" };
+    runas_trace(&format!("run_as_admin start: already_admin={already_admin} verb={verb_str} file={target_file} params={target_params} dir={:?}", clean_dir));
     let (v, f, a) = (wide(verb_str), wide(&target_file), wide(&target_params));
     let d_w = clean_dir.as_ref().filter(|p| !p.as_os_str().is_empty()).map(|p| wide(&p.to_string_lossy()));
     let a_ptr = if target_params.is_empty() { null() } else { a.as_ptr() };
@@ -397,7 +450,7 @@ pub fn run_as_admin(hwnd: *mut core::ffi::c_void, path: &Path, params: Option<&s
     unsafe {
         let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
         sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if is_lnk { SEE_MASK_INVOKEIDLIST } else { 0 };
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if is_lnk && target_params.is_empty() { SEE_MASK_INVOKEIDLIST } else { 0 };
         sei.hwnd = hwnd as _;
         sei.lpVerb = v.as_ptr();
         sei.lpFile = f.as_ptr();
@@ -405,9 +458,14 @@ pub fn run_as_admin(hwnd: *mut core::ffi::c_void, path: &Path, params: Option<&s
         sei.lpDirectory = d_ptr;
         sei.nShow = SW_SHOWNORMAL;
         if ShellExecuteExW(&mut sei) != 0 {
+            let h1 = sei.hInstApp;
+            runas_trace(&format!("run_as_admin attempt1 OK hInst={h1:?}"));
             return true;
         }
-        if GetLastError() == ERROR_CANCELLED {
+        let err1 = GetLastError();
+        let h1 = sei.hInstApp;
+        runas_trace(&format!("run_as_admin attempt1 FAIL err={err1} hInst={h1:?}"));
+        if err1 == ERROR_CANCELLED {
             return false;
         }
         // Retry with NULL hwnd/lpDirectory + SEE_MASK_INVOKEIDLIST (fixes ERROR_INVALID_PARAMETER on 15035
@@ -422,19 +480,27 @@ pub fn run_as_admin(hwnd: *mut core::ffi::c_void, path: &Path, params: Option<&s
         retry.lpDirectory = null();
         retry.nShow = SW_SHOWNORMAL;
         if ShellExecuteExW(&mut retry) != 0 {
+            let h2 = retry.hInstApp;
+            runas_trace(&format!("run_as_admin attempt2 OK hInst={h2:?}"));
             return true;
         }
-        if GetLastError() == ERROR_CANCELLED {
+        let err2 = GetLastError();
+        let h2 = retry.hInstApp;
+        runas_trace(&format!("run_as_admin attempt2 FAIL err={err2} hInst={h2:?}"));
+        if err2 == ERROR_CANCELLED {
             return false;
         }
         if already_admin {
             // Default verb fallback when already elevated (some types have no explicit "open" verb).
             retry.lpVerb = null();
             if ShellExecuteExW(&mut retry) != 0 {
+                runas_trace("run_as_admin attempt3(default-verb) OK");
                 return true;
             }
         }
-        ShellExecuteW(null_mut(), v.as_ptr(), f.as_ptr(), a_ptr, null(), SW_SHOWNORMAL) as isize > 32
+        let hinst = ShellExecuteW(null_mut(), v.as_ptr(), f.as_ptr(), a_ptr, null(), SW_SHOWNORMAL) as isize;
+        runas_trace(&format!("run_as_admin ShellExecuteW fallback hInst={hinst}"));
+        hinst > 32
     }
 }
 

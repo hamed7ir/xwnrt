@@ -46,7 +46,11 @@ pub(super) unsafe fn bg_layer(hwnd: HWND, wdc: HDC, cr: RECT) -> HDC {
     let p = pal();
     let flat = crate::opt(Opt::FlatBar) != 0;
     let (own_key, own_wr) = super::frosted::bar_own_state(hwnd);
-    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], atmosphere::texture_key(), SCALE.get().to_bits(), flat, own_key));
+    let glass_key = {
+        let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+        (winrust_common::glass::per_pixel_now(), winrust_common::glass::accent_tint(), winrust_common::glass::effective() as u8)
+    };
+    let key = key_of((cr.right, h, vert(), at_top(), i18n::style::side() == i18n::style::Side::Left, style().light(), format!("{:?}", style()), [p.bg, p.text, p.line, p.accent], atmosphere::texture_key(), SCALE.get().to_bits(), flat, (own_key, glass_key)));
     let (mut dc, mut bmp, k) = BG.get();
     if k == key && !dc.is_null() {
         return dc;
@@ -226,9 +230,9 @@ pub(crate) unsafe fn glass_bar_sync(hwnd: HWND) -> bool {
         g::live_watch(hwnd, false);
     }
     thread_local! {
-        static SIG: RefCell<HashMap<isize, (bool, u8, u8, bool, u32, bool)>> = RefCell::new(HashMap::new());
+        static SIG: RefCell<HashMap<isize, (bool, u8, u8, bool, u32, u32, bool)>> = RefCell::new(HashMap::new());
     }
-    let sig = (on, g::glass() as u8, eff as u8, g::accent_tint(), pal().bg, style().light());
+    let sig = (on, g::glass() as u8, eff as u8, g::accent_tint(), pal().bg, pal().accent, style().light());
     // Primary and secondary bars each need their own first apply, even when their settings signatures match.
     let prev = SIG.with_borrow(|s| s.get(&(hwnd as isize)).copied());
     // per_pixel is cheap and self-heals WS_EX_LAYERED if something re-added it since the last frame.

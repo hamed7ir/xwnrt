@@ -69,9 +69,9 @@ mod warm_chrome {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetMessageW, GetShellWindow,
         GetWindow, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, SetTimer,
-        SetWindowPos, ShowWindow, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GW_HWNDPREV,
-        MSG, OBJID_WINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE,
-        WM_TIMER,
+        SetWindowPos, ShowWindowAsync, TranslateMessage, CHILDID_SELF, EVENT_OBJECT_SHOW, GW_HWNDPREV,
+        MSG, OBJID_WINDOW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING,
+        SWP_NOSIZE, SW_HIDE, WM_TIMER,
     };
 
     const WINEVENT_OUTOFCONTEXT: u32 = 0;
@@ -138,7 +138,7 @@ mod warm_chrome {
     fn suppress_one_shell_overlay(h: HWND) {
         if is_action_center_or_taskview(h) && unsafe { IsWindowVisible(h) != 0 } {
             crate::shell::log(&format!("warm: hiding Windows overlay window {:X}", h as usize));
-            unsafe { ShowWindow(h, SW_HIDE) };
+            unsafe { ShowWindowAsync(h, SW_HIDE) };
         }
     }
 
@@ -169,7 +169,15 @@ mod warm_chrome {
             return;
         }
         unsafe {
-            SetWindowPos(h, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            SetWindowPos(
+                h,
+                after,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
+            );
         }
     }
 
@@ -177,18 +185,25 @@ mod warm_chrome {
         let Some(sp) = shell_pid() else { return };
         let ours = unsafe { FindWindowW(wide("Progman").as_ptr(), wide("rs-desktop").as_ptr()) };
         let ours = if !ours.is_null() && pid_of(ours) != sp { ours } else { null_mut() };
-        for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
-            for t in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp) {
-                if unsafe { IsWindowVisible(t) } != 0 {
-                    unsafe { ShowWindow(t, SW_HIDE) };
+        // When topbar is running, let topbar alone hide Explorer's taskbar so two processes never
+        // ping-pong ShowWindow/SetWindowPos on Shell_TrayWnd (which stalls Explorer's UI thread and
+        // leaves UWP apps frozen on Build 15035). Never call SetWindowPos(Shell_TrayWnd, Progman):
+        // stripping WS_EX_TOPMOST from Shell_TrayWnd makes Explorer repeatedly re-show it.
+        if !crate::shell::bar_up() {
+            for cls in ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"] {
+                for t in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp) {
+                    if unsafe { IsWindowVisible(t) } != 0 {
+                        unsafe { ShowWindowAsync(t, SW_HIDE) };
+                    }
                 }
-                place_under(t, ours);
             }
         }
         if !ours.is_null() {
             for cls in ["Progman", "WorkerW"] {
                 for d in top_level(cls).into_iter().filter(|&h| pid_of(h) == sp && h != ours) {
-                    place_under(d, ours);
+                    if unsafe { IsWindowVisible(d) } != 0 {
+                        place_under(d, ours);
+                    }
                 }
             }
         }
@@ -201,7 +216,7 @@ mod warm_chrome {
             suppress_one_shell_overlay(h);
             if Some(pid_of(h)) == shell_pid() {
                 let cls = class_of(h);
-                if cls == "Progman" || cls == "WorkerW" || cls.starts_with("Shell_TrayWnd") {
+                if cls == "Progman" || cls == "WorkerW" || (!crate::shell::bar_up() && cls.starts_with("Shell_TrayWnd")) {
                     suppress_explorer_chrome();
                 }
             }
@@ -222,7 +237,7 @@ mod warm_chrome {
             suppress_explorer_chrome();
             suppress_shell_overlays();
             SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, null_mut(), Some(on_show), 0, 0, WINEVENT_OUTOFCONTEXT);
-            SetTimer(null_mut(), 1, 1000, None);
+            SetTimer(null_mut(), 1, 4000, None);
             let mut msg: MSG = std::mem::zeroed();
             while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
                 if msg.message == WM_TIMER {

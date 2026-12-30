@@ -37,7 +37,7 @@ use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 pub(super) mod tiledata;
 use tiledata as td;
 
-const TURN_MS: u64 = 350; // the slide of a turn
+const TURN_MS: u64 = 520; // Metrology-inspired smooth slide/turn duration
 
 /// True during the short slide of a live-tile wave turn (timer 2 then repaints fully rather than partial hover rects).
 pub(super) fn turning_now() -> bool {
@@ -46,7 +46,7 @@ pub(super) fn turning_now() -> bool {
     }
     TURN_T0.get() != 0 && unsafe { now_ms() }.saturating_sub(TURN_T0.get()) < TURN_MS
 }
-const WAVES: usize = 3; // wave w turns every 6 + w seconds
+const WAVES: usize = 5; // wave w turns every 6 + w seconds (0..4 s stagger when staggered_flips is on)
 
 // ---------------------------------------------------------------- what was read
 
@@ -80,6 +80,7 @@ pub(super) enum Kind {
     None,
     Calendar,
     Clock,
+    NowPlaying,
 }
 
 /// What one app shows (cached per path until a new read arrives).
@@ -213,7 +214,7 @@ fn read_all() {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
     let mut apps: HashMap<String, td::AppTiles> = HashMap::new();
     let mut ok = true;
-    match td::read_db(&td::db_path(), &["tile", "badge"]) {
+    match td::read_db(&td::db_path(), &["tile", "badge", "toast"]) {
         Ok(rows) => apps = td::build(&rows, td::now_filetime(), &local.join("Packages")),
         Err(_) => {
             // busy / locked right now: keep what is shown and try again at the next read (the signature stays old)
@@ -367,7 +368,7 @@ pub(super) fn tick() -> bool {
         start_read(); // the thread compares the signature and stops at once when nothing changed
     }
     let (seen, stamp) = BUILTIN.get();
-    if seen && stamp != minute_stamp() {
+    if seen && stamp != builtin_stamp_now() {
         ch = true;
     }
     let mask = MASK.get();
@@ -491,7 +492,8 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
         }
         tiles = keys.iter().find_map(|k| lv.apps.get(k)).cloned();
     }
-    let e: Look = Arc::new(Entry { tiles, kind: kind_of(&name), path, hash: fnv(&app.1), uwp });
+    let kind = if tiles.as_ref().is_some_and(|t| t.now_playing) { Kind::NowPlaying } else { kind_of(&name) };
+    let e: Look = Arc::new(Entry { tiles, kind, path, hash: fnv(&app.1), uwp });
     KEYS.with_borrow_mut(|k| {
         if k.len() > 400 {
             k.clear();
@@ -531,7 +533,11 @@ impl Entry {
         }
         match &self.tiles {
             Some(t) if t.has_faces() => !t.faces[si].is_empty(),
-            _ => self.kind != Kind::None,
+            _ => match self.kind {
+                Kind::None => false,
+                Kind::NowPlaying => now_playing_face().is_some(),
+                Kind::Calendar | Kind::Clock => true,
+            },
         }
     }
 }
@@ -556,7 +562,7 @@ pub(super) fn gpu_tile_state(app: &(String, Vec<u16>), sz: TileSize) -> u64 {
     let (n, builtin_stamp) = match &look.tiles {
         Some(t) if t.has_faces() => (t.faces[si].len(), 0u32),
         _ => {
-            let stamp = minute_stamp();
+            let stamp = builtin_stamp_now();
             BUILTIN.set((true, stamp));
             (1usize, stamp)
         }
@@ -564,7 +570,11 @@ pub(super) fn gpu_tile_state(app: &(String, Vec<u16>), sz: TileSize) -> u64 {
     if n == 0 {
         return (live_gen << 2) | (off << 1) | has_badge;
     }
-    let wave = (look.hash % WAVES as u64) as usize;
+    let wave = if crate::charms::settings::tiles_flags().staggered_flips {
+        (look.hash % WAVES as u64) as usize
+    } else {
+        0
+    };
     if n > 1 {
         MASK.set(MASK.get() | (1 << wave));
     }
@@ -578,7 +588,8 @@ pub(super) fn gpu_tile_state(app: &(String, Vec<u16>), sz: TileSize) -> u64 {
             anim_step = 1 + (prog * 12.0).round() as u64;
         }
     }
-    let mut h = live_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cur << 32) ^ (anim_step << 24) ^ (builtin_stamp as u64);
+    let flip_3d = crate::charms::settings::tiles_flags().livetile_3d as u64;
+    let mut h = live_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (cur << 32) ^ (anim_step << 24) ^ (flip_3d << 23) ^ (builtin_stamp as u64);
     h ^= (off << 1) | has_badge;
     h
 }
@@ -612,7 +623,93 @@ pub(super) fn toggle(path: &str) {
     });
 }
 
+fn custom_feed_path(path: &str) -> PathBuf {
+    let low = path.to_ascii_lowercase();
+    let h = low.bytes().fold(0xcbf29ce484222325u64, |acc, b| (acc ^ b as u64).wrapping_mul(0x100000001b3));
+    feed_dir().join(format!("custom-{h:016x}.txt"))
+}
+
+pub(super) fn has_custom_feed(path: &str) -> bool {
+    custom_feed_path(path).is_file()
+}
+
+/// Attaches or clears a Metrology-style custom live-tile feed (`nowplaying` or `gallery`) for any app tile.
+pub(super) fn set_custom_feed(path: &str, mode: Option<&str>) {
+    let file = custom_feed_path(path);
+    match mode {
+        Some(directive) => {
+            let _ = std::fs::create_dir_all(feed_dir());
+            let _ = std::fs::write(&file, format!("app={path}\n{directive}\n"));
+            // Make sure this app isn't suppressed in the live-off list.
+            let p = path.to_lowercase();
+            OFF.with_borrow_mut(|o| {
+                if o.remove(&p) {
+                    let mut v: Vec<&String> = o.iter().collect();
+                    v.sort();
+                    let _ = std::fs::write(off_file(), v.iter().map(|s| format!("{s}\n")).collect::<String>());
+                }
+            });
+        }
+        None => {
+            let _ = std::fs::remove_file(&file);
+        }
+    }
+    if let Ok(mut s) = LAST_SIG.lock() {
+        *s = 0;
+    }
+    start_read();
+    super::invalidate_starts();
+}
+
 // ---------------------------------------------------------------- built-in faces
+
+fn now_playing_face() -> Option<td::Face> {
+    let m = crate::quick::MEDIA.lock().ok()?.clone()?;
+    let title = m.title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let mut lines = vec![td::Line {
+        text: title.to_string(),
+        style: td::Style::Base,
+        subtle: false,
+        wrap: true,
+        max_lines: 2,
+    }];
+    let artist = m.artist.trim();
+    if !artist.is_empty() {
+        lines.push(td::Line {
+            text: artist.to_string(),
+            style: td::Style::Caption,
+            subtle: true,
+            wrap: false,
+            max_lines: 1,
+        });
+    }
+    lines.push(td::Line {
+        text: if m.playing { "Playing".to_string() } else { "Paused".to_string() },
+        style: td::Style::Caption,
+        subtle: true,
+        wrap: false,
+        max_lines: 1,
+    });
+    Some(td::Face { lines, image: None, brand: true })
+}
+
+fn now_playing_stamp() -> u32 {
+    let Some(m) = crate::quick::MEDIA.lock().ok().and_then(|g| g.clone()) else {
+        return 0;
+    };
+    let mut h = 0x811c9dc5u32;
+    for b in m.title.bytes().chain([0]).chain(m.artist.bytes()).chain([m.playing as u8]) {
+        h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+fn builtin_stamp_now() -> u32 {
+    minute_stamp() ^ now_playing_stamp()
+}
 
 fn minute_stamp() -> u32 {
     unsafe {
@@ -630,14 +727,19 @@ unsafe fn date_text(st: &SYSTEMTIME, fmt: Option<&str>, flags: u32) -> String {
     if n <= 1 { String::new() } else { String::from_utf16_lossy(&b[..n as usize - 1]) }
 }
 
-/// The clock / calendar face of this minute (built once per minute, not per paint).
+/// The clock / calendar / now-playing face (rebuilt when the minute or playing track changes).
 fn builtin_cached(kind: Kind) -> Arc<td::Face> {
-    let stamp = minute_stamp();
+    let stamp = builtin_stamp_now();
     if let Some(f) = BFACE.with_borrow(|b| b.as_ref().filter(|b| b.0 == kind && b.1 == stamp).map(|b| b.2.clone())) {
         BUILTIN.set((true, stamp));
         return f;
     }
-    let f = Arc::new(builtin_face(kind));
+    let f = Arc::new(if kind == Kind::NowPlaying {
+        BUILTIN.set((true, stamp));
+        now_playing_face().unwrap_or_default()
+    } else {
+        builtin_face(kind)
+    });
     BFACE.with_borrow_mut(|b| *b = Some((kind, stamp, f.clone())));
     f
 }
@@ -648,7 +750,7 @@ fn builtin_face(kind: Kind) -> td::Face {
     unsafe {
         let mut st: SYSTEMTIME = zeroed();
         GetLocalTime(&mut st);
-        BUILTIN.set((true, minute_stamp()));
+        BUILTIN.set((true, builtin_stamp_now()));
         let lines = match kind {
             Kind::Calendar => vec![
                 ln(date_text(&st, Some("dddd"), 0), td::Style::Subtitle, false),
@@ -874,7 +976,11 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
     }
     let (rw, rh) = (rc.right - rc.left, rc.bottom - rc.top);
     let k = rw as f32 / if sz == TileSize::Medium { 150.0 } else { 310.0 };
-    let wave = (look.hash % WAVES as u64) as usize;
+    let wave = if crate::charms::settings::tiles_flags().staggered_flips {
+        (look.hash % WAVES as u64) as usize
+    } else {
+        0
+    };
     if n > 1 {
         MASK.set(MASK.get() | 1 << wave);
     }
@@ -894,7 +1000,7 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
         let rg = if rad > 0 && !style().square() { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad) } else { CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom) };
         ExtSelectClipRgn(dc, rg, RGN_AND);
         DeleteObject(rg as _);
-        if moving && !image && faces[cur].brand {
+        if moving && !image && faces[cur].brand && !crate::charms::settings::tiles_flags().livetile_3d {
             // sliding text goes under the brand line, not over it
             IntersectClipRect(dc, rc.left, rc.top, rc.right, rc.bottom - pad - ipx - pad / 2);
         }
@@ -902,10 +1008,45 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
     let lvr = lv.as_deref();
     if moving {
         BUSY.set(true);
-        let e = ease_out(prog);
-        draw_one(dc, lvr, &faces[(cur + n - 1) % n], rc, -(e * rh as f32) as i32, k, ink, base, ipx);
-        OVER.set(false);
-        draw_one(dc, lvr, &faces[cur], rc, ((1.0 - e) * rh as f32) as i32, k, ink, base, ipx);
+        if crate::charms::settings::tiles_flags().livetile_3d && rw > 0 && rh > 0 {
+            // Metrology TurnFaces: 2-half 3D card turn meeting edge-on at t=0.5 (outgoing 0°->90°, incoming -90°->0°).
+            let (face, scale_y) = if prog < 0.5 {
+                let u = (prog * 2.0).clamp(0.0, 1.0);
+                let a = (u * u * (3.0 - 2.0 * u)) * std::f32::consts::FRAC_PI_2;
+                (&faces[(cur + n - 1) % n], a.cos().max(0.02))
+            } else {
+                let v = ((prog - 0.5) * 2.0).clamp(0.0, 1.0);
+                let a = (1.0 - (1.0 - (1.0 - v).powi(3))) * std::f32::consts::FRAC_PI_2;
+                (&faces[cur], a.cos().max(0.02))
+            };
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, rw, rh);
+            if !mem.is_null() && !bmp.is_null() {
+                let old = SelectObject(mem, bmp);
+                let local = RECT { left: 0, top: 0, right: rw, bottom: rh };
+                fill(mem, local, base, 0);
+                SetBkMode(mem, TRANSPARENT as i32);
+                OVER.set(false);
+                draw_one(mem, lvr, face, local, 0, k, ink, base, ipx);
+                let dh = ((rh as f32 * scale_y).round() as i32).max(1);
+                let dy = rc.top + (rh - dh) / 2;
+                fill(dc, rc, mix(base, 0, 0.25), 0);
+                SetStretchBltMode(dc, HALFTONE);
+                StretchBlt(dc, rc.left, dy, rw, dh, mem, 0, 0, rw, rh, SRCCOPY);
+                SelectObject(mem, old);
+                DeleteObject(bmp as _);
+                DeleteDC(mem);
+            } else {
+                if !mem.is_null() { DeleteDC(mem); }
+                if !bmp.is_null() { DeleteObject(bmp as _); }
+                draw_one(dc, lvr, face, rc, 0, k, ink, base, ipx);
+            }
+        } else {
+            let e = if prog >= 1.0 { 1.0 } else { 1.0 - 2.0f32.powf(-6.0 * prog) };
+            draw_one(dc, lvr, &faces[(cur + n - 1) % n], rc, -(e * rh as f32) as i32, k, ink, base, ipx);
+            OVER.set(false);
+            draw_one(dc, lvr, &faces[cur], rc, ((1.0 - e) * rh as f32) as i32, k, ink, base, ipx);
+        }
     } else {
         draw_one(dc, lvr, &faces[cur], rc, 0, k, ink, base, ipx);
     }

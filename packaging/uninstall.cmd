@@ -1,5 +1,5 @@
 @echo off
-rem Cleanly uninstalls xwnrt 0.9.0 and restores the stock Windows shell:
+rem Cleanly uninstalls xwnrt 0.9.1 and restores the stock Windows shell:
 rem   1. unregisters the custom file picker and stops the upstream companion
 rem   2. runs WinRust.exe rollback --yes to remove installed components and tasks
 rem   3. restores explorer.exe if not running
@@ -15,7 +15,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-choice /c yn /m "Uninstall xwnrt 0.9.0 and restore the stock Windows shell"
+choice /c yn /m "Uninstall xwnrt 0.9.1 and restore the stock Windows shell"
 if errorlevel 2 (
   echo Nothing changed.
   pause

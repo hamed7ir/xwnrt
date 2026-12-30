@@ -103,11 +103,12 @@ pub enum Badge {
     Glyph(Glyph),
 }
 
-/// What one app shows: faces per tile size (0 medium, 1 wide, 2 large) and the badge.
+/// What one app shows: faces per tile size (0 medium, 1 wide, 2 large), badge, and optional live Now Playing mode.
 #[derive(Clone, Debug, Default)]
 pub struct AppTiles {
     pub faces: [Vec<Face>; 3],
     pub badge: Option<Badge>,
+    pub now_playing: bool,
 }
 
 impl AppTiles {
@@ -684,11 +685,61 @@ pub fn family_of(aumid: &str) -> &str {
     aumid.split_once('!').map(|p| p.0).unwrap_or("")
 }
 
+/// Parses a Windows `<toast>` XML notification as a fallback live-tile face (text lines + optional hero/appLogoOverride image).
+pub fn parse_toast(xml: &str, family: &str, packages: &Path) -> Option<Face> {
+    let root = parse_xml(xml)?;
+    if root.name != "toast" {
+        return None;
+    }
+    let visual = root.find("visual")?;
+    let binding = visual.find("binding")?;
+    let mut lines: Vec<Line> = Vec::new();
+    let mut image: Option<Img> = None;
+    let mut stack: Vec<&Node> = vec![binding];
+    while let Some(n) = stack.pop() {
+        for k in n.kids.iter().rev() {
+            stack.push(k);
+        }
+        if n.name == "text" {
+            let t = n.text.trim();
+            if !t.is_empty() && lines.len() < 4 {
+                let first = lines.is_empty();
+                lines.push(Line {
+                    text: t.to_string(),
+                    style: if first { Style::Base } else { Style::Body },
+                    subtle: !first && lines.len() >= 2,
+                    wrap: true,
+                    max_lines: if first { 2 } else { 3 },
+                });
+            }
+        } else if n.name == "image" && image.is_none() {
+            let placement = n.attr("placement").unwrap_or("");
+            let place = if placement.eq_ignore_ascii_case("hero") {
+                Place::Background
+            } else if placement.eq_ignore_ascii_case("applogooverride") {
+                Place::Inline
+            } else {
+                Place::Inline
+            };
+            if let Some(src) = n.attr("src") {
+                if let Some(p) = resolve_image(src, "", family, packages, false) {
+                    image = Some(Img { path: p, place, overlay: 30, idx: usize::MAX });
+                }
+            }
+        }
+    }
+    if lines.is_empty() && image.is_none() {
+        return None;
+    }
+    Some(Face { lines, image, brand: true })
+}
+
 /// Database rows -> per app (lower-case AUMID) the tile queue and the badge. Expired rows are skipped, newest first, at
-/// most 5 tile notifications per app.
+/// most 5 tile notifications per app. Apps with no explicit `"tile"` notifications fall back to up to 5 recent `"toast"` rows.
 pub fn build(rows: &[Row], now: i64, packages: &Path) -> HashMap<String, AppTiles> {
     let mut m: HashMap<String, AppTiles> = HashMap::new();
     let mut count: HashMap<String, u8> = HashMap::new();
+    let mut toasts: HashMap<String, Vec<Face>> = HashMap::new();
     let mut ordered: Vec<&Row> = rows.iter().collect();
     ordered.sort_by(|a, b| b.arrival.cmp(&a.arrival));
     for r in ordered {
@@ -717,7 +768,26 @@ pub fn build(rows: &[Row], now: i64, packages: &Path) -> HashMap<String, AppTile
                     e.badge = parse_badge(&xml);
                 }
             }
+            "toast" => {
+                let list = toasts.entry(key).or_default();
+                if list.len() < 5 {
+                    if let Some(f) = parse_toast(&xml, family_of(&r.aumid), packages) {
+                        list.push(f);
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+    for (key, tfaces) in toasts {
+        if tfaces.is_empty() {
+            continue;
+        }
+        let e = m.entry(key).or_default();
+        if !e.has_faces() {
+            for slot in e.faces.iter_mut() {
+                slot.extend(tfaces.iter().cloned());
+            }
         }
     }
     m.retain(|_, v| v.has_faces() || matches!(v.badge, Some(b) if b != Badge::None));
@@ -727,6 +797,184 @@ pub fn build(rows: &[Row], now: i64, packages: &Path) -> HashMap<String, AppTile
         }
     }
     m
+}
+
+// ---------------------------------------------------------------- custom live-tile sources (Metrology-inspired)
+
+fn parse_gallery_faces(dir_str: &str) -> Vec<Face> {
+    let dir = Path::new(dir_str.trim());
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut paths: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "jpg" | "jpeg" | "png" | "bmp"))
+        })
+        .take(32)
+        .collect();
+    paths.sort();
+    paths
+        .into_iter()
+        .take(5)
+        .filter_map(|p| {
+            let s = p.to_str()?;
+            let resolved = resolve_image(s, "", "", Path::new(""), true)?;
+            Some(Face {
+                lines: Vec::new(),
+                image: Some(Img { path: resolved, place: Place::Background, overlay: 15, idx: usize::MAX }),
+                brand: true,
+            })
+        })
+        .collect()
+}
+
+fn parse_notes_text(text: &str) -> Vec<Face> {
+    let mut faces = Vec::new();
+    let mut cur = Face { brand: true, ..Default::default() };
+    let push = |cur: &mut Face, faces: &mut Vec<Face>| {
+        let f = std::mem::replace(cur, Face { brand: true, ..Default::default() });
+        if !f.lines.is_empty() && faces.len() < 5 {
+            faces.push(f);
+        }
+    };
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.is_empty() {
+            push(&mut cur, &mut faces);
+            continue;
+        }
+        if let Some(h) = l.strip_prefix("# ") {
+            if !cur.lines.is_empty() {
+                push(&mut cur, &mut faces);
+            }
+            cur.lines.push(Line { text: h.trim().to_string(), style: Style::Subtitle, subtle: false, wrap: true, max_lines: 2 });
+        } else if let Some(h) = l.strip_prefix("## ") {
+            cur.lines.push(Line { text: h.trim().to_string(), style: Style::Base, subtle: false, wrap: true, max_lines: 2 });
+        } else if cur.lines.len() < 4 {
+            let first = cur.lines.is_empty();
+            cur.lines.push(Line {
+                text: l.trim_start_matches(['-', '*', ' ']).to_string(),
+                style: if first { Style::Base } else { Style::Body },
+                subtle: false,
+                wrap: true,
+                max_lines: if first { 2 } else { 3 },
+            });
+        }
+    }
+    push(&mut cur, &mut faces);
+    faces
+}
+
+fn parse_notes_faces(path_str: &str) -> Vec<Face> {
+    let p = Path::new(path_str.trim());
+    if p.is_file() {
+        if std::fs::metadata(p).map(|m| m.len() <= 128 * 1024).unwrap_or(false) {
+            if let Ok(b) = std::fs::read(p) {
+                return parse_notes_text(&decode_payload(&b));
+            }
+        }
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(p) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|f| f.is_file() && f.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("txt")))
+        .take(16)
+        .collect();
+    files.sort();
+    let mut out = Vec::new();
+    for f in files.into_iter().take(5) {
+        if std::fs::metadata(&f).map(|m| m.len() <= 64 * 1024).unwrap_or(false) {
+            if let Ok(b) = std::fs::read(&f) {
+                if let Some(first) = parse_notes_text(&decode_payload(&b)).into_iter().next() {
+                    out.push(first);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn format_ics_dt(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('Z');
+    if s.len() >= 8 && s[..8].chars().all(|c| c.is_ascii_digit()) {
+        let date = format!("{}-{}-{}", &s[0..4], &s[4..6], &s[6..8]);
+        if s.len() >= 13 && s.as_bytes()[8] == b'T' {
+            return format!("{date} {}:{}", &s[9..11], &s[11..13]);
+        }
+        return date;
+    }
+    s.to_string()
+}
+
+pub fn parse_ics_text(text: &str) -> Vec<Face> {
+    let mut faces = Vec::new();
+    let mut in_event = false;
+    let (mut summary, mut dtstart, mut location) = (String::new(), String::new(), String::new());
+    for raw in text.lines() {
+        let l = raw.trim();
+        if l.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            summary.clear();
+            dtstart.clear();
+            location.clear();
+        } else if l.eq_ignore_ascii_case("END:VEVENT") {
+            if in_event && !summary.is_empty() && faces.len() < 5 {
+                let mut lines = vec![Line { text: summary.clone(), style: Style::Base, subtle: false, wrap: true, max_lines: 2 }];
+                if !dtstart.is_empty() {
+                    lines.push(Line { text: format_ics_dt(&dtstart), style: Style::Caption, subtle: true, wrap: false, max_lines: 1 });
+                }
+                if !location.is_empty() {
+                    lines.push(Line { text: location.clone(), style: Style::Caption, subtle: true, wrap: false, max_lines: 1 });
+                }
+                faces.push(Face { lines, image: None, brand: true });
+            }
+            in_event = false;
+        } else if in_event {
+            if let Some((k, v)) = l.split_once(':') {
+                let key = k.split(';').next().unwrap_or(k).to_ascii_uppercase();
+                match key.as_str() {
+                    "SUMMARY" => summary = v.replace("\\,", ",").replace("\\n", " ").trim().to_string(),
+                    "DTSTART" => dtstart = v.trim().to_string(),
+                    "LOCATION" => location = v.replace("\\,", ",").trim().to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    faces
+}
+
+pub fn parse_rss_xml(xml: &str) -> Vec<Face> {
+    let Some(root) = parse_xml(xml) else { return Vec::new() };
+    let mut faces = Vec::new();
+    let items: Vec<&Node> = if root.name == "feed" {
+        root.kids.iter().filter(|k| k.name == "entry").collect()
+    } else if let Some(ch) = root.find("channel") {
+        ch.kids.iter().filter(|k| k.name == "item").collect()
+    } else {
+        root.kids.iter().filter(|k| k.name == "item" || k.name == "entry").collect()
+    };
+    for it in items.into_iter().take(5) {
+        let title = it.find("title").map(|n| n.text.trim()).unwrap_or("");
+        let desc = it.find("description").or_else(|| it.find("summary")).map(|n| n.text.trim()).unwrap_or("");
+        if title.is_empty() && desc.is_empty() {
+            continue;
+        }
+        let mut lines = Vec::new();
+        if !title.is_empty() {
+            lines.push(Line { text: title.to_string(), style: Style::Base, subtle: false, wrap: true, max_lines: 2 });
+        }
+        if !desc.is_empty() {
+            lines.push(Line { text: desc.to_string(), style: Style::Caption, subtle: true, wrap: true, max_lines: 2 });
+        }
+        faces.push(Face { lines, image: None, brand: true });
+    }
+    faces
 }
 
 // ---------------------------------------------------------------- the feed folder
@@ -759,6 +1007,27 @@ pub fn parse_feed(file_stem: &str, text: &str) -> (String, AppTiles) {
             t.badge = parse_badge_value(v);
         } else if low.starts_with("app=") {
             app = l[4..].trim().to_string();
+        } else if low.starts_with("nowplaying=") {
+            let v = l[11..].trim();
+            t.now_playing = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+        } else if low.starts_with("gallery=") {
+            faces.extend(parse_gallery_faces(&l[8..]));
+        } else if low.starts_with("notes=") {
+            faces.extend(parse_notes_faces(&l[6..]));
+        } else if low.starts_with("ics=") {
+            let p = Path::new(l[4..].trim());
+            if std::fs::metadata(p).map(|m| m.len() <= 256 * 1024).unwrap_or(false) {
+                if let Ok(b) = std::fs::read(p) {
+                    faces.extend(parse_ics_text(&decode_payload(&b)));
+                }
+            }
+        } else if low.starts_with("rss=") {
+            let p = Path::new(l[4..].trim());
+            if std::fs::metadata(p).map(|m| m.len() <= 256 * 1024).unwrap_or(false) {
+                if let Ok(b) = std::fs::read(p) {
+                    faces.extend(parse_rss_xml(&decode_payload(&b)));
+                }
+            }
         } else if low.starts_with("image=") || low.starts_with("peek=") {
             let (k, v) = l.split_once('=').unwrap();
             let place = if k.eq_ignore_ascii_case("peek") { Place::Peek } else { Place::Background };
@@ -801,7 +1070,7 @@ pub fn read_feed_dir(dir: &Path) -> HashMap<String, AppTiles> {
         let Ok(text) = std::fs::read(&p).map(|b| decode_payload(&b)) else { continue };
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let (k, t) = parse_feed(stem, &text);
-        if t.has_faces() || t.badge.is_some_and(|b| b != Badge::None) {
+        if t.has_faces() || t.badge.is_some_and(|b| b != Badge::None) || t.now_playing {
             m.insert(k, t);
         }
     }
@@ -889,6 +1158,21 @@ pub fn selftest() -> Result<(), String> {
     let m = build(&rows, 1000, pk);
     let a = m.get("fam.app!app").ok_or("build key")?;
     chk(a.faces[0].len() == 5 && a.badge == Some(Badge::Num(4)), "queue of five, badge")?;
+    // toast fallback when an app has no explicit tile rows
+    let toast_xml = r#"<toast><visual><binding template="ToastGeneric"><text>New Message</text><text>Hello from toast</text><image placement="hero" src="ms-appdata:///local/hero.png"/></binding></visual></toast>"#;
+    let t_rows = vec![Row { aumid: "Toast.Only!App".into(), kind: "toast".into(), payload: toast_xml.as_bytes().to_vec(), expiry: 0, arrival: 10 }];
+    let tm = build(&t_rows, 1000, pk);
+    let ta = tm.get("toast.only!app").ok_or("toast fallback key")?;
+    chk(ta.faces[0].len() == 1 && ta.faces[0][0].lines[0].text == "New Message" && ta.faces[0][0].image.is_some(), "toast fallback")?;
+    // custom live-tile sources: nowplaying, ics, rss, notes
+    let (_, np) = parse_feed("Spotify", "nowplaying=1\n");
+    chk(np.now_playing, "nowplaying directive")?;
+    let ics = parse_ics_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Team Sync\nDTSTART:20261230T140000Z\nLOCATION:Room 2\nEND:VEVENT\nEND:VCALENDAR\n");
+    chk(ics.len() == 1 && ics[0].lines[0].text == "Team Sync" && ics[0].lines[1].text == "2026-12-30 14:00", "ics parse")?;
+    let rss = parse_rss_xml("<rss><channel><item><title>Headline 1</title><description>Summary 1</description></item></channel></rss>");
+    chk(rss.len() == 1 && rss[0].lines[0].text == "Headline 1", "rss parse")?;
+    let notes = parse_notes_text("# Todo\n- Buy milk\n\nSecond note\n");
+    chk(notes.len() == 2 && notes[0].lines[0].text == "Todo" && notes[1].lines[0].text == "Second note", "notes parse")?;
     Ok(())
 }
 

@@ -1,15 +1,15 @@
 @echo off
-rem Installs xwnrt 0.9.0 (Windows 11 x64 / Windows 10 ARM32 Build 15035):
+rem Installs xwnrt 0.9.1 (Windows 11 x64 / Windows 10 ARM32 Build 15035):
 rem   1. turns optional file pickers OFF if previously registered
 rem   2. rolls back any previously installed WinRust/xwnrt and verifies removal
 rem   3. moves old settings and leftovers to a timestamped backup folder (nothing deleted)
-rem   4. installs the full xwnrt 0.9.0 suite with recommended defaults
+rem   4. installs the full xwnrt 0.9.1 suite with recommended defaults
 rem Pure batch + native exes only.
 setlocal enableextensions
 set "PATH=%SystemRoot%\System32;%SystemRoot%"
 set "KIT=%~dp0"
 set "LOGDIR=%ProgramData%\plugin-launcher"
-set "LOG=%LOGDIR%\install-0.9.0.log"
+set "LOG=%LOGDIR%\install-0.9.1.log"
 
 rem Build a locale-safe alphanumeric timestamp (strips /, \, :, ., comma, and spaces on all Windows locales)
 set "STAMP=%DATE%-%TIME%-%RANDOM%"
@@ -39,9 +39,9 @@ if not exist "%LOGDIR%" mkdir "%LOGDIR%" >nul 2>&1
 if not defined TEMP set "TEMP=%LOGDIR%"
 if not exist "%TEMP%" mkdir "%TEMP%" >nul 2>&1
 >>"%LOG%" echo.
->>"%LOG%" echo ===== xwnrt 0.9.0 install %STAMP% from %KIT%
+>>"%LOG%" echo ===== xwnrt 0.9.1 install %STAMP% from %KIT%
 
-echo This installs xwnrt 0.9.0:
+echo This installs xwnrt 0.9.1:
 echo   rust-search    - NTFS File Search (Alt+Space + Search charm backend)
 echo   rtaskmgr-win32 - Task Manager
 echo   topbar         - Taskbar, GPU Start (8.1 / 10 / 11 / 7) and Charms
@@ -66,7 +66,7 @@ echo   - Windows 11-style right-click context menu
 echo   - Custom xwnrt file picker (with a "Windows dialog" button inside)
 echo   - Auto-update OFF
 echo.
-choice /c yn /m "Install xwnrt 0.9.0"
+choice /c yn /m "Install xwnrt 0.9.1"
 if errorlevel 2 (
   echo Nothing changed.
   pause
@@ -146,7 +146,7 @@ if defined MOVE_FAILED goto movefail
 if not exist "%OLD%" call :say   Fresh system: no old settings or leftovers to move
 
 call :blank
-call :say 4. Installing xwnrt 0.9.0 suite
+call :say 4. Installing xwnrt 0.9.1 suite
 call :winrust install rust-search rtaskmgr-win32 topbar rust-explorer wiztree photoview rust-settings rust-shortcuts wintools --yes
 if errorlevel 1 goto installfail
 
@@ -190,7 +190,7 @@ echo --- Restarting topbar...
 call :restart_bar
 
 echo.
-echo xwnrt 0.9.0 installation complete.
+echo xwnrt 0.9.1 installation complete.
 echo Previous data (if any) was backed up to: %OLD%
 echo Install log: %LOG%
 echo.

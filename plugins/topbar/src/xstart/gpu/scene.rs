@@ -126,6 +126,8 @@ pub(crate) struct SceneQuad {
     pub(crate) w: i32,
     pub(crate) h: i32,
     pub(crate) scale: f32,
+    /// Normalized press offset `(nx, ny)` in `-1..=1` for Metrology `AddTilt` 3D press perspective.
+    pub(crate) tilt: Option<(f32, f32)>,
     pub(crate) opacity: f32,
     pub(crate) placeholder: bool,
     pub(crate) focus_ring: bool,
@@ -154,6 +156,7 @@ pub(crate) struct HomeScene {
     pub(crate) foot_key: u64,
     pub(crate) accent: u32,
     pub(crate) focus_stroke: f32,
+    pub(crate) alpha_tiles: bool,
     pub(crate) placeholder: Option<(i32, i32, i32, i32)>,
     pub(crate) captions: Vec<SceneCaption>,
     pub(crate) tiles: Vec<SceneQuad>,
@@ -201,6 +204,7 @@ pub(crate) fn render_home(
                 )?;
                 cap_bmps.push((cap, bmp));
             }
+            let tile_alpha = alpha_glass || scene.alpha_tiles;
             let mut tile_bmps: Vec<(&SceneQuad, Option<ID2D1Bitmap1>)> = Vec::with_capacity(scene.tiles.len());
             for q in &scene.tiles {
                 if q.w <= 0 || q.h <= 0 {
@@ -208,7 +212,7 @@ pub(crate) fn render_home(
                 }
                 let bmp = if q.placeholder {
                     None
-                } else if alpha_glass {
+                } else if tile_alpha {
                     Some(c.faces.get_or_paint_overlay(
                         &d2,
                         &mut c.scratch,
@@ -230,7 +234,7 @@ pub(crate) fn render_home(
                 tile_bmps.push((q, bmp));
             }
             let lifted_bmp = if let Some(lq) = scene.lifted.as_ref().filter(|q| q.w > 0 && q.h > 0) {
-                let bmp = if alpha_glass {
+                let bmp = if tile_alpha {
                     c.faces.get_or_paint_overlay(
                         &d2,
                         &mut c.scratch,
@@ -309,16 +313,55 @@ pub(crate) fn render_home(
         }
 
         for (q, bmp) in &tile_bmps {
-            let rc = rect_f(q.x, q.y, q.w, q.h);
+            let scaled = (q.scale - 1.0).abs() > 0.001;
+            let rc = if scaled { scaled_rect_around(q.x, q.y, q.w, q.h, q.scale) } else { rect_f(q.x, q.y, q.w, q.h) };
+            let interp = if scaled || q.tilt.is_some() { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
             if let Some(b) = bmp {
-                d2.DrawBitmap(
-                    b as &ID2D1Bitmap,
-                    Some(&rc),
-                    q.opacity,
-                    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                    None,
-                );
+                if let Some((nx, ny)) = q.tilt {
+                    // Metrology AddTilt: perspective m34 = -1/800, maxDeg = clamp(480/max(w,h), 2, 10), scale 0.97.
+                    let card_w = rc.right - rc.left;
+                    let card_h = rc.bottom - rc.top;
+                    let max_deg = (480.0 / card_w.max(card_h).max(1.0)).clamp(2.0, 10.0);
+                    let angle = (nx * max_deg).to_radians();
+                    let cos_a = angle.cos();
+                    let sin_a = angle.sin();
+                    let cx = (rc.left + rc.right) * 0.5;
+                    let cy = (rc.top + rc.bottom) * 0.5 + ny * 2.0;
+                    let half_h = card_h * 0.5;
+                    let z_eye = 800.0f32;
+                    let (sw, sh) = (q.w.max(1) as f32, q.h.max(1) as f32);
+                    const SLICES: usize = 12;
+                    for i in 0..SLICES {
+                        let u0 = i as f32 / SLICES as f32;
+                        let u1 = (i + 1) as f32 / SLICES as f32;
+                        let um = (u0 + u1) * 0.5;
+                        let lx0 = (u0 - 0.5) * card_w;
+                        let lx1 = (u1 - 0.5) * card_w;
+                        let lxm = (um - 0.5) * card_w;
+                        let p0 = z_eye / (z_eye + lx0 * sin_a).max(200.0);
+                        let p1 = z_eye / (z_eye + lx1 * sin_a).max(200.0);
+                        let pm = z_eye / (z_eye + lxm * sin_a).max(200.0);
+                        let sx0 = cx + lx0 * cos_a * p0;
+                        let sx1 = cx + lx1 * cos_a * p1;
+                        let dst = D2D_RECT_F {
+                            left: sx0.min(sx1),
+                            top: cy - half_h * pm,
+                            right: sx0.max(sx1) + 0.5,
+                            bottom: cy + half_h * pm,
+                        };
+                        let src = D2D_RECT_F { left: u0 * sw, top: 0.0, right: u1 * sw, bottom: sh };
+                        d2.DrawBitmap(b as &ID2D1Bitmap, Some(&dst), q.opacity, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                    }
+                } else {
+                    d2.DrawBitmap(
+                        b as &ID2D1Bitmap,
+                        Some(&rc),
+                        q.opacity,
+                        interp,
+                        None,
+                        None,
+                    );
+                }
                 if q.hover_alpha > 0.01 {
                     brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: q.hover_alpha });
                     d2.FillRectangle(&rc, &brush);
@@ -364,6 +407,131 @@ pub(crate) fn render_home(
             super::device::drop_shared();
         }
         return Err(super::failure("d2d-home-end-draw", e.code()));
+    }
+    presenter.present_swapchain()
+}
+
+pub(crate) struct LaunchFlipScene {
+    pub(crate) screen_w: i32,
+    pub(crate) screen_h: i32,
+    pub(crate) bg_key: u64,
+    pub(crate) front_key: u64,
+    pub(crate) front_w: i32,
+    pub(crate) front_h: i32,
+    pub(crate) back_key: u64,
+    pub(crate) back_w: i32,
+    pub(crate) back_h: i32,
+    pub(crate) cx: f32,
+    pub(crate) cy: f32,
+    pub(crate) card_w: f32,
+    pub(crate) card_h: f32,
+    pub(crate) angle_rad: f32,
+    pub(crate) show_back: bool,
+}
+
+/// Renders the Windows 8.1 Start tile launch as a true 3D perspective Y-axis card flip on D2D1:
+/// pure Start background (no other tiles/header) + front tile rotating 0°->90° then back splash
+/// rotating -90°->0° while expanding to 100% fullscreen. Works on D3D11 FL 9_1 (ARM32) and x64.
+pub(crate) fn render_launch_flip(
+    presenter: &mut Presenter,
+    scene: &LaunchFlipScene,
+    paint_bg: impl FnOnce(HDC, i32, i32),
+    paint_front: impl FnOnce(HDC, i32, i32),
+    paint_back: impl FnOnce(HDC, i32, i32),
+) -> Result<(), String> {
+    let w = scene.screen_w.max(1) as u32;
+    let h = scene.screen_h.max(1) as u32;
+    presenter.resize(w, h)?;
+    let d2 = presenter.d2().clone();
+    let alpha_glass = presenter.is_alpha();
+
+    let (bg_bmp, card_bmp, src_w, src_h) = SCENE_CACHE.with_borrow_mut(|c| -> Result<_, String> {
+        let bg_bmp = if alpha_glass {
+            None
+        } else {
+            Some(c.bg.get_or_paint(&d2, &mut c.scratch, scene.bg_key, w, h, paint_bg)?)
+        };
+        let (card_bmp, sw, sh) = if scene.show_back {
+            let bw = scene.back_w.max(1) as u32;
+            let bh = scene.back_h.max(1) as u32;
+            let b = c.faces.get_or_paint(&d2, &mut c.scratch, scene.back_key, bw, bh, paint_back)?;
+            (b, bw as f32, bh as f32)
+        } else {
+            let fw = scene.front_w.max(1) as u32;
+            let fh = scene.front_h.max(1) as u32;
+            let b = c.faces.get_or_paint(&d2, &mut c.scratch, scene.front_key, fw, fh, paint_front)?;
+            (b, fw as f32, fh as f32)
+        };
+        Ok((bg_bmp, card_bmp, sw, sh))
+    })?;
+
+    let screen_rc = rect_f(0, 0, scene.screen_w, scene.screen_h);
+    let z_eye = (scene.screen_w.max(scene.screen_h) as f32 * 1.45).max(800.0);
+    let cos_a = scene.angle_rad.cos();
+    let sin_a = scene.angle_rad.sin();
+
+    unsafe {
+        d2.BeginDraw();
+        if let Some(bg_bmp) = &bg_bmp {
+            d2.DrawBitmap(bg_bmp as &ID2D1Bitmap, Some(&screen_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        } else {
+            let tint = glass_clear_color();
+            d2.Clear(Some(&tint));
+        }
+
+        if cos_a > 0.008 {
+            if scene.angle_rad.abs() < 0.004 {
+                let dst = D2D_RECT_F {
+                    left: scene.cx - scene.card_w * 0.5,
+                    top: scene.cy - scene.card_h * 0.5,
+                    right: scene.cx + scene.card_w * 0.5,
+                    bottom: scene.cy + scene.card_h * 0.5,
+                };
+                d2.DrawBitmap(&card_bmp as &ID2D1Bitmap, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            } else {
+                const SLICES: usize = 36;
+                let half_w = scene.card_w * 0.5;
+                let half_h = scene.card_h * 0.5;
+                for i in 0..SLICES {
+                    let u0 = i as f32 / SLICES as f32;
+                    let u1 = (i + 1) as f32 / SLICES as f32;
+                    let um = (u0 + u1) * 0.5;
+                    let lx0 = (u0 - 0.5) * scene.card_w;
+                    let lx1 = (u1 - 0.5) * scene.card_w;
+                    let lxm = (um - 0.5) * scene.card_w;
+                    let p0 = z_eye / (z_eye + lx0 * sin_a).max(z_eye * 0.25);
+                    let p1 = z_eye / (z_eye + lx1 * sin_a).max(z_eye * 0.25);
+                    let pm = z_eye / (z_eye + lxm * sin_a).max(z_eye * 0.25);
+                    let sx0 = scene.cx + lx0 * cos_a * p0;
+                    let sx1 = scene.cx + lx1 * cos_a * p1;
+                    let (left, right) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+                    if right - left < 0.15 {
+                        continue;
+                    }
+                    let dst = D2D_RECT_F {
+                        left,
+                        top: scene.cy - half_h * pm,
+                        right: right + 0.6, // 0.6 px overlap eliminates sub-pixel vertical seams
+                        bottom: scene.cy + half_h * pm,
+                    };
+                    let src = D2D_RECT_F {
+                        left: u0 * src_w,
+                        top: 0.0,
+                        right: u1 * src_w,
+                        bottom: src_h,
+                    };
+                    d2.DrawBitmap(&card_bmp as &ID2D1Bitmap, Some(&dst), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                }
+            }
+        }
+    }
+
+    let end = unsafe { d2.EndDraw(None, None) };
+    if let Err(e) = end {
+        if super::device::is_device_lost_hr(e.code()) {
+            super::device::drop_shared();
+        }
+        return Err(super::failure("d2d-launch-end-draw", e.code()));
     }
     presenter.present_swapchain()
 }

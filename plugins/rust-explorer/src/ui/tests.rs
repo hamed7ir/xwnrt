@@ -1037,14 +1037,14 @@ mod wheel_area_tests {
     #[test]
     fn ctrl_wheel_area_stops_at_the_list_edges() {
         let r = RECT { left: 100, top: 50, right: 500, bottom: 400 };
-        assert!(in_list_area(r, 100, 50));
-        assert!(in_list_area(r, 499, 399));
-        assert!(!in_list_area(r, 90, 200), "the sidebar is outside the folder area");
-        assert!(!in_list_area(r, 86, 200));
-        assert!(!in_list_area(r, 85, 200));
-        assert!(!in_list_area(r, 500, 200));
-        assert!(!in_list_area(r, 200, 400));
-        assert!(!in_list_area(r, 200, 49));
+        assert!(in_list_area(r, 100, 50, 0));
+        assert!(in_list_area(r, 499, 399, 0));
+        assert!(!in_list_area(r, 90, 200, 0), "the sidebar is outside the folder area");
+        assert!(!in_list_area(r, 86, 200, 0));
+        assert!(!in_list_area(r, 85, 200, 0));
+        assert!(!in_list_area(r, 500, 200, 0));
+        assert!(!in_list_area(r, 200, 400, 0));
+        assert!(!in_list_area(r, 200, 49, 0));
     }
 }
 

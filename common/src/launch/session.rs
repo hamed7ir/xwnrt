@@ -29,6 +29,8 @@ pub(super) fn session_donors() -> Vec<u32> {
             let rank = match name.as_str() {
                 "sihost.exe" => Some(0),
                 "explorer.exe" => Some(1),
+                "taskhostw.exe" => Some(2),
+                "ctfmon.exe" => Some(3),
                 _ => None,
             };
             let mut s = u32::MAX;
@@ -229,7 +231,8 @@ pub(super) fn as_session_user_wait(cmdline: &str, cwd: Option<&Path>, wait_ms: O
             }
             let started = spawn_for_donor(
                 leave,
-                || super::job::start_under_parent(pid, cmdline, true, cwd, false, leave),
+                || super::job::start_under_parent(pid, cmdline, true, cwd, false, leave)
+                    || (leave && super::job::start_under_parent(pid, cmdline, true, cwd, false, false)),
                 || {
                     let mut prim: HANDLE = std::ptr::null_mut();
                     if DuplicateTokenEx(tok, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) == 0 {
@@ -255,7 +258,62 @@ pub(super) fn as_session_user_wait(cmdline: &str, cwd: Option<&Path>, wait_ms: O
                 return true;
             }
         }
-        elevated_donors.into_iter().any(|pid| super::job::start_outside(pid, cmdline, true, cwd, true))
+        // Before ever falling back to `runas /trustlevel:0x20000` (which creates a High-IL deny-only Basic User
+        // token that UAC can NEVER elevate!), try our own split token's real Medium-IL linked token (`TokenLinkedToken`),
+        // and if that fails, retry any non-elevated donor under `start_under_parent(..., require_outside_job = false)`.
+        if spawn_with_linked_token(cmdline, explicit_dir.as_deref(), wait_ms) {
+            return true;
+        }
+        if leave && session_donors().into_iter().any(|pid| super::job::start_under_parent(pid, cmdline, true, cwd, false, false)) {
+            return true;
+        }
+        if elevated_donors.into_iter().any(|pid| super::job::start_outside(pid, cmdline, true, cwd, true)) {
+            return true;
+        }
+        super::runas_trace(&format!("as_session_user_wait FAILED leave={leave} donors={:?} cmd={cmdline}", session_donors()));
+        false
+    }
+}
+
+/// Spawns `cmdline` using the current elevated token's real unelevated UAC linked token (`TokenLinkedToken`).
+/// Unlike `runas /trustlevel:0x20000`, this yields a genuine Medium-integrity token that can still elevate via UAC.
+unsafe fn spawn_with_linked_token(cmdline: &str, explicit_dir: Option<&[u16]>, wait_ms: Option<u32>) -> bool {
+    use windows_sys::Win32::{
+        Foundation::HANDLE,
+        Security::{DuplicateTokenEx, GetTokenInformation, SecurityImpersonation, TOKEN_DUPLICATE, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenLinkedToken, TokenPrimary},
+        System::Threading::{GetCurrentProcess, OpenProcessToken, WaitForSingleObject},
+    };
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    unsafe {
+        let mut cur: HANDLE = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY | TOKEN_DUPLICATE, &mut cur) == 0 {
+            return false;
+        }
+        let mut linked = TOKEN_LINKED_TOKEN { LinkedToken: std::ptr::null_mut() };
+        let mut len = 0u32;
+        let got = GetTokenInformation(cur, TokenLinkedToken, &mut linked as *mut _ as *mut _, size_of::<TOKEN_LINKED_TOKEN>() as u32, &mut len) != 0
+            && !linked.LinkedToken.is_null();
+        CloseHandle(cur);
+        if !got {
+            return false;
+        }
+        let mut ok = false;
+        if token_elevation(linked.LinkedToken) == Some(false) {
+            let mut prim: HANDLE = std::ptr::null_mut();
+            if DuplicateTokenEx(linked.LinkedToken, MAXIMUM_ALLOWED, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut prim) != 0 {
+                if let Some(pi) = spawn_with_token(std::ptr::null_mut(), prim, cmdline, explicit_dir) {
+                    if let Some(ms) = wait_ms {
+                        WaitForSingleObject(pi.hProcess, ms);
+                    }
+                    CloseHandle(pi.hProcess);
+                    CloseHandle(pi.hThread);
+                    ok = true;
+                }
+                CloseHandle(prim);
+            }
+        }
+        CloseHandle(linked.LinkedToken);
+        ok
     }
 }
 
@@ -291,7 +349,9 @@ pub(super) unsafe fn spawn_with_token(
             DestroyEnvironmentBlock(env);
         }
         if ok {
-            super::job::share_access(donor, &pi);
+            if !donor.is_null() {
+                super::job::share_access(donor, &pi);
+            }
             ResumeThread(pi.hThread);
         }
         ok.then_some(pi)

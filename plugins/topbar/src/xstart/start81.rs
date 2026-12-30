@@ -64,7 +64,10 @@ const M_AB_CLEAR: u16 = 10;
 const M_AB_CUSTOMIZE: u16 = 11;
 const M_AB_SIZE0: u16 = 12; // 12..=15: Small, Medium, Wide, Large in the inline resize strip
 const M_HDR_SEARCH: u16 = 16;
-// Bottom app bar group commands live in the free 85..=91 island (above M_COLOR_CANCEL = 84, below A_GRID_OFF = 99).
+const M_AB_RUN_ADMIN: u16 = 17;
+const M_AB_UNINSTALL: u16 = 18;
+const M_AB_LIVE: u16 = 19;
+// Bottom app bar group commands live in the free 85..=95 island (above M_COLOR_CANCEL = 84, below A_GRID_OFF = 99).
 const M_AB_GRP_ONLY: u16 = 85; // remove only the group (tiles move to the Pinned group)
 const M_AB_GRP_TILES: u16 = 86; // remove group and unpin its tiles from Start
 const M_AB_GRP_NAME: u16 = 87; // rename the group
@@ -72,6 +75,8 @@ const M_AB_NEW_GROUP: u16 = 88; // start picking tiles for a new group
 const M_AB_PICK_DONE: u16 = 89; // finish picking: create the group from chosen tiles
 const M_AB_DROP_NEW: u16 = 90; // approve moving a far-outside dragged tile to a new group
 const M_AB_GRP_CANCEL: u16 = 91; // cancel the group bar / picker
+const M_AB_LIVE0: u16 = 92; // 92..=95: Now Playing, Pictures, On/Off, Clear in the inline custom live tile strip
+const M_AB_NEW_GROUP_SEL: u16 = 96; // create a new group directly from the currently selected Home tiles
 
 // ---------- group bottom-bar modes (no popup dialog boxes) ----------
 
@@ -123,6 +128,7 @@ fn set_group_bar(mode: GroupBar) {
     SEL_KEYS.with_borrow_mut(|k| k.clear());
     CUSTOMIZE_MODE.set(false);
     SIZE_MENU_OPEN.set(false);
+    LIVE_MENU_OPEN.set(false);
     SORT_MENU_OPEN.set(false);
     GROUP_BAR.set(Some(mode));
     set_power_open(false);
@@ -187,6 +193,7 @@ thread_local! {
     static CUSTOMIZE_MODE: Cell<bool> = const { Cell::new(false) };
     static GROUP_BAR: Cell<Option<GroupBar>> = const { Cell::new(None) }; // group / empty-space / far-drop bottom app bar mode
     static SIZE_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
+    static LIVE_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     static SORT_MENU_OPEN: Cell<bool> = const { Cell::new(false) };
     /// Cached Apps-view blurred backdrop: (w, h, accent, bg color, HBITMAP as isize; -1 = creation failed, use solid).
     static APPS_BG: Cell<(i32, i32, u32, u32, isize)> = const { Cell::new((0, 0, 0, 0, 0)) };
@@ -239,10 +246,38 @@ macro_rules! t8 {
     };
 }
 
-const LAUNCH_MS: u64 = 460;
+const LAUNCH_MS: u64 = 480;
+
+/// Evaluates a 1D CSS/WinRT cubic-bezier easing curve `y(t)` for control points `(x1, y1, x2, y2)` via Newton/bisection.
+fn cubic_bezier_y(t: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 || t >= 1.0 {
+        return t;
+    }
+    let sample = |u: f32, a: f32, b: f32| -> f32 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * a + 3.0 * inv * u * u * b + u * u * u
+    };
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let mut u = t;
+    for _ in 0..8 {
+        let x = sample(u, x1, x2);
+        if (x - t).abs() < 1e-4 {
+            break;
+        }
+        if x < t {
+            lo = u;
+        } else {
+            hi = u;
+        }
+        u = 0.5 * (lo + hi);
+    }
+    sample(u, y1, y2).clamp(0.0, 1.0)
+}
 
 /// A tile selected on the 8.1 home screen. The app and its painted rectangle are kept, not a list index that could change
-/// while the launch is in flight; the source bitmap is rendered once on the first animation frame.
+/// while the launch is in flight; the source and splash bitmaps are rendered once on the first animation frame.
 struct ItemLaunch {
     app: (String, Vec<u16>),
     action: Act,
@@ -250,9 +285,10 @@ struct ItemLaunch {
     size: TileSize,
     began: u64,
     bitmap: isize,
-    backdrop: isize, // pre-veiled full-screen Start backdrop HBITMAP: blitted once per frame instead of redrawing the screen
-    plain: isize,    // un-veiled full-screen Start backdrop HBITMAP: pairs with `backdrop` for the smooth fade-in veil
-    image: isize,    // cached *mut GpBitmap of `bitmap` (created once, never re-wrapped every frame)
+    splash: isize,   // back-face app splash HBITMAP (tile accent + centered crisp icon)
+    backdrop: isize, // pure Start background HBITMAP (no other tiles/header) for GDI fallback
+    plain: isize,
+    image: isize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -261,22 +297,49 @@ struct LaunchGeometry {
     cy: f32,
     half_w: f32,
     half_h: f32,
-    shear: f32,
+    angle_rad: f32,
+    show_back: bool,
 }
 
-/// Smooth upright expansion towards the screen centre (never flips negative/mirrored).
+/// Faithful Windows 8.1 two-half 3D Y-axis card flip (matching slow-motion capture + Metrology TurnFaces curves):
+/// - `t in [0, 0.48)`: front tile rotates `0° -> 90°` around Y while moving/scaling toward screen center.
+/// - `t in [0.48, 1.0]`: swaps edge-on to back splash face, rotating `-90° -> 0°` while expanding to 100% fullscreen.
 fn launch_geometry(rect: RECT, screen_w: i32, screen_h: i32, t: f32) -> LaunchGeometry {
+    const SPLIT: f32 = 0.48;
+    const HALF_PI: f32 = std::f32::consts::FRAC_PI_2;
     let t = t.clamp(0.0, 1.0);
-    let e = 1.0 - (1.0 - t).powi(3);
-    let (rw, rh) = ((rect.right - rect.left).max(1) as f32, (rect.bottom - rect.top).max(1) as f32);
-    let target = ((screen_w as f32 * 0.54 / rw).min(screen_h as f32 * 0.54 / rh)).clamp(1.35, 4.0);
-    let scale = 1.0 + (target - 1.0) * e;
-    LaunchGeometry {
-        cx: (rect.left + rect.right) as f32 / 2.0 * (1.0 - e) + screen_w as f32 / 2.0 * e,
-        cy: (rect.top + rect.bottom) as f32 / 2.0 * (1.0 - e) + screen_h as f32 / 2.0 * e,
-        half_w: rw * scale / 2.0,
-        half_h: rh * scale / 2.0,
-        shear: 0.0,
+    let sw = screen_w.max(1) as f32;
+    let sh = screen_h.max(1) as f32;
+    let rw = (rect.right - rect.left).max(1) as f32;
+    let rh = (rect.bottom - rect.top).max(1) as f32;
+    let x0 = (rect.left + rect.right) as f32 * 0.5;
+    let y0 = (rect.top + rect.bottom) as f32 * 0.5;
+    let mid_h = (sh * 0.58).max(rh * 1.4).min(sh);
+    let mid_w = (mid_h * (sw / sh)).max(rw * 1.4).min(sw);
+
+    if t < SPLIT {
+        let u = (t / SPLIT).clamp(0.0, 1.0);
+        // Metrology TurnFaces outgoing curve (0.32, 0, 0.67, 0): accelerates cleanly into edge-on 90°.
+        let angle_rad = cubic_bezier_y(u, 0.32, 0.0, 0.67, 0.0) * HALF_PI;
+        let move_e = cubic_bezier_y(u, 0.1, 0.9, 0.2, 1.0);
+        let cx = x0 + (sw * 0.5 - x0) * move_e * 0.72;
+        let cy = y0 + (sh * 0.5 - y0) * move_e * 0.72;
+        let w = rw + (mid_w - rw) * u;
+        let h = rh + (mid_h - rh) * u;
+        LaunchGeometry { cx, cy, half_w: w * 0.5, half_h: h * 0.5, angle_rad, show_back: false }
+    } else {
+        let v = ((t - SPLIT) / (1.0 - SPLIT)).clamp(0.0, 1.0);
+        // Metrology TurnFaces incoming curve (0.33, 1, 0.68, 1): decelerates from -90° to flat 0°.
+        let flip_e = cubic_bezier_y(v, 0.33, 1.0, 0.68, 1.0);
+        let angle_rad = -(1.0 - flip_e) * HALF_PI;
+        let exp_e = cubic_bezier_y(v, 0.1, 0.9, 0.2, 1.0);
+        let cx0 = x0 + (sw * 0.5 - x0) * 0.72;
+        let cy0 = y0 + (sh * 0.5 - y0) * 0.72;
+        let cx = cx0 + (sw * 0.5 - cx0) * exp_e;
+        let cy = cy0 + (sh * 0.5 - cy0) * exp_e;
+        let w = mid_w + (sw - mid_w) * exp_e;
+        let h = mid_h + (sh - mid_h) * exp_e;
+        LaunchGeometry { cx, cy, half_w: w * 0.5, half_h: h * 0.5, angle_rad, show_back: true }
     }
 }
 
@@ -296,7 +359,20 @@ pub(super) fn animate_item(app: &(String, Vec<u16>), action: Act, rect: RECT) ->
         return false;
     }
     let size = tile_size(&Data::path_of(app));
-    LAUNCH.with_borrow_mut(|l| *l = Some(ItemLaunch { app: app.clone(), action, rect, size, began: unsafe { now_ms() }, bitmap: 0, backdrop: 0, image: 0, plain: 0 }));
+    LAUNCH.with_borrow_mut(|l| {
+        *l = Some(ItemLaunch {
+            app: app.clone(),
+            action,
+            rect,
+            size,
+            began: unsafe { now_ms() },
+            bitmap: 0,
+            splash: 0,
+            backdrop: 0,
+            image: 0,
+            plain: 0,
+        })
+    });
     true
 }
 
@@ -310,6 +386,10 @@ unsafe fn free_launch_handles(launch: &mut ItemLaunch) {
         if launch.bitmap > 0 {
             DeleteObject(launch.bitmap as _);
             launch.bitmap = 0;
+        }
+        if launch.splash > 0 {
+            DeleteObject(launch.splash as _);
+            launch.splash = 0;
         }
         if launch.backdrop > 0 {
             DeleteObject(launch.backdrop as _);
@@ -451,6 +531,10 @@ pub(super) fn personalize() {
 pub(super) fn escape() -> bool {
     if SIZE_MENU_OPEN.get() {
         SIZE_MENU_OPEN.set(false);
+        return true;
+    }
+    if LIVE_MENU_OPEN.get() {
+        LIVE_MENU_OPEN.set(false);
         return true;
     }
     if SORT_MENU_OPEN.get() {
@@ -1503,6 +1587,18 @@ unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
             if !src.is_null() { DeleteDC(src); }
             if !dst.is_null() { DeleteDC(dst); }
         }
+        let rad = tile_rad();
+        let saved_clip = if rad > 0 && !style().square() {
+            let s = SaveDC(dc);
+            let rg = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad);
+            if !rg.is_null() {
+                ExtSelectClipRgn(dc, rg, RGN_AND);
+                DeleteObject(rg as _);
+            }
+            s
+        } else {
+            0
+        };
         if c.0 != 0 {
             let src = CreateCompatibleDC(dc);
             if !src.is_null() {
@@ -1521,6 +1617,9 @@ unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
             StretchBlt(dc, rc.left + 1, rc.top + 1, dw, dh, src, sx, sy, cw, ch, SRCCOPY);
             SelectObject(src, old);
             DeleteDC(src);
+        }
+        if saved_clip != 0 {
+            RestoreDC(dc, saved_clip);
         }
     } else {
         SelectObject(dc, f.glyph);
@@ -1595,6 +1694,144 @@ unsafe fn blit_launch_veil(dc: HDC, plain: isize, veiled: isize, alpha: u8, w: i
     }
 }
 
+/// Resolves the app's own tile brand color (`VisualElements.BackgroundColor`) for the 8.1 launch splash,
+/// falling back to the Start accent color for desktop apps or apps without a manifest color.
+fn launch_splash_color(app: &(String, Vec<u16>)) -> u32 {
+    let path = Data::path_of(app);
+    if let Some(aumid) = super::uwptile::appsfolder_aumid(&path) {
+        if let Some(c) = super::uwptile::brand_bg(&aumid) {
+            return c;
+        }
+    }
+    accent()
+}
+
+/// Paints the back-face app splash card (per-app brand color or tile accent + centered crisp app icon, never mirrored).
+unsafe fn paint_launch_splash(dc: HDC, app: &(String, Vec<u16>), w: i32, h: i32) {
+    let rc = RECT { left: 0, top: 0, right: w, bottom: h };
+    fill(dc, rc, launch_splash_color(app), 0);
+    let ipx = (w.min(h) / 4).clamp(sc(48), sc(128));
+    let ic = super::start::icon(&app.1, ipx);
+    if !ic.is_null() {
+        let ix = (w - ipx) / 2;
+        let iy = (h - ipx) / 2;
+        DrawIconEx(dc, ix, iy, ic, ipx, ipx, 0, null_mut(), DI_NORMAL);
+    }
+}
+
+/// GPU 60 FPS path for the Windows 8.1 3D Y-axis card flip launch animation.
+unsafe fn try_gpu_launch_flip(cx: &Ctx, f: &Fonts) -> bool {
+    use super::gpu::scene::{render_launch_flip, LaunchFlipScene};
+    use super::gpu::tiles::hash_words;
+
+    let (w, h) = (cx.w, cx.h);
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let Some((app, action, rect, size, began)) = LAUNCH.with_borrow(|slot| {
+        slot.as_ref().map(|l| (l.app.clone(), l.action, l.rect, l.size, l.began))
+    }) else {
+        return false;
+    };
+    BUSY.set(true);
+    let elapsed = now_ms().saturating_sub(began);
+    let t = (elapsed as f32 / LAUNCH_MS as f32).clamp(0.0, 1.0);
+    let g = launch_geometry(rect, w, h, t);
+    let tw = (rect.right - rect.left).max(1);
+    let th = (rect.bottom - rect.top).max(1);
+    let (back_w, back_h) = if w >= h {
+        let bw = (w / 2).clamp(320, 640);
+        let bh = ((bw as i64 * h as i64) / w.max(1) as i64).max(180) as i32;
+        (bw, bh)
+    } else {
+        let bh = (h / 2).clamp(320, 640);
+        let bw = ((bh as i64 * w as i64) / h.max(1) as i64).max(180) as i32;
+        (bw, bh)
+    };
+
+    let bgc = bg_color();
+    let p_now = PERSON.get();
+    if !p_now.desktop && !p_now.blur_only && !see_through() && imported_id(p_now.pattern).is_some() && PATTERN_BG.get().6 == 0 {
+        sync_dll();
+        sync_dll8();
+    }
+    let live = if p_now.blur_only { i18n::glass::live_gen() as u64 } else { 0 };
+    let bg_key = hash_words(&[
+        30, w as u64, h as u64, bgc as u64, accent() as u64,
+        p_now.pattern as u64, p_now.background as u64,
+        p_now.desktop as u64, p_now.blur_only as u64, see_through() as u64,
+        cached_background_key(), live, pattern_gen() as u64, PATTERN_BG.get().6 as u64,
+    ]);
+    let alpha_glass = super::host::alpha_gpu_steady();
+    let live_state = super::livetile::gpu_tile_state(&app, size);
+    let app_h = gpu_hash_u16(&app.1);
+    let front_key = hash_words(&[
+        91, app_h, size as u64, tw as u64, th as u64, accent() as u64, bgc as u64,
+        tile_glass() as u64, tile_rad() as u64, alpha_glass as u64, live_state,
+    ]);
+    let back_key = hash_words(&[92, app_h, back_w as u64, back_h as u64, launch_splash_color(&app) as u64]);
+
+    let scene = LaunchFlipScene {
+        screen_w: w,
+        screen_h: h,
+        bg_key,
+        front_key,
+        front_w: tw,
+        front_h: th,
+        back_key,
+        back_w,
+        back_h,
+        cx: g.cx,
+        cy: g.cy,
+        card_w: g.half_w * 2.0,
+        card_h: g.half_h * 2.0,
+        angle_rad: g.angle_rad,
+        show_back: g.show_back,
+    };
+
+    let res = super::host::with_gpu(|p| {
+        render_launch_flip(
+            p,
+            &scene,
+            |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                background(
+                    sdc,
+                    &Ctx { w: sw, h: sh, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() },
+                    bgc,
+                );
+            },
+            |sdc, fw, fh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                let local_rect = RECT { left: 0, top: 0, right: fw, bottom: fh };
+                fill(sdc, local_rect, bgc, 0);
+                let local = Ctx { w: fw, h: fh, view: View::Home, focus: usize::MAX, power: false, user: false, over: None, confirm: -1, note: String::new() };
+                let prev_pp = super::start::per_pixel_tiles();
+                super::start::set_per_pixel_tiles(false);
+                tile(sdc, &local, f, action, None, local_rect, &app, size);
+                super::start::set_per_pixel_tiles(prev_pp);
+                let _ = take_glass_tiles();
+            },
+            |sdc, bw, bh| {
+                let _g = super::host::host_begin_paint_g(sdc);
+                paint_launch_splash(sdc, &app, bw, bh);
+            },
+        )
+    });
+    match res {
+        Some(Ok(())) => {
+            super::host::mark_gpu_frame_presented();
+            true
+        }
+        Some(Err(e)) => {
+            super::start::open_trace(&format!("gpu-launch-error {e} fallback=gdi"));
+            super::host::drop_gpu_presenter();
+            false
+        }
+        None => false,
+    }
+}
+
 unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
     LAUNCH.with_borrow_mut(|slot| {
         let Some(launch) = slot.as_mut() else { return };
@@ -1602,7 +1839,7 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
         let t = (elapsed as f32 / LAUNCH_MS as f32).clamp(0.0, 1.0);
         // Keep BUSY armed until take_finished_item() consumes LAUNCH so the animation can never stall on screen.
         BUSY.set(true);
-        let (tw, th) = (launch.rect.right - launch.rect.left, launch.rect.bottom - launch.rect.top);
+        let (tw, th) = ((launch.rect.right - launch.rect.left).max(1), (launch.rect.bottom - launch.rect.top).max(1));
         if launch.bitmap == 0 {
             let mem = CreateCompatibleDC(dc);
             let bmp = CreateCompatibleBitmap(dc, tw, th);
@@ -1615,90 +1852,122 @@ unsafe fn paint_item_launch(dc: HDC, cx: &Ctx, f: &Fonts) {
                 let local_rect = RECT { left: 0, top: 0, right: tw, bottom: th };
                 fill(mem, local_rect, bg_color(), 0);
                 let local = Ctx { w: tw, h: th, view: View::Home, focus: usize::MAX, power: false, user: false, over: None, confirm: -1, note: String::new() };
+                let prev_pp = super::start::per_pixel_tiles();
+                super::start::set_per_pixel_tiles(false);
                 tile(mem, &local, f, launch.action, None, local_rect, &launch.app, launch.size);
-                let _ = take_glass_tiles(); // local coordinates must not leak into the full-screen glass list
+                super::start::set_per_pixel_tiles(prev_pp);
+                let _ = take_glass_tiles();
                 SelectObject(mem, old);
                 DeleteDC(mem);
                 launch.bitmap = bmp as isize;
             }
         }
-        if launch.image == 0 && launch.bitmap > 0 {
-            let mut image: *mut GpBitmap = null_mut();
-            if GdipCreateBitmapFromHBITMAP(launch.bitmap as _, null_mut(), &mut image) == 0 && !image.is_null() {
-                launch.image = image as isize;
-            }
-        }
-        if launch.backdrop == 0 && launch.plain == 0 {
-            // Compose once: capture the painted Start (its launching tile slot already empty) into `plain`, and a copy
-            // pre-veiled at 228 into `backdrop`. Later frames only blend/blit these two cached bitmaps + draw the tile.
-            let bmp_plain = CreateCompatibleBitmap(dc, cx.w, cx.h);
-            let bmp_veil = CreateCompatibleBitmap(dc, cx.w, cx.h);
-            let mem_p = CreateCompatibleDC(dc);
-            let mem_v = CreateCompatibleDC(dc);
-            if bmp_plain.is_null() || bmp_veil.is_null() || mem_p.is_null() || mem_v.is_null() {
-                for b in [bmp_plain, bmp_veil] { if !b.is_null() { DeleteObject(b as _); } }
-                for m in [mem_p, mem_v] { if !m.is_null() { DeleteDC(m); } }
-                launch.backdrop = -1;
-                launch.plain = -1;
+        let (back_w, back_h) = if cx.w >= cx.h {
+            let bw = (cx.w / 2).clamp(320, 640);
+            let bh = ((bw as i64 * cx.h as i64) / cx.w.max(1) as i64).max(180) as i32;
+            (bw, bh)
+        } else {
+            let bh = (cx.h / 2).clamp(320, 640);
+            let bw = ((bh as i64 * cx.w as i64) / cx.h.max(1) as i64).max(180) as i32;
+            (bw, bh)
+        };
+        if launch.splash == 0 {
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, back_w, back_h);
+            if mem.is_null() || bmp.is_null() {
+                if !mem.is_null() { DeleteDC(mem); }
+                if !bmp.is_null() { DeleteObject(bmp as _); }
+                launch.splash = -1;
             } else {
-                let old_p = SelectObject(mem_p, bmp_plain);
-                let saved = SaveDC(dc);
-                SelectClipRgn(dc, null_mut());
-                let sg = paint_g_for(dc);
-                if !sg.is_null() {
-                    GdipFlush(sg, FlushIntentionFlush);
-                }
-                GdiFlush();
-                BitBlt(mem_p, 0, 0, cx.w, cx.h, dc, 0, 0, SRCCOPY);
-                RestoreDC(dc, saved);
-                // build the pre-veiled copy from `plain` while bmp_plain is still selected in mem_p
-                let old_v = SelectObject(mem_v, bmp_veil);
-                BitBlt(mem_v, 0, 0, cx.w, cx.h, mem_p, 0, 0, SRCCOPY);
-                fill_a(mem_v, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), 228, 0);
-                GdiFlush();
-                SelectObject(mem_v, old_v);
-                SelectObject(mem_p, old_p);
-                DeleteDC(mem_v);
-                DeleteDC(mem_p);
-                launch.plain = bmp_plain as isize;
-                launch.backdrop = bmp_veil as isize;
+                let old = SelectObject(mem, bmp);
+                paint_launch_splash(mem, &launch.app, back_w, back_h);
+                SelectObject(mem, old);
+                DeleteDC(mem);
+                launch.splash = bmp as isize;
             }
         }
-        let veil_t = 1.0 - (1.0 - t).powi(2);
-        let blend_a = (veil_t * 255.0).round() as u8;
-        if launch.backdrop > 0 && launch.plain > 0 {
-            // Blit veiled alone once the fade is >= ~98% there; early frames blend cached veiled over cached plain in GDI.
-            let done = blend_a < 248 && blit_launch_veil(dc, launch.plain, launch.backdrop, blend_a, cx.w, cx.h);
-            if !done {
-                let src = CreateCompatibleDC(dc);
-                if !src.is_null() {
-                    let old = SelectObject(src, if blend_a >= 248 { launch.backdrop as _ } else { launch.plain as _ });
-                    BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
-                    SelectObject(src, old);
-                    DeleteDC(src);
-                }
+        if launch.backdrop == 0 {
+            // Pure Start background (no other tiles/header/scrollbar) matching real Windows 8.1 launch.
+            let mem = CreateCompatibleDC(dc);
+            let bmp = CreateCompatibleBitmap(dc, cx.w, cx.h);
+            if mem.is_null() || bmp.is_null() {
+                if !mem.is_null() { DeleteDC(mem); }
+                if !bmp.is_null() { DeleteObject(bmp as _); }
+                launch.backdrop = -1;
+            } else {
+                let old = SelectObject(mem, bmp);
+                background(mem, cx, bg_color());
+                GdiFlush();
+                SelectObject(mem, old);
+                DeleteDC(mem);
+                launch.backdrop = bmp as isize;
+            }
+        }
+        if launch.backdrop > 0 {
+            let src = CreateCompatibleDC(dc);
+            if !src.is_null() {
+                let old = SelectObject(src, launch.backdrop as _);
+                BitBlt(dc, 0, 0, cx.w, cx.h, src, 0, 0, SRCCOPY);
+                SelectObject(src, old);
+                DeleteDC(src);
             }
         } else {
-            fill_a(dc, RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, bg_color(), ((veil_t * 228.0) as u8).max(1), 0);
-        }
-        if launch.bitmap <= 0 {
-            return;
+            background(dc, cx, bg_color());
         }
         let g = launch_geometry(launch.rect, cx.w, cx.h, t);
-        let dw = (g.half_w * 2.0).round().max(1.0) as i32;
-        let dh = (g.half_h * 2.0).round().max(1.0) as i32;
-        let dx = (g.cx - g.half_w).round() as i32;
-        let dy = (g.cy - g.half_h).round() as i32;
-        // StretchBlt directly from the cached compatible bitmap: always upright, never mirrored, and fast on ARM32.
-        let src = CreateCompatibleDC(dc);
-        if !src.is_null() {
-            let old = SelectObject(src, launch.bitmap as _);
-            SetStretchBltMode(dc, HALFTONE);
-            SetBrushOrgEx(dc, 0, 0, null_mut());
-            StretchBlt(dc, dx, dy, dw, dh, src, 0, 0, tw, th, SRCCOPY);
-            SelectObject(src, old);
-            DeleteDC(src);
+        let (card_bmp, src_w, src_h) = if g.show_back && launch.splash > 0 {
+            (launch.splash, back_w, back_h)
+        } else if launch.bitmap > 0 {
+            (launch.bitmap, tw, th)
+        } else {
+            return;
+        };
+        let cos_a = g.angle_rad.cos();
+        if cos_a <= 0.008 {
+            return;
         }
+        let src = CreateCompatibleDC(dc);
+        if src.is_null() {
+            return;
+        }
+        let old = SelectObject(src, card_bmp as _);
+        SetStretchBltMode(dc, HALFTONE);
+        SetBrushOrgEx(dc, 0, 0, null_mut());
+        if g.angle_rad.abs() < 0.004 {
+            let dw = (g.half_w * 2.0).round().max(1.0) as i32;
+            let dh = (g.half_h * 2.0).round().max(1.0) as i32;
+            let dx = (g.cx - g.half_w).round() as i32;
+            let dy = (g.cy - g.half_h).round() as i32;
+            StretchBlt(dc, dx, dy, dw, dh, src, 0, 0, src_w, src_h, SRCCOPY);
+        } else {
+            const SLICES: usize = 24;
+            let z_eye = (cx.w.max(cx.h) as f32 * 1.45).max(800.0);
+            let sin_a = g.angle_rad.sin();
+            let card_w = g.half_w * 2.0;
+            for i in 0..SLICES {
+                let u0 = i as f32 / SLICES as f32;
+                let u1 = (i + 1) as f32 / SLICES as f32;
+                let um = (u0 + u1) * 0.5;
+                let lx0 = (u0 - 0.5) * card_w;
+                let lx1 = (u1 - 0.5) * card_w;
+                let lxm = (um - 0.5) * card_w;
+                let p0 = z_eye / (z_eye + lx0 * sin_a).max(z_eye * 0.25);
+                let p1 = z_eye / (z_eye + lx1 * sin_a).max(z_eye * 0.25);
+                let pm = z_eye / (z_eye + lxm * sin_a).max(z_eye * 0.25);
+                let sx0 = g.cx + lx0 * cos_a * p0;
+                let sx1 = g.cx + lx1 * cos_a * p1;
+                let (left, right) = if sx0 <= sx1 { (sx0, sx1) } else { (sx1, sx0) };
+                let dx = left.floor() as i32;
+                let dw = (right.ceil() as i32 - dx + 1).max(1);
+                let dy = (g.cy - g.half_h * pm).round() as i32;
+                let dh = (g.half_h * 2.0 * pm).round().max(1.0) as i32;
+                let su0 = (u0 * src_w as f32).floor() as i32;
+                let su1 = ((u1 * src_w as f32).ceil() as i32).max(su0 + 1).min(src_w);
+                StretchBlt(dc, dx, dy, dw, dh, src, su0, 0, (su1 - su0).max(1), src_h, SRCCOPY);
+            }
+        }
+        SelectObject(src, old);
+        DeleteDC(src);
     });
 }
 
@@ -3247,6 +3516,10 @@ enum BarCmd {
     PinTaskbar,
     UnpinTaskbar,
     Resize,
+    NewGroup,
+    CustomLive,
+    RunAdmin,
+    Uninstall,
     ClearSelection,
 }
 
@@ -3257,6 +3530,8 @@ struct BarInput {
     all_pinned: bool,
     all_taskbar_capable: bool,
     all_taskbar_pinned: bool,
+    can_run_admin: bool,
+    can_uninstall: bool,
 }
 
 /// Left-side app bar commands for a selection context (right-side `Customize` is separate and always shown).
@@ -3265,19 +3540,43 @@ fn bar_commands(input: &BarInput, customize: bool) -> Vec<BarCmd> {
     if customize || input.count == 0 {
         return Vec::new();
     }
-    let mut v = Vec::with_capacity(3);
+    let mut v = Vec::with_capacity(6);
     if input.apps_view {
         if input.all_pinned { v.push(BarCmd::UnpinStart) } else { v.push(BarCmd::PinStart) }
         if input.all_taskbar_capable {
             if input.all_taskbar_pinned { v.push(BarCmd::UnpinTaskbar) } else { v.push(BarCmd::PinTaskbar) }
+        }
+        if input.count == 1 && input.can_uninstall {
+            v.push(BarCmd::CustomLive);
+        }
+        if input.count == 1 && input.can_run_admin {
+            v.push(BarCmd::RunAdmin);
+        }
+        if input.count == 1 && input.can_uninstall {
+            v.push(BarCmd::Uninstall);
         }
         if input.count >= 2 {
             v.push(BarCmd::ClearSelection);
         }
     } else {
         v.push(BarCmd::UnpinStart);
+        if input.all_taskbar_capable {
+            if input.all_taskbar_pinned { v.push(BarCmd::UnpinTaskbar) } else { v.push(BarCmd::PinTaskbar) }
+        }
         if input.count == 1 {
             v.push(BarCmd::Resize);
+            v.push(BarCmd::NewGroup);
+            if input.can_uninstall {
+                v.push(BarCmd::CustomLive);
+            }
+            if input.can_run_admin {
+                v.push(BarCmd::RunAdmin);
+            }
+            if input.can_uninstall {
+                v.push(BarCmd::Uninstall);
+            }
+        } else {
+            v.push(BarCmd::NewGroup);
         }
         if input.count >= 2 {
             v.push(BarCmd::ClearSelection);
@@ -3293,6 +3592,10 @@ fn bar_cmd_code(c: BarCmd) -> u16 {
         BarCmd::PinTaskbar => M_AB_PIN_TB,
         BarCmd::UnpinTaskbar => M_AB_UNPIN_TB,
         BarCmd::Resize => M_AB_RESIZE,
+        BarCmd::NewGroup => M_AB_NEW_GROUP_SEL,
+        BarCmd::CustomLive => M_AB_LIVE,
+        BarCmd::RunAdmin => M_AB_RUN_ADMIN,
+        BarCmd::Uninstall => M_AB_UNINSTALL,
         BarCmd::ClearSelection => M_AB_CLEAR,
     }
 }
@@ -3304,6 +3607,10 @@ fn code_to_bar_cmd(n: u16) -> Option<BarCmd> {
         M_AB_PIN_TB => Some(BarCmd::PinTaskbar),
         M_AB_UNPIN_TB => Some(BarCmd::UnpinTaskbar),
         M_AB_RESIZE => Some(BarCmd::Resize),
+        M_AB_NEW_GROUP_SEL => Some(BarCmd::NewGroup),
+        M_AB_LIVE => Some(BarCmd::CustomLive),
+        M_AB_RUN_ADMIN => Some(BarCmd::RunAdmin),
+        M_AB_UNINSTALL => Some(BarCmd::Uninstall),
         M_AB_CLEAR => Some(BarCmd::ClearSelection),
         _ => None,
     }
@@ -3316,6 +3623,10 @@ fn bar_cmd_label(c: BarCmd) -> &'static str {
         BarCmd::PinTaskbar => t8!("Закрепить на панели задач", "Pin to taskbar"),
         BarCmd::UnpinTaskbar => t8!("Открепить от панели задач", "Unpin from taskbar"),
         BarCmd::Resize => t8!("Изменить размер", "Resize"),
+        BarCmd::NewGroup => t8!("Новая группа", "New group"),
+        BarCmd::CustomLive => t8!("Живая плитка", "Live tile"),
+        BarCmd::RunAdmin => t8!("Запуск от админа", "Run as admin"),
+        BarCmd::Uninstall => t8!("Удалить", "Uninstall"),
         BarCmd::ClearSelection => t8!("Снять выделение", "Clear selection"),
     }
 }
@@ -3338,6 +3649,7 @@ pub(super) fn clear_selection() {
     SEL_KEYS.with_borrow_mut(|k| k.clear());
     CUSTOMIZE_MODE.set(false);
     SIZE_MENU_OPEN.set(false);
+    LIVE_MENU_OPEN.set(false);
     if super::start::group_pick_active() {
         super::start::cancel_group_pick();
     }
@@ -3381,6 +3693,7 @@ pub(super) fn select_context(a: Act) {
         SEL_APPS.set(in_apps);
         CUSTOMIZE_MODE.set(false);
         SIZE_MENU_OPEN.set(false);
+        LIVE_MENU_OPEN.set(false);
     } else {
         SEL_KEYS.with_borrow_mut(|k| {
             sel_toggle(k, &key);
@@ -3400,14 +3713,34 @@ fn bar_input_now(view_is_apps: bool) -> BarInput {
     let taskbar_keys: Vec<&String> = keys.iter().filter(|k| taskbar_capable_path(k)).collect();
     let all_taskbar_capable = count > 0 && taskbar_keys.len() == count;
     let all_taskbar_pinned = all_taskbar_capable && taskbar_keys.iter().all(|k| unsafe { crate::taskbar_pin_active(k) });
-    BarInput { apps_view: view_is_apps, count, all_pinned, all_taskbar_capable, all_taskbar_pinned }
+    let single = if count == 1 { Some(keys[0].as_str()) } else { None };
+    let can_run_admin = single.is_some_and(|k| k != DESKTOP_PIN_PATH && !k.starts_with("shell:") && !k.starts_with("winrust:"));
+    let can_uninstall = single.is_some_and(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:"));
+    BarInput { apps_view: view_is_apps, count, all_pinned, all_taskbar_capable, all_taskbar_pinned, can_run_admin, can_uninstall }
 }
 
-/// Side-effectful commands (pin writes / taskbar shortcut files) are isolated here and NEVER called from unit tests.
-unsafe fn run_bar_cmd(cmd: BarCmd) {
+/// Side-effectful commands (pin writes / taskbar shortcut files / elevated launch) are isolated here and NEVER called from unit tests.
+/// Returns `true` when Start should close after the command.
+unsafe fn run_bar_cmd(cmd: BarCmd) -> bool {
     match cmd {
         BarCmd::ClearSelection => clear_selection(),
-        BarCmd::Resize => SIZE_MENU_OPEN.set(!SIZE_MENU_OPEN.get()),
+        BarCmd::Resize => {
+            LIVE_MENU_OPEN.set(false);
+            SIZE_MENU_OPEN.set(!SIZE_MENU_OPEN.get());
+        }
+        BarCmd::NewGroup => {
+            let apps = Data::now().apps.clone();
+            let keys = SEL_KEYS.with_borrow(|k| k.clone());
+            let paths: Vec<String> = keys.into_iter().map(|k| {
+                if k == DESKTOP_PIN_PATH { k } else { canonical_key_path(&apps, &k) }
+            }).collect();
+            let _ = super::start::move_pins_to_new_group(&paths);
+            clear_selection();
+        }
+        BarCmd::CustomLive => {
+            SIZE_MENU_OPEN.set(false);
+            LIVE_MENU_OPEN.set(!LIVE_MENU_OPEN.get());
+        }
         BarCmd::PinStart => {
             let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
@@ -3468,7 +3801,36 @@ unsafe fn run_bar_cmd(cmd: BarCmd) {
             }
             clear_selection();
         }
+        BarCmd::RunAdmin => {
+            let apps = Data::now().apps.clone();
+            let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
+            clear_selection();
+            if let Some(k) = key {
+                if k != DESKTOP_PIN_PATH && !k.starts_with("shell:") && !k.starts_with("winrust:") {
+                    let p = canonical_key_path(&apps, &k);
+                    let _ = winrust_common::launch::run_as_admin(null_mut(), std::path::Path::new(&p), None, None);
+                    return true;
+                }
+            }
+        }
+        BarCmd::Uninstall => {
+            let apps = Data::now().apps.clone();
+            let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
+            clear_selection();
+            if let Some(k) = key {
+                if k != DESKTOP_PIN_PATH && !k.starts_with("winrust:") {
+                    let p = canonical_key_path(&apps, &k);
+                    if p.to_ascii_lowercase().starts_with("shell:") {
+                        winrust_common::settings::open("ms-settings:appsfeatures");
+                    } else {
+                        let _ = winrust_common::launch::program("appwiz.cpl");
+                    }
+                    return true;
+                }
+            }
+        }
     }
+    false
 }
 
 /// Pure group-naming mode toggle for `Customize` (in-memory only; switches Apps -> Home so group boxes show).
@@ -3482,6 +3844,7 @@ fn toggle_customize_mode() {
     SEL_KEYS.with_borrow_mut(|k| k.clear());
     CUSTOMIZE_MODE.set(true);
     SIZE_MENU_OPEN.set(false);
+    LIVE_MENU_OPEN.set(false);
     if APPS_MODE.get() {
         set_view(View::Home);
     }
@@ -3513,7 +3876,7 @@ pub(super) unsafe fn tap_intercept(a: Act, _rc: RECT) -> bool {
     match a {
         Act::Model(n) => {
             // App bar codes and group-name boxes run through start81::act / model_act (which return false = stay open).
-            if n == M_AB_BG || n == M_AB_CUSTOMIZE || is_group_bar_code(n) || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || n >= M_GROUP {
+            if n == M_AB_BG || n == M_AB_CUSTOMIZE || is_group_bar_code(n) || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || (M_AB_LIVE0..M_AB_LIVE0 + 4).contains(&n) || n >= M_GROUP {
                 return false;
             }
             if appbar_open() {
@@ -3822,6 +4185,60 @@ unsafe fn draw_clear_glyph(dc: HDC, cx: i32, cy: i32, r: i32) {
         let (hx, hy) = (cx + (a as f32 * 0.82) as i32, cy - (a as f32 * 0.57) as i32);
         GdipDrawLine(g, p, hx as f32, (hy - r * 22 / 100) as f32, hx as f32, hy as f32);
         GdipDrawLine(g, p, hx as f32, hy as f32, (hx - r * 22 / 100) as f32, hy as f32);
+    });
+}
+
+unsafe fn draw_admin_glyph(dc: HDC, cx: i32, cy: i32, r: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipDrawLine;
+    let w = r * 44 / 100;
+    let top = cy - r * 48 / 100;
+    let mid = cy + r * 6 / 100;
+    let bot = cy + r * 52 / 100;
+    with_gdip_pen(dc, WHITE, (r as f32 * 0.19).max(1.4), |g, p| {
+        // Shield outline + inner cross
+        GdipDrawLine(g, p, cx as f32, top as f32, (cx + w) as f32, (top + r * 14 / 100) as f32);
+        GdipDrawLine(g, p, (cx + w) as f32, (top + r * 14 / 100) as f32, (cx + w) as f32, mid as f32);
+        GdipDrawLine(g, p, (cx + w) as f32, mid as f32, cx as f32, bot as f32);
+        GdipDrawLine(g, p, cx as f32, bot as f32, (cx - w) as f32, mid as f32);
+        GdipDrawLine(g, p, (cx - w) as f32, mid as f32, (cx - w) as f32, (top + r * 14 / 100) as f32);
+        GdipDrawLine(g, p, (cx - w) as f32, (top + r * 14 / 100) as f32, cx as f32, top as f32);
+        GdipDrawLine(g, p, cx as f32, (top + r * 12 / 100) as f32, cx as f32, (bot - r * 8 / 100) as f32);
+        GdipDrawLine(g, p, (cx - w * 70 / 100) as f32, cy as f32, (cx + w * 70 / 100) as f32, cy as f32);
+    });
+}
+
+unsafe fn draw_uninstall_glyph(dc: HDC, cx: i32, cy: i32, r: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLine, GdipDrawRectangleI};
+    let w = r * 40 / 100;
+    let lid_y = cy - r * 30 / 100;
+    let bot = cy + r * 48 / 100;
+    with_gdip_pen(dc, WHITE, (r as f32 * 0.19).max(1.4), |g, p| {
+        // Lid + handle + bin body + two vertical ribs
+        GdipDrawLine(g, p, (cx - w - r * 10 / 100) as f32, lid_y as f32, (cx + w + r * 10 / 100) as f32, lid_y as f32);
+        GdipDrawLine(g, p, (cx - w / 2) as f32, (lid_y - r * 16 / 100) as f32, (cx + w / 2) as f32, (lid_y - r * 16 / 100) as f32);
+        GdipDrawRectangleI(g, p, (cx - w) as i32, lid_y as i32, (w * 2) as i32, (bot - lid_y) as i32);
+        GdipDrawLine(g, p, (cx - w / 3) as f32, (lid_y + r * 16 / 100) as f32, (cx - w / 3) as f32, (bot - r * 14 / 100) as f32);
+        GdipDrawLine(g, p, (cx + w / 3) as f32, (lid_y + r * 16 / 100) as f32, (cx + w / 3) as f32, (bot - r * 14 / 100) as f32);
+    });
+}
+
+unsafe fn draw_live_glyph(dc: HDC, cx: i32, cy: i32, r: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::{GdipDrawLine, GdipDrawRectangleI};
+    let w = r * 48 / 100;
+    let h = r * 40 / 100;
+    with_gdip_pen(dc, WHITE, (r as f32 * 0.19).max(1.4), |g, p| {
+        GdipDrawRectangleI(g, p, cx - w, cy - h, w * 2, h * 2);
+        GdipDrawLine(g, p, (cx - w * 55 / 100) as f32, (cy - h * 25 / 100) as f32, (cx + w * 55 / 100) as f32, (cy - h * 25 / 100) as f32);
+        GdipDrawLine(g, p, (cx - w * 55 / 100) as f32, (cy + h * 25 / 100) as f32, (cx + w * 25 / 100) as f32, (cy + h * 25 / 100) as f32);
+    });
+}
+
+unsafe fn draw_new_group_glyph(dc: HDC, cx: i32, cy: i32, r: i32) {
+    use windows_sys::Win32::Graphics::GdiPlus::GdipDrawLine;
+    let arm = (r * 42 / 100).max(4);
+    with_gdip_pen(dc, WHITE, (r as f32 * 0.21).max(1.6), |g, p| {
+        GdipDrawLine(g, p, (cx - arm) as f32, cy as f32, (cx + arm) as f32, cy as f32);
+        GdipDrawLine(g, p, cx as f32, (cy - arm) as f32, cx as f32, (cy + arm) as f32);
     });
 }
 
@@ -4677,6 +5094,33 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
         }
     }
 
+    // 2b) Inline Custom Live Tile strip above the bar (Now Playing, Pictures, On/Off, Clear).
+    if LIVE_MENU_OPEN.get() {
+        let l = |x: i32| rl(x, scale);
+        let live_pos = cmds.iter().position(|c| *c == BarCmd::CustomLive).unwrap_or(0);
+        let left = g.cells.get(live_pos).map(|c| c.left).unwrap_or(l(28)).min((w - l(4 * 104) - l(12)).max(l(12)));
+        let cw = l(104);
+        let strip = RECT { left, top: g.bar.top - l(62), right: left + 4 * cw, bottom: g.bar.top - l(4) };
+        fill_a(dc, strip, acc, if blur { 240 } else { 255 }, 0);
+        stroke_a(dc, strip, WHITE, 110, 0, 1.0);
+        v.push((strip, Act::Model(M_AB_BG)));
+        let labels = [
+            t8!("Сейчас играет", "Now Playing"),
+            t8!("Галерея", "Pictures"),
+            t8!("Вкл / Выкл", "On / Off"),
+            t8!("Сбросить", "Clear"),
+        ];
+        for (i, lbl) in labels.iter().enumerate() {
+            let cell = RECT { left: strip.left + i as i32 * cw, top: strip.top, right: strip.left + (i as i32 + 1) * cw, bottom: strip.bottom };
+            let act = Act::Model(M_AB_LIVE0 + i as u16);
+            lit(dc, cx, act, HK + 940 + i as i32, cell, 0);
+            SelectObject(dc, f.get(12, 400, false));
+            text(dc, lbl, cell, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            v.push((cell, act));
+            focus.push(act);
+        }
+    }
+
     // 3) Command circles + labels (drawn with one shared ring pen pass for all circles).
     let mut ring_rects: Vec<RECT> = g.circles.clone();
     for (i, cmd) in cmds.iter().enumerate() {
@@ -4690,8 +5134,12 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
             BarCmd::PinStart => draw_pin_glyph(dc, mx, my, r, false),
             BarCmd::UnpinStart => draw_pin_glyph(dc, mx, my, r, true),
             BarCmd::Resize => draw_resize_glyph(dc, mx, my, r),
+            BarCmd::NewGroup => draw_new_group_glyph(dc, mx, my, r),
+            BarCmd::CustomLive => draw_live_glyph(dc, mx, my, r),
             BarCmd::PinTaskbar => draw_taskbar_glyph(dc, mx, my, r, false),
             BarCmd::UnpinTaskbar => draw_taskbar_glyph(dc, mx, my, r, true),
+            BarCmd::RunAdmin => draw_admin_glyph(dc, mx, my, r),
+            BarCmd::Uninstall => draw_uninstall_glyph(dc, mx, my, r),
             BarCmd::ClearSelection => draw_clear_glyph(dc, mx, my, r),
         }
         SelectObject(dc, f.get(11, 400, false));
@@ -4700,6 +5148,22 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
         fring(dc, cx, focus.len(), c);
         focus.push(act);
         v.push((g.cells[i], act));
+    }
+    // 3b) Selection count badge between the left commands and right-aligned Customize.
+    if !CUSTOMIZE_MODE.get() && input.count > 0 {
+        let l = |x: i32| rl(x, scale);
+        let count_left = g.cells.last().map(|c| c.right + l(12)).unwrap_or(l(28));
+        let count_right = g.cust_cell.left - l(12);
+        if count_right - count_left >= l(76) {
+            let label = if EN_LABELS.get() || !t!("ru", "en").eq("ru") {
+                format!("{} selected", input.count)
+            } else {
+                format!("Выбрано: {}", input.count)
+            };
+            let badge = RECT { left: count_left, top: g.bar.top, right: count_right, bottom: g.bar.bottom };
+            SelectObject(dc, f.get(13, 500, false));
+            text(dc, &label, badge, WHITE, DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
     }
     // 4) Right-aligned Customize: solid white filled circle + accent 4-square glyph + white label (Shots 1/32/33).
     fill_disc(dc, g.cust_circle, WHITE, 255);
@@ -4756,10 +5220,12 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
         paint_clip = RECT { left: 0, top: 0, right: w, bottom: h };
     }
     let in_dirty = |r: &RECT| r.right > paint_clip.left && r.left < paint_clip.right && r.bottom > paint_clip.top && r.top < paint_clip.bottom;
-    if item_launching() && launch_backdrop_ready() {
-        // Frames 2..N of tile launch: the cached veiled backdrop covers the whole screen, so no Start body/header/footer
-        // painting is needed at all. Hit list stays empty so taps mid-launch cannot trigger underlying tiles.
+    if item_launching() {
+        // Windows 8.1 launch flip: pure Start background + 3D Y-axis card flip (60 FPS on GPU when active, GDI fallback otherwise).
         invalidate_scroll_reuse();
+        if (super::host::has_opaque_gpu() || super::host::alpha_gpu_steady()) && try_gpu_launch_flip(cx, f) {
+            return (Vec::new(), Vec::new(), 4);
+        }
         paint_item_launch(dc, cx, f);
         return (Vec::new(), Vec::new(), 4);
     }
@@ -4799,7 +5265,7 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let foot_top = h - sc(FOOT);
     let scale = sc(100) as f32 / 100.0;
     let bar_open = appbar_open();
-    let gpu_bar_ok = !bar_open || (!CUSTOMIZE_MODE.get() && !SIZE_MENU_OPEN.get());
+    let gpu_bar_ok = !bar_open || (!CUSTOMIZE_MODE.get() && !SIZE_MENU_OPEN.get() && !LIVE_MENU_OPEN.get());
     let gpu_eligible = (super::host::has_opaque_gpu() || super::host::alpha_gpu_steady())
         && gpu_bar_ok
         && !personalizing()
@@ -5594,13 +6060,17 @@ unsafe fn try_gpu_apps(
     }
 
     let p_now = PERSON.get();
+    if !p_now.desktop && !p_now.blur_only && !see_through() && imported_id(p_now.pattern).is_some() && PATTERN_BG.get().6 == 0 {
+        sync_dll();
+        sync_dll8();
+    }
     let ak = (p_now.pattern as u32, DLL_GEN.get(), win81_blur_on(), p_now.desktop);
     let live = if p_now.blur_only { i18n::glass::live_gen() as u64 } else { 0 };
     let bg_key = hash_words(&[
         1, w as u64, h as u64, bgc as u64, accent() as u64,
         ak.0 as u64, ak.1 as u64, ak.2 as u64, ak.3 as u64,
-        p_now.background as u64, p_now.blur_only as u64,
-        cached_background_key(), live, pattern_gen() as u64,
+        p_now.background as u64, p_now.blur_only as u64, see_through() as u64,
+        cached_background_key(), live, pattern_gen() as u64, PATTERN_BG.get().6 as u64,
     ]);
     let head_over = match cx.over {
         Some(a @ (Act::SearchField | Act::Model(M_SORT_MENU))) => Some(a),
@@ -5667,6 +6137,7 @@ unsafe fn try_gpu_apps(
             p,
             &scene,
             |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
                 let bg_h = if backdrop_glass() { 0 } else { apps_bg_bitmap(dc, cx, bgc) };
                 paint_apps_bg_rect(sdc, &clean_cx, bgc, RECT { left: 0, top: 0, right: sw, bottom: sh }, bg_h);
             },
@@ -5842,7 +6313,18 @@ unsafe fn try_gpu_home(
         if p.list == LIST_DESKTOP {
             push_clipped(v, rc, hit_clip, Act::Desktop);
             let desk_selected = bar_open && sel_has(&sel_keys, DESKTOP_PIN_PATH);
-            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64, alpha_glass as u64, desktop_gen]);
+            let key = hash_words(&[21, p.w as u64, p.h as u64, bgc as u64, accent() as u64, desktop_hidden() as u64, alpha_glass as u64, tile_rad() as u64, desktop_gen]);
+            let desk_tilt = if !desktop_lifted && crate::charms::settings::tiles_flags().press_tilt {
+                super::start::pressed_point()
+                    .filter(|&(px, py)| px >= rc.left && px < rc.right && py >= rc.top && py < rc.bottom)
+                    .map(|(px, py)| {
+                        let hw = ((rc.right - rc.left) as f32 * 0.5).max(1.0);
+                        let hh = ((rc.bottom - rc.top) as f32 * 0.5).max(1.0);
+                        (((px as f32 - (rc.left as f32 + hw)) / hw).clamp(-1.0, 1.0), ((py as f32 - (rc.top as f32 + hh)) / hh).clamp(-1.0, 1.0))
+                    })
+            } else {
+                None
+            };
             tiles.push(SceneQuad {
                 key,
                 idx: k,
@@ -5850,7 +6332,8 @@ unsafe fn try_gpu_home(
                 y: rc.top,
                 w: p.w,
                 h: p.h,
-                scale: 1.0,
+                scale: if desk_tilt.is_some() { 0.97 } else { 1.0 },
+                tilt: desk_tilt,
                 opacity: 1.0,
                 placeholder: desktop_lifted,
                 focus_ring: cx.focus == k && focus_shown(),
@@ -5880,6 +6363,17 @@ unsafe fn try_gpu_home(
             bgc as u64,
             live_state,
         ]);
+        let tile_tilt = if !placeholder && crate::charms::settings::tiles_flags().press_tilt {
+            super::start::pressed_point()
+                .filter(|&(px, py)| px >= rc.left && px < rc.right && py >= rc.top && py < rc.bottom)
+                .map(|(px, py)| {
+                    let hw = ((rc.right - rc.left) as f32 * 0.5).max(1.0);
+                    let hh = ((rc.bottom - rc.top) as f32 * 0.5).max(1.0);
+                    (((px as f32 - (rc.left as f32 + hw)) / hw).clamp(-1.0, 1.0), ((py as f32 - (rc.top as f32 + hh)) / hh).clamp(-1.0, 1.0))
+                })
+        } else {
+            None
+        };
         tiles.push(SceneQuad {
             key,
             idx: k,
@@ -5887,7 +6381,8 @@ unsafe fn try_gpu_home(
             y: rc.top,
             w: p.w,
             h: p.h,
-            scale: 1.0,
+            scale: if tile_tilt.is_some() { 0.97 } else { 1.0 },
+            tilt: tile_tilt,
             opacity: 1.0,
             placeholder,
             focus_ring: cx.focus == k && focus_shown(),
@@ -5916,6 +6411,7 @@ unsafe fn try_gpu_home(
             w: lw,
             h: lh,
             scale: 1.05,
+            tilt: None,
             opacity: 0.92,
             placeholder: false,
             focus_ring: true,
@@ -5965,12 +6461,16 @@ unsafe fn try_gpu_home(
     }
 
     let p_now = PERSON.get();
+    if !p_now.desktop && !p_now.blur_only && !see_through() && imported_id(p_now.pattern).is_some() && PATTERN_BG.get().6 == 0 {
+        sync_dll();
+        sync_dll8();
+    }
     let live = if p_now.blur_only { i18n::glass::live_gen() as u64 } else { 0 };
     let bg_key = hash_words(&[
         30, w as u64, h as u64, bgc as u64, accent() as u64,
         p_now.pattern as u64, p_now.background as u64,
-        p_now.desktop as u64, p_now.blur_only as u64,
-        cached_background_key(), live, pattern_gen() as u64,
+        p_now.desktop as u64, p_now.blur_only as u64, see_through() as u64,
+        cached_background_key(), live, pattern_gen() as u64, PATTERN_BG.get().6 as u64,
     ]);
     let head_over = match cx.over {
         Some(a @ (Act::User | Act::Model(M_HDR_SEARCH))) => Some(a),
@@ -6000,6 +6500,7 @@ unsafe fn try_gpu_home(
     let ph = cross_group_placeholder(lay, step, gap, ty, scroll, voff)
         .map(|r| (r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)));
 
+    let alpha_tiles = alpha_glass || (tile_rad() > 0 && !style().square());
     let scene = HomeScene {
         screen_w: w,
         screen_h: h,
@@ -6011,6 +6512,7 @@ unsafe fn try_gpu_home(
         foot_key,
         accent: accent(),
         focus_stroke: sc(2) as f32,
+        alpha_tiles,
         placeholder: ph,
         captions,
         tiles,
@@ -6023,6 +6525,7 @@ unsafe fn try_gpu_home(
             p,
             &scene,
             |sdc, sw, sh| {
+                let _g = super::host::host_begin_paint_g(sdc);
                 background(sdc, &Ctx { w: sw, h: sh, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() }, bgc);
             },
             |ci, sdc, cw, ch| {
@@ -6040,7 +6543,7 @@ unsafe fn try_gpu_home(
             |idx, sdc, tw, th| {
                 let _g = super::host::host_begin_paint_g(sdc);
                 let rc = RECT { left: 0, top: 0, right: tw, bottom: th };
-                if !alpha_glass {
+                if !alpha_tiles {
                     fill(sdc, rc, bgc, 0);
                 }
                 if alpha_glass {
@@ -6227,6 +6730,7 @@ struct DragState {
 thread_local! {
     static DRAG: RefCell<Option<DragState>> = const { RefCell::new(None) };
     static DRAG_VER: Cell<u32> = const { Cell::new(0) };
+    static DRAG_FAR_OUTSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn drag_ver() -> u32 {
@@ -6291,6 +6795,7 @@ pub(super) fn drag_begin(k: usize) {
         Some(DragState { k, path, source_group, rows, step, gap, ty, groups, preview: None })
     });
     let changed = state.is_some();
+    DRAG_FAR_OUTSIDE.set(false);
     let prev = DRAG.with_borrow_mut(|slot| std::mem::replace(&mut *slot, state));
     if changed || prev.is_some() {
         bump_drag_ver();
@@ -6299,6 +6804,7 @@ pub(super) fn drag_begin(k: usize) {
 
 /// Clears an active preview without touching persisted positions (release without movement, cancel, view change).
 pub(super) fn drag_cancel() {
+    DRAG_FAR_OUTSIDE.set(false);
     let had = DRAG.with_borrow_mut(|slot| slot.take().is_some());
     if had {
         bump_drag_ver();
@@ -6306,7 +6812,7 @@ pub(super) fn drag_cancel() {
 }
 
 /// One drag frame: recompute the target group's preview from the frozen snapshot only. Returns true when the preview
-/// layout (or the far-outside prompt) changed; nothing is written to disk here.
+/// layout changed; nothing is written to disk here.
 pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
     let (rows, ty, step, gap, scroll, regions) = HOME.with_borrow(|lay| {
         let (_, gap_l) = crate::charms::settings::tile_grid(crate::charms::settings::tiles_flags().more_tiles);
@@ -6325,7 +6831,8 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
     let pointer = x + scroll;
     let spans: Vec<(i32, i32)> = regions.iter().map(|r| (r.x, r.x + r.w)).collect();
     if far_outside_groups(&spans, pointer, 2 * step) {
-        let pin_k = DRAG.with_borrow(|slot| slot.as_ref().map(|st| super::pin_index(&st.path).unwrap_or(st.k))).unwrap_or(k);
+        // Keep GROUP_BAR = None during drag so the GPU 60 FPS path stays active; dropping here creates a new group directly.
+        let far_changed = !DRAG_FAR_OUTSIDE.replace(true);
         let preview_changed = DRAG.with_borrow_mut(|slot| {
             let Some(st) = slot.as_mut() else { return false };
             if st.preview.take().is_some() {
@@ -6335,21 +6842,16 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
                 false
             }
         });
-        let mode = GroupBar::DropNewGroup(pin_k);
-        let bar_changed = GROUP_BAR.get() != Some(mode);
-        if bar_changed {
-            set_group_bar(mode);
-        }
-        return preview_changed || bar_changed;
+        return preview_changed || far_changed;
     }
     let Some(region) = regions.iter().min_by_key(|region| {
         if pointer < region.x { region.x - pointer } else if pointer > region.x + region.w { pointer - region.x - region.w } else { 0 }
     }).copied() else {
         return false;
     };
-    let mut bar_changed = false;
+    let mut bar_changed = DRAG_FAR_OUTSIDE.replace(false);
     if matches!(GROUP_BAR.get(), Some(GroupBar::DropNewGroup(_))) {
-        GROUP_BAR.set(None); // dragged back into a group: dismiss the far-outside prompt
+        GROUP_BAR.set(None);
         bar_changed = true;
     }
     let group = region.group;
@@ -6395,10 +6897,15 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
 /// Commits the preview once on drop, compacts the target group (and a source group the tile left), and clears the drag
 /// state. Persistence (`pins_save` / `groups_save` / `positions_save`) stays with the caller.
 pub(super) fn drag_commit() -> bool {
+    let far_outside = DRAG_FAR_OUTSIDE.replace(false);
     let Some(mut st) = DRAG.with_borrow_mut(|slot| slot.take()) else { return false };
     bump_drag_ver();
-    let Some(preview) = st.preview.take() else { return false };
     let pin_k = super::pin_index(&st.path).unwrap_or(st.k);
+    if far_outside {
+        super::start::move_pin_to_new_group(pin_k);
+        return true;
+    }
+    let Some(preview) = st.preview.take() else { return false };
     let target_group = preview.group;
     let mut changed = false;
     if target_group != st.source_group {
@@ -6546,6 +7053,7 @@ fn cross_group_placeholder(lay: &HomeLay, step: i32, gap: i32, ty: i32, scroll: 
 pub(super) fn begin() {
     invalidate_scroll_reuse();
     clear_selection();
+    DRAG_FAR_OUTSIDE.set(false);
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG and PATTERN_BG bitmaps across opens: keys (size, accent, bg, pattern, blur, DLL_GEN) decide
     // validity, so an unchanged Start blits its backdrop on frame 1 instead of flashing solid.
@@ -6578,6 +7086,7 @@ pub(super) fn begin() {
 pub(super) fn end() {
     invalidate_scroll_reuse();
     clear_selection();
+    DRAG_FAR_OUTSIDE.set(false);
     SORT_MENU_OPEN.set(false);
     // Keep cached APPS_BG across closes too (freed on next atomic swap when its key changes).
     clear_item_launch();
@@ -6737,11 +7246,32 @@ pub(super) unsafe fn act(n: u16) -> bool {
         }
         n if code_to_bar_cmd(n).is_some() => {
             if let Some(c) = code_to_bar_cmd(n) {
-                run_bar_cmd(c);
+                return run_bar_cmd(c);
             }
         }
         n if (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) => {
             apply_size_choice((n - M_AB_SIZE0) as usize);
+        }
+        n if (M_AB_LIVE0..M_AB_LIVE0 + 4).contains(&n) => {
+            let apps = Data::now().apps.clone();
+            let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
+            if let Some(k) = key.filter(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:")) {
+                let p = canonical_key_path(&apps, &k);
+                match n - M_AB_LIVE0 {
+                    0 => super::livetile::set_custom_feed(&p, Some("nowplaying=1")),
+                    1 => {
+                        let pics = std::env::var_os("USERPROFILE")
+                            .map(|u| std::path::PathBuf::from(u).join("Pictures").to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if !pics.is_empty() {
+                            super::livetile::set_custom_feed(&p, Some(&format!("gallery={pics}")));
+                        }
+                    }
+                    2 => super::livetile::toggle(&p),
+                    _ => super::livetile::set_custom_feed(&p, None),
+                }
+            }
+            clear_selection();
         }
         A_GRID_OFF => { close_alphabet(); }
         n if alphabet_heading_command(n) => open_alphabet(),
@@ -7144,15 +7674,16 @@ mod tests {
     fn launch_expands_moves_to_center_and_turns_on_vertical_axis() {
         let rect = RECT { left: 100, top: 200, right: 250, bottom: 350 };
         let first = launch_geometry(rect, 1280, 720, 0.0);
-        assert_eq!((first.cx, first.cy, first.half_w, first.half_h, first.shear), (175.0, 275.0, 75.0, 75.0, 0.0));
+        assert_eq!((first.cx, first.cy, first.half_w, first.half_h, first.angle_rad, first.show_back), (175.0, 275.0, 75.0, 75.0, 0.0, false));
+        let pre_flip = launch_geometry(rect, 1280, 720, 0.3);
+        assert!(!pre_flip.show_back && pre_flip.angle_rad > 0.0 && pre_flip.angle_rad < std::f32::consts::FRAC_PI_2);
         let middle = launch_geometry(rect, 1280, 720, 0.5);
+        assert!(middle.show_back && middle.angle_rad < 0.0);
         assert!(middle.half_w > first.half_w, "the tile expands upright without mirroring");
         assert!(middle.half_h > first.half_h, "the tile expands while moving to centre");
         assert!(middle.cx > first.cx && middle.cy > first.cy);
         let last = launch_geometry(rect, 1280, 720, 1.0);
-        assert_eq!((last.cx, last.cy), (640.0, 360.0));
-        assert!(last.half_w > middle.half_w, "the tile stays upright and positive");
-        assert!(last.half_h > first.half_h);
+        assert_eq!((last.cx, last.cy, last.half_w, last.half_h, last.angle_rad, last.show_back), (640.0, 360.0, 640.0, 360.0, 0.0, true));
     }
 
     #[test]
@@ -7284,32 +7815,35 @@ mod phase3_tests {
             }
         }
 
-        // Start single pinned tile / Desktop tile: Unpin from Start + Resize; Customize on right.
-        let s1 = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: false }, false);
-        assert_eq!(s1, vec![BarCmd::UnpinStart, BarCmd::Resize]);
-        // Start multi-selection: Unpin + Clear selection (no Resize).
-        let sm = bar_commands(&BarInput { apps_view: false, count: 2, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false }, false);
-        assert_eq!(sm, vec![BarCmd::UnpinStart, BarCmd::ClearSelection]);
-        // Apps single unpinned desktop file app: Pin to Start + Pin to taskbar (no Clear selection for single).
-        let a1 = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false }, false);
-        assert_eq!(a1, vec![BarCmd::PinStart, BarCmd::PinTaskbar]);
-        // Apps single already-pinned taskbar-capable app: Unpin from Start + Unpin from taskbar.
-        let ap = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: true }, false);
-        assert_eq!(ap, vec![BarCmd::UnpinStart, BarCmd::UnpinTaskbar]);
-        // Apps Desktop row (not taskbar-capable): only Pin to Start when unpinned (Shot 31).
-        let ad = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: false, all_taskbar_pinned: false }, false);
+        // Start single pinned desktop tile: Unpin from Start + Pin to taskbar + Resize + New group + Live tile + Run as admin + Uninstall; Customize on right.
+        let s1 = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true }, false);
+        assert_eq!(s1, vec![BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Start Desktop tile (not taskbar-capable, no admin/uninstall): Unpin from Start + Resize + New group.
+        let sd = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        assert_eq!(sd, vec![BarCmd::UnpinStart, BarCmd::Resize, BarCmd::NewGroup]);
+        // Start multi-selection: Unpin + New group + Clear selection (no Resize/RunAdmin/Uninstall).
+        let sm = bar_commands(&BarInput { apps_view: false, count: 2, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        assert_eq!(sm, vec![BarCmd::UnpinStart, BarCmd::NewGroup, BarCmd::ClearSelection]);
+        // Apps single unpinned desktop file app: Pin to Start + Pin to taskbar + Live tile + Run as admin + Uninstall.
+        let a1 = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true }, false);
+        assert_eq!(a1, vec![BarCmd::PinStart, BarCmd::PinTaskbar, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Apps single already-pinned taskbar-capable app: Unpin from Start + Unpin from taskbar + Live tile + Run as admin + Uninstall.
+        let ap = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: true, can_run_admin: true, can_uninstall: true }, false);
+        assert_eq!(ap, vec![BarCmd::UnpinStart, BarCmd::UnpinTaskbar, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Apps Desktop row (not taskbar-capable, no admin/uninstall): only Pin to Start when unpinned (Shot 31).
+        let ad = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
         assert_eq!(ad, vec![BarCmd::PinStart]);
         // Apps multi-select: Pin + Pin to taskbar + Clear selection (Shot 1 three left commands).
-        let am = bar_commands(&BarInput { apps_view: true, count: 2, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false }, false);
+        let am = bar_commands(&BarInput { apps_view: true, count: 2, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
         assert_eq!(am, vec![BarCmd::PinStart, BarCmd::PinTaskbar, BarCmd::ClearSelection]);
         // Customize-only bar state has zero left commands.
-        assert!(bar_commands(&BarInput { apps_view: true, count: 3, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false }, true).is_empty());
+        assert!(bar_commands(&BarInput { apps_view: true, count: 3, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, true).is_empty());
 
-        for c in [BarCmd::PinStart, BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::UnpinTaskbar, BarCmd::Resize, BarCmd::ClearSelection] {
+        for c in [BarCmd::PinStart, BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::UnpinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall, BarCmd::ClearSelection] {
             let code = bar_cmd_code(c);
             assert_eq!(code_to_bar_cmd(code), Some(c));
-            // model_act routes 3..=16 straight to start81::act (below A_LETTER and M_USER, not M_NAME/M_USED).
-            assert!((3..20).contains(&code) && code != M_NAME && code != M_USED && code < A_LETTER);
+            // model_act routes 3..=19 and 85..=98 straight to start81::act (below A_LETTER, not M_NAME/M_USED).
+            assert!(((3..20).contains(&code) || (85..99).contains(&code)) && code != M_NAME && code != M_USED && code < A_LETTER);
         }
         assert_ne!(M_HDR_SEARCH, M_AB_SIZE0 + 3);
         assert!((M_AB_SIZE0..M_AB_SIZE0 + 4).all(|n| code_to_bar_cmd(n).is_none()));

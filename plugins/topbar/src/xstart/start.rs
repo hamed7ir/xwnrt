@@ -108,6 +108,7 @@ thread_local! {
     static LOG_HANDLE: RefCell<Option<(std::path::PathBuf, std::fs::File)>> = const { RefCell::new(None) };
     static TRACE_FLAG: Cell<(u64, bool)> = const { Cell::new((0, false)) }; // cached start-input-trace.flag check (2 s TTL)
     static DRAG_DIRTY: Cell<Option<RECT>> = const { Cell::new(None) }; // partial dirty rect for the last lifted-tile move only
+    static LIFT_LAST_MS: Cell<u64> = const { Cell::new(0) }; // last pointer activity during a tile drag (15 s stuck-drag auto-cancel)
 }
 
 // winrust-rt: usize handles are Send, so the existing app-list worker can fill this cache for the UI thread.
@@ -422,6 +423,13 @@ pub(super) fn tick() -> bool {
     if personalizing() {
         return false;
     }
+    // 15 s stuck-drag auto-cancel (Metrology): if a touch/mouse capture is lost mid-drag, never leave a tile floating forever.
+    if LIFT.get().is_some() && drag_timed_out(LIFT_LAST_MS.get(), unsafe { now_ms() }) {
+        clear_lift();
+        PRESS.set(None);
+        super::start81::invalidate_scroll_reuse();
+        return true;
+    }
     let pins = PINNED.lock().map(|p| p.len()).unwrap_or(0);
     let note = NOTE.with_borrow(|n| n.chars().fold(n.len() as u64, |h, c| h.wrapping_mul(31).wrapping_add(c as u64)));
     let now = (APPS_GEN.load(Relaxed), pins, note);
@@ -655,6 +663,7 @@ pub(super) fn letter_of(name: &str) -> char {
 struct Alphabet {
     letters: Vec<(char, bool)>,
     focus: usize,
+    opened_ms: u64,
 }
 
 pub(super) fn alphabet_open() -> bool {
@@ -663,7 +672,7 @@ pub(super) fn alphabet_open() -> bool {
 
 pub(super) fn open_alphabet() {
     if !alphabet_open() {
-        ALPHABET.set(Some(Alphabet { letters: Vec::new(), focus: FOCUS.replace(0) }));
+        ALPHABET.set(Some(Alphabet { letters: Vec::new(), focus: FOCUS.replace(0), opened_ms: unsafe { now_ms() } }));
     }
 }
 
@@ -710,8 +719,24 @@ pub(super) unsafe fn paint_alphabet(
 ) -> usize {
     let letters = alphabet_letters(available);
     let pad = sc(8);
-    let (cols, cell_w, cell_h) = alphabet_dimensions(letters.len() as i32,
+    // Metrology ZoomJumpGrid: 200 ms ease-out scale 1.08 -> 1.0 when opening the semantic zoom grid.
+    let zoom_scale = if i18n::style::reduce_motion() {
+        1.0f32
+    } else {
+        let elapsed = ALPHABET.with_borrow(|s| s.as_ref().map_or(200, |a| now_ms().saturating_sub(a.opened_ms)));
+        if elapsed < 200 {
+            BUSY.set(true);
+            let t = elapsed as f32 / 200.0;
+            let e = 1.0 - (1.0 - t).powi(3);
+            1.08 - 0.08 * e
+        } else {
+            1.0
+        }
+    };
+    let (cols, base_cw, base_ch) = alphabet_dimensions(letters.len() as i32,
         (area.right - area.left - 2 * pad).max(1), (area.bottom - area.top - 2 * pad).max(1), sc(42));
+    let cell_w = ((base_cw as f32 * zoom_scale).round() as i32).max(1);
+    let cell_h = ((base_ch as f32 * zoom_scale).round() as i32).max(1);
     let rows = (letters.len() as i32 + cols - 1) / cols;
     let left = (area.left + area.right - cols * cell_w) / 2;
     let top = (area.top + area.bottom - rows * cell_h) / 2;
@@ -1153,6 +1178,10 @@ thread_local! {
 
 /// On a per-pixel canvas `tile` only records tile rects (host's matte paints their translucent fill); on an opaque DC it
 /// still fills them with GDI+ itself.
+pub(super) fn per_pixel_tiles() -> bool {
+    PER_PIXEL_TILES.get()
+}
+
 pub(super) fn set_per_pixel_tiles(on: bool) {
     PER_PIXEL_TILES.set(on);
     if !on {
@@ -2458,7 +2487,12 @@ fn drag_liftable(a: Act) -> Option<usize> {
     None
 }
 
+fn drag_timed_out(last_ms: u64, now_ms: u64) -> bool {
+    last_ms != 0 && now_ms.saturating_sub(last_ms) >= 15_000
+}
+
 fn lift_begin(k: usize, rc: RECT, x: i32, y: i32) {
+    LIFT_LAST_MS.set(unsafe { now_ms() });
     LIFT.set(Some(Lift { k, gx: x - rc.left, gy: y - rc.top, x, y, moved: false }));
     match MODEL.get() {
         StartMenu::Win81 => super::start81::drag_begin(k),
@@ -2738,6 +2772,7 @@ pub(super) fn drag(x: i32, y: i32) -> bool {
     }
     let stray = stray_px(p.touch);
     if let Some(mut l) = LIFT.get() {
+        LIFT_LAST_MS.set(unsafe { now_ms() });
         let old_xy = (l.x, l.y);
         (l.x, l.y) = (x, y);
         if (x - p.x).abs() >= stray || (y - p.y).abs() >= stray {
@@ -3033,6 +3068,11 @@ pub(super) fn release(x: i32, y: i32) -> Option<Released> {
 
 pub(super) fn pressing() -> bool {
     PRESS.get().is_some()
+}
+
+/// Active press point `(x, y)` while the user is holding a tile down (not yet dragging/swiping).
+pub(super) fn pressed_point() -> Option<(i32, i32)> {
+    PRESS.get().filter(|p| !p.dragging && !p.vswipe && !p.strayed).map(|p| (p.x, p.y))
 }
 
 /// The press ends without a click (its button-up was lost: a menu took it, the capture went elsewhere). A lifted tile
@@ -3437,6 +3477,29 @@ pub(super) fn move_pin_to_new_group(k: usize) {
     super::pins_save();
     groups_save();
     positions_save();
+}
+
+/// Creates one new group at the end containing all pinned tiles matching `paths` (in selection order).
+pub(super) fn move_pins_to_new_group(paths: &[String]) -> bool {
+    let mut iter = paths.iter().filter_map(|p| super::pin_index(p).map(|k| (p.as_str(), k)));
+    let Some((_, first_k)) = iter.next() else {
+        return false;
+    };
+    let (g, _) = gids();
+    if first_k >= g.len() {
+        return false;
+    }
+    new_group(first_k);
+    let target_gi = group_count().saturating_sub(1);
+    for p in paths.iter().skip(1) {
+        if let Some(k_now) = super::pin_index(p) {
+            let _ = move_pin_to_group(k_now, target_gi);
+        }
+    }
+    super::pins_save();
+    groups_save();
+    positions_save();
+    true
 }
 
 /// A newly pinned app is appended to PINNED by fly::start_toggle; move it from the end into the first Pinned group.
@@ -3967,6 +4030,7 @@ pub(super) unsafe fn request_item(list: u8, i: usize, rect: RECT) -> ItemOpen {
         && d.query.is_empty()
         && matches!(list, LIST_PINNED | LIST_USED)
         && start_opt("launch-animation")
+        && crate::charms::settings::tiles_flags().launch_anim
         && !i18n::style::reduce_motion()
         && super::start81::animate_item(&app, Act::Item(list, i), rect)
     {
@@ -3999,7 +4063,13 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
     let path = Data::path_of(&app);
     let desktop = list == LIST_DESKTOP;
     let pin_path = if desktop { DESKTOP_PIN_PATH } else { &path };
-    let file = !desktop && !path.starts_with("shell:"); // Store apps have no file to run elevated or to show in a folder
+    let file = !desktop && !path.starts_with("shell:") && !path.starts_with("winrust:"); // Store/internal apps have no file to run elevated or to show in a folder
+    let tb_ok = file && {
+        let l = path.to_ascii_lowercase();
+        l.ends_with(".exe") || l.ends_with(".lnk")
+    };
+    let tb_pinned = tb_ok && crate::taskbar_pin_active(&path);
+    let can_uninstall = !desktop && !path.starts_with("winrust:");
     let pinned = start_pinned(pin_path);
     let tiles = matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win81) && pinned;
     let mut m = Menu::new();
@@ -4010,6 +4080,13 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
     }
     let pin_label = if pinned { t!("Открепить от начального экрана", "Unpin from Start", ja: "スタートからピン留めを外す", pt: "Desafixar do Iniciar", zh: "从“开始”屏幕取消固定") } else { t!("Закрепить на начальном экране", "Pin to Start", ja: "スタートにピン留めする", pt: "Fixar no Iniciar", zh: "固定到“开始”屏幕") };
     m.item(4, "", pin_label);
+    if tb_ok {
+        let tb_label = if tb_pinned { t!("Открепить от панели задач", "Unpin from taskbar", ja: "タスク バーからピン留めを外す", pt: "Desafixar da barra de tarefas", zh: "从任务栏取消固定") } else { t!("Закрепить на панели задач", "Pin to taskbar", ja: "タスク バーにピン留めする", pt: "Fixar na barra de tarefas", zh: "固定到任务栏") };
+        m.item(5, "", tb_label);
+    }
+    if can_uninstall {
+        m.item(6, "", t!("Удалить", "Uninstall", ja: "アンインストール", pt: "Desinstalar", zh: "卸载"));
+    }
     if tiles {
         let mut sub = Menu::new();
         let now = tile_size(&path);
@@ -4021,6 +4098,13 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             if let Some(label) = super::livetile::menu_label(&app) {
                 m.item(20, "", label); // live tile off / on (only for apps that have live content)
             }
+            let mut csub = Menu::new();
+            csub.item(22, "", t!("Сейчас играет (Now Playing)", "Now Playing", ja: "再生中", pt: "Reproduzindo agora", zh: "正在播放"));
+            csub.item(23, "", t!("Галерея изображений (Pictures)", "Pictures gallery", ja: "ピクチャ ギャラリー", pt: "Galeria de imagens", zh: "图片库"));
+            if super::livetile::has_custom_feed(&path) {
+                csub.item(24, "", t!("Сбросить пользовательскую плитку", "Clear custom live tile", ja: "カスタム ライブ タイルを解除", pt: "Limpar bloco dinâmico", zh: "清除自定义动态磁贴"));
+            }
+            m.submenu("", t!("Своя динамическая плитка", "Custom live tile", ja: "カスタム ライブ タイル", pt: "Bloco dinâmico personalizado", zh: "自定义动态磁贴"), csub);
         }
     }
     if MODEL.get() == StartMenu::Win11 && list == LIST_PINNED {
@@ -4069,12 +4153,45 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             start_toggle(pin_path);
             false // stay open: the list just changed
         }
+        Pick::Item(5) if tb_ok => {
+            if tb_pinned {
+                crate::taskbar_unpin_path(&path);
+            } else {
+                crate::taskbar_pin_path(&path);
+            }
+            false
+        }
+        Pick::Item(6) if can_uninstall => {
+            if path.to_ascii_lowercase().starts_with("shell:") {
+                winrust_common::settings::open("ms-settings:appsfeatures");
+            } else {
+                let _ = winrust_common::launch::program("appwiz.cpl");
+            }
+            true
+        }
         Pick::Item(id) if (10..=13).contains(&id) => {
             resize_tile(&path, TILE_SIZES[(id - 10) as usize]);
             false
         }
         Pick::Item(20) if !desktop => {
             super::livetile::toggle(&path);
+            false
+        }
+        Pick::Item(22) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("nowplaying=1"));
+            false
+        }
+        Pick::Item(23) if !desktop => {
+            let pics = std::env::var_os("USERPROFILE")
+                .map(|u| std::path::PathBuf::from(u).join("Pictures").to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if !pics.is_empty() {
+                super::livetile::set_custom_feed(&path, Some(&format!("gallery={pics}")));
+            }
+            false
+        }
+        Pick::Item(24) if !desktop => {
+            super::livetile::set_custom_feed(&path, None);
             false
         }
         Pick::Item(21) if MODEL.get() == StartMenu::Win11 => {

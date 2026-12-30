@@ -97,6 +97,7 @@ pub(crate) unsafe fn lead_icon(dc: HDC, glyph: &str, cell: RECT, hot: bool, f_gl
         use crate::paint::symbols;
         let shape = match glyph {
             "\u{E713}" => symbols::SETTINGS,
+            "\u{E72B}" => symbols::KEYBOARD_ARROW_LEFT,
             SEARCH_GLYPH => symbols::SEARCH,
             "\u{E7C4}" => symbols::SELECT_WINDOW,
             _ => symbols::DELETE,
@@ -127,6 +128,7 @@ pub(crate) unsafe fn search_field(dc: HDC, rc: RECT, f_glyph: HFONT) {
 /// The gear, Search, Task View and Recycle Bin; `cell(start, len)` is a button's rectangle along the bar.
 pub(crate) unsafe fn paint_lead(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, cell: impl Fn(i32, i32) -> RECT) {
     let all = [
+        (BACK_BTN, l.back_x, l.bw, "\u{E72B}"),
         (GEAR, gear_on_bar().then_some(l.gear_x), sc(GEAR_X.1), "\u{E713}"),
         (SEARCH, l.lead_pos(SEARCH), l.bw, SEARCH_GLYPH),
         (TASKVIEW, l.lead_pos(TASKVIEW), l.bw, "\u{E7C4}"),

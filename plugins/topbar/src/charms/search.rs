@@ -1273,6 +1273,18 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             wheel_px(h, winrust_common::scroll::wheel_delta(wp));
             0
         }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(dy) = winrust_common::touch::vertical_pan(h, lp) {
+                if dy != 0 { scroll_drag_by(h, dy); }
+                0
+            } else {
+                DefWindowProcW(h, m, wp, lp)
+            }
+        }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             cancel_down(h);
             0

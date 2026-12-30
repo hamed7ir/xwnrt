@@ -199,6 +199,11 @@ pub(super) unsafe fn buttons_rows() -> Vec<Row> {
     ];
     rows.extend(start_power_rows());
     rows.extend([
+        toggle(t!("Скруглённые плитки в Пуске", "Rounded Start tiles", ja: "スタートのタイルを丸角にする", pt: "Mosaicos arredondados no Iniciar", zh: "圆角开始磁贴"), st::start_tile_round(), tb(|| {
+            st::set_start_tile_round(!st::start_tile_round());
+            crate::xstart::gpu::scene::clear_caches();
+            crate::fly::invalidate_starts();
+        })),
         head(t!("Кнопки панели", "Taskbar buttons", ar: "أزرار شريط المهام", zh: "任务栏按钮", tw: "工作列按鈕", es: "Botones de la barra", ja: "バーのボタン", pt: "Botões da barra", uk: "Кнопки панелі", fr: "Boutons de la barre des tâches", de: "Schaltflächen der Leiste", tr: "Görev çubuğu düğmeleri", pl: "Przyciski paska zadań")),
         toggle(t!("Поиск", "Search", ar: "البحث", ja: "検索", pt: "Pesquisa", zh: "搜索", es: "Buscar", de: "Suche", fr: "Recherche", tr: "Ara", tw: "搜尋", ko: "검색", uk: "Пошук", pl: "Szukaj"), crate::search_state().0, tb(|| flip(Opt::NoSearch))),
     ]);
@@ -241,6 +246,7 @@ pub(super) unsafe fn buttons_rows() -> Vec<Row> {
         head(t!("Системный трей", "System tray", ar: "منطقة إعلام النظام", zh: "系统托盘", tw: "系統匣", es: "Bandeja del sistema", ja: "システム トレイ", pt: "Bandeja do sistema", uk: "Системний трей", fr: "Zone de notification", de: "Infobereich", tr: "Sistem tepsisi", pl: "Zasobnik systemowy")),
         toggle(t!("Число непрочитанных у Discord", "Discord's unread count", ar: "عدد غير المقروء في Discord", ja: "Discord の未読数", pt: "Contagem de não lidas do Discord", zh: "Discord 未读数", es: "Contador de no leídos de Discord", tw: "Discord 未讀數", uk: "Кількість непрочитаних у Discord", fr: "Messages non lus de Discord", de: "Ungelesene Discord-Nachrichten", tr: "Discord'un okunmamış sayısı", pl: "Liczba nieprzeczytanych na Discordzie"), crate::opt(Opt::NoDiscordCount) == 0, tb(|| flip(Opt::NoDiscordCount))),
         toggle(t!("Сенсорная клавиатура", "Touch keyboard", ar: "لوحة مفاتيح اللمس", ja: "タッチ キーボード", pt: "Teclado virtual", zh: "触摸键盘", es: "Teclado táctil", de: "Touchtastatur", fr: "Clavier tactile", tr: "Dokunmatik klavye", tw: "觸控式鍵盤", ko: "터치 키보드", uk: "Сенсорна клавіатура", pl: "Klawiatura dotykowa"), crate::opt(Opt::Keyboard) != 0, tb(|| flip(Opt::Keyboard))),
+        toggle(t!("Кнопка «Назад»", "Back button", ar: "زر الرجوع", ja: "戻るボタン", pt: "Botão Voltar", zh: "返回按钮", es: "Botón Atrás", de: "Zurück-Schaltfläche", fr: "Bouton Retour", tr: "Geri düğmesi", tw: "返回按鈕", ko: "뒤로 버튼", uk: "Кнопка «Назад»", pl: "Przycisk Wstecz"), crate::opt(Opt::BackButton) != 0, tb(|| flip(Opt::BackButton))),
         toggle(t!("Раскладка клавиатуры (РУС, ENG…)", "Keyboard layout label (ENG, DEU…)", ar: "تسمية تخطيط لوحة المفاتيح (ENG، DEU…)", ja: "キーボード レイアウトの表示 (ENG、DEU…)", pt: "Indicador do layout do teclado (POR, ENG…)", zh: "键盘布局标识（中、ENG…）", es: "Indicador de distribución del teclado (ESP, ENG…)", de: "Tastaturlayout-Anzeige (DEU, ENG…)", fr: "Indicateur de disposition du clavier (FRA, ENG…)", tr: "Klavye düzeni göstergesi (TUR, ENG…)", tw: "鍵盤配置標示 (中、ENG…)", ko: "키보드 레이아웃 표시 (한, ENG…)", uk: "Розкладка клавіатури (УКР, ENG…)", pl: "Etykieta układu klawiatury (POL, ENG…)"), crate::opt(Opt::NoLang) == 0, tb(|| flip(Opt::NoLang))),
         toggle(t!("Значок сети", "Network icon", ar: "أيقونة الشبكة", ja: "ネットワーク アイコン", pt: "Ícone de rede", zh: "网络图标", es: "Icono de red", de: "Netzwerksymbol", fr: "Icône réseau", tr: "Ağ simgesi", tw: "網路圖示", ko: "네트워크 아이콘", uk: "Значок мережі", pl: "Ikona sieci"), crate::opt(Opt::NoNet) == 0, tb(|| flip(Opt::NoNet))).hint(qhint),
         toggle(t!("Значок звука", "Sound icon", ar: "أيقونة الصوت", ja: "音量アイコン", pt: "Ícone de som", zh: "声音图标", es: "Icono de sonido", tw: "音效圖示", uk: "Значок звуку", fr: "Icône du son", de: "Lautsprechersymbol", tr: "Ses simgesi", pl: "Ikona dźwięku"), crate::opt(Opt::NoSound) == 0, tb(|| flip(Opt::NoSound))).hint(qhint),

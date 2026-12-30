@@ -525,6 +525,9 @@ fn run_job(job: Job) {
         let app_id = job.aumid.split_once('!').map(|x| x.1).unwrap_or("");
         for mf in mfs.iter() {
             let Some(v) = parse_visuals(&mf.1, app_id) else { continue };
+            if let Some(bg) = v.bg {
+                BG_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(job.aumid.to_ascii_lowercase(), bg);
+            }
             let mut roots: Vec<PathBuf> = vec![mf.0.clone()];
             for (r, _) in mfs.iter() {
                 if !roots.contains(r) {
@@ -563,6 +566,16 @@ fn run_job(job: Job) {
         }
         _ => finish(job.epoch == GEN.load(SeqCst)),
     }
+}
+
+static BG_CACHE: std::sync::LazyLock<Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Cached `VisualElements.BackgroundColor` (COLORREF `0x00BBGGRR`) for `aumid`, if known. Zero I/O on UI thread.
+pub(crate) fn brand_bg(aumid: &str) -> Option<u32> {
+    if aumid.is_empty() {
+        return None;
+    }
+    BG_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&aumid.to_ascii_lowercase()).copied()
 }
 
 /// UI-thread tile painter (called from `start::tile` when the UWP app has no live face): true = crisp full-tile brand logo

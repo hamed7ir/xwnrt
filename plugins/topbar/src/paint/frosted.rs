@@ -14,6 +14,26 @@ pub(super) fn glow_row(y: i32, ramp: i32, lit: u32, bg: u32, flat: bool) -> u32 
 /// Paints the general bar background over `cr`; `flat` leaves out the glow, the hairline and the light catch.
 pub(super) unsafe fn frosted_layer(dc: HDC, cr: RECT, flat: bool) {
     let h = cr.bottom;
+    let glass_pp = {
+        let _part = winrust_common::glass::scope(winrust_common::glass::Part::Taskbar);
+        winrust_common::glass::per_pixel_now()
+    };
+    if glass_pp {
+        // Match Settings, File Explorer, Task Manager, Charms, and Start: use the shared glass tint color
+        // (respecting accent tint) over Windows Blur / Acrylic / Mica / Clear without Atmosphere paper grain.
+        let base = winrust_common::glass::tint_color(pal().bg, pal().accent);
+        fill(dc, cr, base, 0);
+        if !flat {
+            if vert() && !winrust_common::style::caelestia() {
+                let x = if i18n::style::side() == i18n::style::Side::Left { cr.right - 1 } else { 0 };
+                fill(dc, RECT { left: x, top: 0, right: x + 1, bottom: h }, pal().line, 0);
+            } else if !vert() {
+                let edge = if at_top() { h - 1 } else { 0 };
+                fill(dc, RECT { left: 0, top: edge, right: cr.right, bottom: edge + 1 }, pal().line, 0);
+            }
+        }
+        return;
+    }
     let lit = mix(pal().bg, pal().text, 0.045);
     let themed = i18n::style::atmos::current().is_some();
     // The themed backdrop fills every pixel, including at zero grain.

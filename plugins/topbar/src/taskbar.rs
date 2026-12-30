@@ -87,6 +87,16 @@ unsafe fn sync_recheck_timer(bar: HWND, now: u64) {
 }
 
 unsafe fn reconcile_one_taskbar(t: HWND) {
+    // On older Windows 10 builds (< 18362, e.g. Build 15035 ARM32), Explorer stays alive as the warm
+    // shell for UWP/ImmersiveShell. Repeated synchronous ABM_SETSTATE/ShowWindow calls stall Explorer's
+    // UI thread and leave UWP apps frozen in Task Manager. Hide asynchronously without fighting state.
+    if winrust_common::windows_build() < 18362 {
+        if IsWindowVisible(t) != 0 {
+            ShowWindowAsync(t, SW_HIDE);
+        }
+        REHIDE_SLOTS.with_borrow_mut(|slots| finish_reconcile_slot(slots, t as isize, true));
+        return;
+    }
     ask_state(t, ABS_AUTOHIDE as usize);
     if IsWindowVisible(t) != 0 { ShowWindow(t, SW_HIDE); }
     let hidden = IsWindowVisible(t) == 0;

@@ -451,6 +451,9 @@ unsafe fn start_pointer_press(hw: HWND, x: i32, y: i32, id: u32, flags: u32) {
     }
     START_TOUCH_ID.set(Some(id));
     start::press(x, y, true);
+    if start::model() == i18n::style::StartMenu::Win81 && crate::charms::settings::tiles_flags().press_tilt {
+        InvalidateRect(hw, null(), 0);
+    }
     // Touch keeps implicit pointer capture for the contact's window, so no SetCapture is needed (and its
     // WM_CAPTURECHANGED would cancel the press). Timer 7 runs hold(): tile lift or context menu on release.
     let timer = SetTimer(hw, 7, start::HOLD_MS as u32, None);
@@ -1051,6 +1054,9 @@ unsafe extern "system" fn proc(hw: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LR
             // A long left-mouse press gets the same useful menu / lift behavior; ordinary clicks and drags are unchanged.
             let touch = start_touch_input();
             start::press(x, y, touch);
+            if start::model() == i18n::style::StartMenu::Win81 && crate::charms::settings::tiles_flags().press_tilt {
+                InvalidateRect(hw, null(), 0);
+            }
             let previous = SetCapture(hw);
             let timer = SetTimer(hw, 7, start::HOLD_MS as u32, None); // start::hold
             start::input_trace(&format!("capture-arm previous={previous:p} now={:p} timer7={timer}", GetCapture()));

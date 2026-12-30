@@ -31,7 +31,7 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
         let bw = fit::dock_cell(n - 1, room, mac::cell(), sc(16));
         let btn_x = (0..n).map(|i| if i == 0 { pad } else { a0 + (i - 1) * bw }).collect();
         let btn_w = (0..n).map(|i| if i == 0 { start_w } else { bw }).collect();
-        return Layout { lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, showdesk_x: clock.1, btn_x, btn_w, edge: false };
+        return Layout { back_x: None, lead: 0, gear_x: -100_000, start_x: pad, x0: a0 - bw, bw, gap: 0, power, apps, sys, wid, clock, showdesk_x: clock.1, btn_x, btn_w, edge: false };
     }
     let gap = bar_gap();
     // Keep Show Desktop at the screen edge. Only the clock and the groups to its left move.
@@ -63,6 +63,7 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
     };
     let row_stop = if winrust_common::style::caelestia() { clock.0 } else { apps.0 };
     let sl = i18n::style::start_left();
+    let back_on = opt(Opt::BackButton) != 0 && !mac_dock();
     let btns_len = primary_n() as i32;
     let lead = lead_keys().len() as i32;
     if show_labels() {
@@ -73,15 +74,22 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
         let compact_n = lead + i32::from(!sl) + idle_pins;
         let right_edge = row_stop - sc(8);
         let base_left = sc(GEAR_X.0) + if gear_on_bar() { sc(GEAR_X.1 + 6) } else { 0 };
-        let avail = (right_edge - (base_left + if sl { icon_max + gap } else { 0 })).max(1);
+        let extra_left_slots = i32::from(sl) + i32::from(back_on);
+        let avail = (right_edge - (base_left + extra_left_slots * (icon_max + gap))).max(1);
         let (bw, lw) = compute_widths(avail, gap, compact_n, labeled_n, icon_min, icon_max, label_max, fit_mode());
-        let (start_left_x, gear_x) = if sl {
-            let sx = sc(GEAR_X.0);
-            (sx, sx + bw + gap)
+        let (back_left_x, start_left_x, gear_x) = if sl {
+            if back_on {
+                let bx = sc(GEAR_X.0);
+                let sx = bx + bw + gap;
+                (Some(bx), sx, sx + bw + gap)
+            } else {
+                let sx = sc(GEAR_X.0);
+                (None, sx, sx + bw + gap)
+            }
         } else {
-            (0, sc(GEAR_X.0))
+            (None, 0, sc(GEAR_X.0))
         };
-        let left_min = gear_x + if gear_on_bar() { sc(GEAR_X.1 + 6) } else { 0 };
+        let left_min = gear_x + if gear_on_bar() { sc(GEAR_X.1 + 6) } else { 0 } + if !sl && back_on { bw + gap } else { 0 };
         let gaps = (compact_n + labeled_n - 1).max(0) * gap;
         let row_w = compact_n * bw + labeled_n * lw + gaps;
         let right_limit = right_edge - row_w;
@@ -89,6 +97,7 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
         let x0 = if i18n::style::align_left() { left_min } else { centered }.min(right_limit).max(left_min);
         let edge = x0 == left_min;
         let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
+        let back_x = if sl { back_left_x } else if back_on { Some(x0 - (bw + gap)) } else { None };
         let mut btn_x = Vec::with_capacity(labeled.len());
         let mut btn_w = Vec::with_capacity(labeled.len());
         if !labeled.is_empty() {
@@ -102,7 +111,7 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
             btn_w.push(w_i);
             cur += w_i + gap;
         }
-        return Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, showdesk_x, btn_x, btn_w, edge };
+        return Layout { back_x, lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, showdesk_x, btn_x, btn_w, edge };
     }
     // A Win 11 taskbar button has one fixed width: the icon plus the same air on both sides. Deriving it from "whatever is
     // left" made the whole row breathe with the tray, the clock and the widgets, so one digit more in "CPU 100%" shrank
@@ -115,7 +124,8 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
     // bars, with the spacing air capped by what the height affords (#4066).
     let pitch = fit::compact_width(icon_px(), icon_air());
     let gear_air = if gear_on_bar() { sc(GEAR_X.1 + 6) } else { 0 };
-    let left_min = sc(GEAR_X.0) + if sl { pitch + gap } else { 0 } + gear_air; // clear of the gear (and Start if pinned left)
+    let extra_left_slots = i32::from(sl) + i32::from(back_on);
+    let left_min = sc(GEAR_X.0) + extra_left_slots * (pitch + gap) + gear_air; // clear of gear (and Start/Back on the left)
     let room = (row_stop - sc(8) - left_min).max(sc(16)); // from the left end of the row to the tray icons
     // A content-fit bar is capped by the screen, so it squeezes its row like every other bar once the row is wider
     // than the room left of the tray, instead of painting its last buttons under the tray icons (#1915).
@@ -123,11 +133,22 @@ fn measured(w: i32, inset: i32, thickness: i32) -> Layout {
     let group_w = group_n * (bw + gap) - gap;
     // ...but never so far right that the windows' buttons run into the tray: then the whole row shifts left
     let right_limit = (row_stop - sc(8) - group_w).max(left_min);
-    let start_left_x = if sl { sc(GEAR_X.0) } else { 0 };
-    let gear_x = if sl { sc(GEAR_X.0) + bw + gap } else { sc(GEAR_X.0) };
+    let (back_left_x, start_left_x, gear_x) = if sl {
+        if back_on {
+            let bx = sc(GEAR_X.0);
+            let sx = bx + bw + gap;
+            (Some(bx), sx, sx + bw + gap)
+        } else {
+            let sx = sc(GEAR_X.0);
+            (None, sx, sx + bw + gap)
+        }
+    } else {
+        (None, 0, sc(GEAR_X.0))
+    };
     let x0 = if i18n::style::align_left() { left_min } else { ((w - group_w) / 2).clamp(left_min, right_limit) };
     let start_x = if sl { start_left_x } else { x0 + if opt(Opt::StartFirst) != 0 { 0 } else { lead * (bw + gap) } };
-    Layout { lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, showdesk_x, btn_x: Vec::new(), btn_w: Vec::new(), edge: x0 == left_min }
+    let back_x = if sl { back_left_x } else if back_on { Some(x0 - (bw + gap)) } else { None };
+    Layout { back_x, lead, gear_x, start_x, x0, bw, gap, power, apps, sys, wid, clock, showdesk_x, btn_x: Vec::new(), btn_w: Vec::new(), edge: x0 == left_min }
 }
 
 pub(crate) fn system_center(h: i32) -> i32 {
@@ -181,15 +202,22 @@ pub(crate) unsafe fn hit(hwnd: HWND, x: i32, y: i32) -> i32 {
         if x < l.apps.0 {
             return NONE; // a divider's air
         }
-    } else if sl {
-        if x < l.start_x + l.bw {
-            return 0; // Start reaches all the way to the screen corner
+    } else {
+        if let Some(bx) = l.back_x {
+            if (sl && x < bx + l.bw) || (x >= bx && x < bx + l.bw) {
+                return BACK_BTN;
+            }
         }
-        if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
+        if sl {
+            if x < l.start_x + l.bw {
+                return 0; // Start reaches all the way to the screen corner
+            }
+            if gear && x >= l.gear_x && x < l.gear_x + sc(GEAR_X.1) {
+                return GEAR;
+            }
+        } else if gear && x < l.gear_x + sc(GEAR_X.1) {
             return GEAR;
         }
-    } else if gear && x < l.gear_x + sc(GEAR_X.1) {
-        return GEAR;
     }
     // Start pinned left and the gear already reach the corner. Without them the row's first button takes the padding
     // before it when the row starts at the bar's start and the bar at the screen's edge: the corner pixel opens it (#675)

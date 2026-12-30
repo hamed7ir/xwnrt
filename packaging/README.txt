@@ -1,7 +1,7 @@
-xwnrt 0.9.0 (Windows 11 x64 & Windows 10 ARM32 Build 15035)
+xwnrt 0.9.1 (Windows 11 x64 & Windows 10 ARM32 Build 15035)
 ===========================================================
 
-xwnrt is a fork of WinRust rebased on 0.9.0, supporting both Windows 11 x64
+xwnrt is a fork of WinRust rebased on 0.9.1, supporting both Windows 11 x64
 and Windows 10 ARM32 Build 15035 (Surface 2).
 
 Install

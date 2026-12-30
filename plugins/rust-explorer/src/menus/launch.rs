@@ -237,7 +237,8 @@ mod launch_tests {
     #[test]
     fn scripts_and_programs_get_their_verbs() {
         assert_eq!(super::super::script_verbs(Path::new(r"C:\a\x.BAT")), (true, true));
-        assert_eq!(super::super::script_verbs(Path::new("x.ps1")), (false, true));
+        assert_eq!(super::super::script_verbs(Path::new("x.ps1")), (true, true));
+        assert_eq!(super::super::script_verbs(Path::new("x.msi")), (true, false));
         assert_eq!(super::super::script_verbs(Path::new("x.exe")), (true, false));
         assert_eq!(super::super::script_verbs(Path::new("x.txt")), (false, false));
     }

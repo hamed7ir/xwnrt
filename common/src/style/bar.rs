@@ -61,13 +61,13 @@ pub fn set_floating(on: bool) {
 
 static ALIGN_LEFT: Flag = Flag::new("align-left.txt");
 
-/// Start and the pinned apps sit at the bar's left end, like Windows 10. The file says 1 or 0; without it the bar looks like the
-/// Windows it runs on: left on 10, centered on 11. Re-read once a second.
+/// Start and the pinned apps sit at the bar's left end, like Windows 10. The file says 1 or 0; without it, app buttons
+/// default to centered (except Windows 7 style which always runs from the left corner). Re-read once a second.
 pub fn align_left() -> bool {
     if bar_style().is_win7() {
         return true; // the Windows 7 style always runs from the left corner
     }
-    ALIGN_LEFT.get(|| !crate::win11())
+    ALIGN_LEFT.get(|| false)
 }
 
 pub fn try_set_align_left(on: bool) -> io::Result<()> {

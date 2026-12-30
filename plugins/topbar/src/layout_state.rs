@@ -31,6 +31,7 @@ pub(crate) const META_TTL: u64 = 4000;
 // ---------- Restart and Shut down on the bar (#173): one pill between the system group and the clock ----------
 
 pub(crate) struct Layout {
+    pub(crate) back_x: Option<i32>, // tablet-style Back button, immediately to the left of Start when enabled
     pub(crate) gear_x: i32,  // Style/Bar settings gear: far left normally, or right of Start when start_left is on
     pub(crate) start_x: i32, // Start (Windows) button: far left corner when start_left is on, or in the main group
     pub(crate) x0: i32,      // first slot of the main group: Search, Task View, then Start (unless start_left) and apps
@@ -208,6 +209,7 @@ pub(crate) unsafe fn tip_cx(l: &Layout, h: i32) -> i32 {
         CLOCK => (l.clock.0 + l.clock.1) / 2,
         SHOWDESK if win7() && !vert() => l.showdesk_x + sc(showdesk_w() / 2),
         SHOWDESK => l.showdesk_x + sc(3),
+        BACK_BTN => l.back_x.unwrap_or(l.start_x) + l.bw / 2,
         POW_R | POW_S | POW_H | KEYB => l.power.0 + power_keys().iter().position(|&k| k == h).unwrap_or(0) as i32 * sc(32) + sc(16),
         CPU_METER => l.wid.0 + widgets::meter_width() / 2,
         LANG | WIFI_I | VOL_I | BAT_I => l.sys.0 + system_center(h),

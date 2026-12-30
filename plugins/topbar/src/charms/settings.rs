@@ -517,11 +517,25 @@ pub(crate) struct TilesFlags {
     pub more_apps: bool,
     pub admin_tools: bool,
     pub desktop_wallpaper_only: bool,
+    pub launch_anim: bool,
+    pub press_tilt: bool,
+    pub staggered_flips: bool,
+    pub livetile_3d: bool,
 }
 
 impl TilesFlags {
-    /// Shot 35 defaults: more tiles off, more apps on, administrative tools on, desktop wallpaper-only off.
-    pub(crate) const DEFAULT: Self = Self { more_tiles: false, more_apps: true, admin_tools: true, desktop_wallpaper_only: false };
+    /// Defaults: more tiles off, more apps on, administrative tools on, desktop wallpaper-only off,
+    /// 3D launch flip animation on, tile press tilt on, staggered live tile flips on, 3D live tile flip on.
+    pub(crate) const DEFAULT: Self = Self {
+        more_tiles: false,
+        more_apps: true,
+        admin_tools: true,
+        desktop_wallpaper_only: false,
+        launch_anim: true,
+        press_tilt: true,
+        staggered_flips: true,
+        livetile_3d: true,
+    };
 }
 
 pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
@@ -534,6 +548,10 @@ pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
                 "more_apps" => f.more_apps = on,
                 "admin_tools" => f.admin_tools = on,
                 "desktop_wallpaper_only" => f.desktop_wallpaper_only = on,
+                "launch_anim" => f.launch_anim = on,
+                "press_tilt" => f.press_tilt = on,
+                "staggered_flips" => f.staggered_flips = on,
+                "livetile_3d" => f.livetile_3d = on,
                 _ => {}
             }
         }
@@ -543,11 +561,15 @@ pub(crate) fn parse_tiles_flags(s: &str) -> TilesFlags {
 
 pub(crate) fn format_tiles_flags(f: TilesFlags) -> String {
     format!(
-        "more_tiles={}\nmore_apps={}\nadmin_tools={}\ndesktop_wallpaper_only={}\n",
+        "more_tiles={}\nmore_apps={}\nadmin_tools={}\ndesktop_wallpaper_only={}\nlaunch_anim={}\npress_tilt={}\nstaggered_flips={}\nlivetile_3d={}\n",
         if f.more_tiles { 1 } else { 0 },
         if f.more_apps { 1 } else { 0 },
         if f.admin_tools { 1 } else { 0 },
-        if f.desktop_wallpaper_only { 1 } else { 0 }
+        if f.desktop_wallpaper_only { 1 } else { 0 },
+        if f.launch_anim { 1 } else { 0 },
+        if f.press_tilt { 1 } else { 0 },
+        if f.staggered_flips { 1 } else { 0 },
+        if f.livetile_3d { 1 } else { 0 },
     )
 }
 
@@ -557,6 +579,10 @@ pub(crate) fn toggle_tile_flag(f: &mut TilesFlags, idx: usize) -> bool {
         1 => &mut f.more_apps,
         2 => &mut f.admin_tools,
         3 => &mut f.desktop_wallpaper_only,
+        4 => &mut f.launch_anim,
+        5 => &mut f.press_tilt,
+        6 => &mut f.staggered_flips,
+        7 => &mut f.livetile_3d,
         _ => return false,
     };
     *slot = !*slot;
@@ -568,7 +594,11 @@ pub(crate) fn tile_flag(f: TilesFlags, idx: usize) -> bool {
         0 => f.more_tiles,
         1 => f.more_apps,
         2 => f.admin_tools,
-        _ => f.desktop_wallpaper_only,
+        3 => f.desktop_wallpaper_only,
+        4 => f.launch_anim,
+        5 => f.press_tilt,
+        6 => f.staggered_flips,
+        _ => f.livetile_3d,
     }
 }
 
@@ -682,6 +712,7 @@ enum Hit {
     QuickReset,
     TileToggle(usize),
     TileNamesToggle,
+    TileRoundToggle,
     ClearTiles,
     ViewConnSettings,
     WifiToggle,
@@ -1116,12 +1147,13 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
         let mut body: Vec<(RECT, Hit)> = Vec::new();
         let content_bottom_l: i32;
         if view == View::Tiles {
-            for i in 0..4usize {
+            for i in 0..8usize {
                 body.push((rc(mx, by(16 + i as i32 * 60), right, by(16 + i as i32 * 60 + 52)), Hit::TileToggle(i)));
             }
-            body.push((rc(mx, by(256), right, by(308)), Hit::TileNamesToggle));
-            body.push((rc(mx, by(356), mx + l(100), by(388)), Hit::ClearTiles));
-            content_bottom_l = 404;
+            body.push((rc(mx, by(496), right, by(548)), Hit::TileNamesToggle));
+            body.push((rc(mx, by(556), right, by(608)), Hit::TileRoundToggle));
+            body.push((rc(mx, by(656), mx + l(100), by(688)), Hit::ClearTiles));
+            content_bottom_l = 704;
         } else if view == View::Networks {
             // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
@@ -1520,7 +1552,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
     let body_tint = style::pal().bg;
 
     // Crisp accent left seam.
-    draw::fill(dc, rc(0, 0, l(2), h), style::mix(style::pal().accent, WHITE, 0.3));
+    // Left edge stays seamless with the pane glass (no accent stripe).
 
     // Scrollable / context body clipped below the header.
     let saved = SaveDC(dc);
@@ -1592,6 +1624,10 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             lbl("Show more apps in Apps view", t!("Показывать больше приложений в списке приложений", "Show more apps in Apps view", ja: "アプリ ビューでアプリをさらに表示", pt: "Mostrar mais aplicações na vista Aplicações", zh: "在应用视图中显示更多应用")),
             lbl("Show administrative tools", t!("Показывать средства администрирования", "Show administrative tools", ja: "管理ツールを表示", pt: "Mostrar ferramentas administrativas", zh: "显示管理工具")),
             lbl("Desktop tile: wallpaper only", t!("Плитка рабочего стола: только обои", "Desktop tile: wallpaper only", ja: "デスクトップ タイル: 壁紙のみ", pt: "Mosaico Ambiente de Trabalho: só papel de parede", zh: "桌面磁贴：仅显示壁纸")),
+            lbl("App launch flip animation", t!("Анимация переворота при запуске", "App launch flip animation", ja: "アプリ起動の反転アニメーション", pt: "Animação de rotação ao iniciar", zh: "应用启动翻转动画")),
+            lbl("Tile press tilt", t!("Наклон плитки при нажатии", "Tile press tilt", ja: "タイル押下時の傾き", pt: "Inclinação ao premir mosaico", zh: "磁贴按压倾斜")),
+            lbl("Staggered live tile flips", t!("Разнесённый переворот живых плиток", "Staggered live tile flips", ja: "ライブタイルの時間差反転", pt: "Rotação escalonada dos mosaicos", zh: "错峰翻转动态磁贴")),
+            lbl("3D live tile flip", t!("3D-переворот живых плиток", "3D live tile flip", ja: "ライブタイルの3D反転", pt: "Rotação 3D dos mosaicos", zh: "动态磁贴 3D 翻转")),
         ];
         for &(r, hit) in items.iter() {
             if !in_view(&r) {
@@ -1600,7 +1636,7 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             match hit {
                 Hit::TileToggle(i) => {
                     let on = tile_flag(m.tiles, i);
-                    draw::text(dc, caps[i.min(3)], rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, caps[i.min(7)], rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, right, r.top, 26);
                     paint_switch_anim(g, 10 + i as u32, sr, on, p.accent, scale);
@@ -1610,7 +1646,14 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     draw::text(dc, lbl("Show app names on tiles", t!("Показывать названия приложений на плитках", "Show app names on tiles", ja: "タイルにアプリ名を表示", pt: "Mostrar nomes das aplicações nos mosaicos", zh: "在磁贴上显示应用名称")), rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
                     draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
                     let sr = tile_switch_rect(scale, right, r.top, 26);
-                    paint_switch_anim(g, 14, sr, on, p.accent, scale);
+                    paint_switch_anim(g, 18, sr, on, p.accent, scale);
+                }
+                Hit::TileRoundToggle => {
+                    let on = style::start_tile_round();
+                    draw::text(dc, lbl("Rounded tile corners", t!("Скруглённые углы плиток", "Rounded tile corners", ja: "タイルの角を丸くする", pt: "Cantos arredondados dos mosaicos", zh: "圆角磁贴")), rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
+                    let sr = tile_switch_rect(scale, right, r.top, 26);
+                    paint_switch_anim(g, 19, sr, on, p.accent, scale);
                 }
                 Hit::ClearTiles => {
                     let a = if hot == hit { 95 } else { 52 };
@@ -1622,9 +1665,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             }
         }
         let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
-        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(324), right, by(348)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(624), right, by(648)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
         if m.tiles_cleared {
-            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(356), right, by(388)), SOFT_TEXT, fonts.small, DT_LEFT);
+            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(656), right, by(688)), SOFT_TEXT, fonts.small, DT_LEFT);
         }
         RestoreDC(dc, saved);
         if let Some(br) = find_item(items, Hit::Back) {
@@ -2916,6 +2959,13 @@ unsafe fn activate(h: HWND, hit: Hit) {
             crate::fly::invalidate_starts();
             InvalidateRect(h, null(), 0);
         }
+        Hit::TileRoundToggle => {
+            style::set_start_tile_round(!style::start_tile_round());
+            crate::xstart::gpu::scene::clear_caches();
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
+            crate::fly::invalidate_starts();
+            InvalidateRect(h, null(), 0);
+        }
         Hit::ClearTiles => {
             // Runtime-only live-tile cache clear + brief non-modal confirmation inside the pane.
             crate::fly::clear_tile_personal_info();
@@ -3439,6 +3489,28 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 InvalidateRect(h, null(), 0);
             }
             0
+        }
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            winrust_common::touch::allow_vertical_pan(h);
+            DefWindowProcW(h, m, wp, lp)
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(dy) = winrust_common::touch::vertical_pan(h, lp) {
+                if dy != 0 {
+                    WHEEL_CHASE.set(None);
+                    KillTimer(h, T_WHEEL);
+                    KillTimer(h, T_SCROLL);
+                    let max_s = with(|s| body_max_scroll(h, &s.model));
+                    with(|s| {
+                        s.scroll_t0 = None;
+                        s.scroll = (s.scroll + dy).clamp(0, max_s);
+                    });
+                    InvalidateRect(h, null(), 0);
+                }
+                0
+            } else {
+                DefWindowProcW(h, m, wp, lp)
+            }
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
             if with(|s| s.slider.is_some()) {
@@ -4039,16 +4111,44 @@ mod phase4_tests {
 
     #[test]
     fn tiles_flags_defaults_text_roundtrip_and_start_hooks_are_pure() {
-        assert_eq!(TilesFlags::DEFAULT, TilesFlags { more_tiles: false, more_apps: true, admin_tools: true, desktop_wallpaper_only: false });
+        assert_eq!(
+            TilesFlags::DEFAULT,
+            TilesFlags {
+                more_tiles: false,
+                more_apps: true,
+                admin_tools: true,
+                desktop_wallpaper_only: false,
+                launch_anim: true,
+                press_tilt: true,
+                staggered_flips: true,
+                livetile_3d: true,
+            }
+        );
         assert_eq!(parse_tiles_flags(""), TilesFlags::DEFAULT);
-        assert_eq!(parse_tiles_flags("more_tiles=1\nmore_apps=0\nadmin_tools=0\ndesktop_wallpaper_only=1\n"), TilesFlags { more_tiles: true, more_apps: false, admin_tools: false, desktop_wallpaper_only: true });
+        assert_eq!(
+            parse_tiles_flags("more_tiles=1\nmore_apps=0\nadmin_tools=0\ndesktop_wallpaper_only=1\nlaunch_anim=0\npress_tilt=0\nstaggered_flips=0\nlivetile_3d=0\n"),
+            TilesFlags {
+                more_tiles: true,
+                more_apps: false,
+                admin_tools: false,
+                desktop_wallpaper_only: true,
+                launch_anim: false,
+                press_tilt: false,
+                staggered_flips: false,
+                livetile_3d: false,
+            }
+        );
         assert_eq!(parse_tiles_flags(" more_tiles = 1 \n"), TilesFlags { more_tiles: true, ..TilesFlags::DEFAULT });
-        for bits in 0..16u8 {
+        for bits in 0..=255u8 {
             let f = TilesFlags {
                 more_tiles: bits & 1 != 0,
                 more_apps: bits & 2 != 0,
                 admin_tools: bits & 4 != 0,
                 desktop_wallpaper_only: bits & 8 != 0,
+                launch_anim: bits & 16 != 0,
+                press_tilt: bits & 32 != 0,
+                staggered_flips: bits & 64 != 0,
+                livetile_3d: bits & 128 != 0,
             };
             assert_eq!(parse_tiles_flags(&format_tiles_flags(f)), f);
         }
@@ -4057,9 +4157,28 @@ mod phase4_tests {
         assert!(!toggle_tile_flag(&mut f, 1));
         assert!(!toggle_tile_flag(&mut f, 2));
         assert!(toggle_tile_flag(&mut f, 3));
+        assert!(!toggle_tile_flag(&mut f, 4));
+        assert!(!toggle_tile_flag(&mut f, 5));
+        assert!(!toggle_tile_flag(&mut f, 6));
+        assert!(!toggle_tile_flag(&mut f, 7));
         assert!(!toggle_tile_flag(&mut f, 9));
-        assert_eq!(f, TilesFlags { more_tiles: true, more_apps: false, admin_tools: false, desktop_wallpaper_only: true });
-        assert_eq!((tile_flag(f, 0), tile_flag(f, 1), tile_flag(f, 2), tile_flag(f, 3)), (true, false, false, true));
+        assert_eq!(
+            f,
+            TilesFlags {
+                more_tiles: true,
+                more_apps: false,
+                admin_tools: false,
+                desktop_wallpaper_only: true,
+                launch_anim: false,
+                press_tilt: false,
+                staggered_flips: false,
+                livetile_3d: false,
+            }
+        );
+        assert_eq!(
+            (tile_flag(f, 0), tile_flag(f, 1), tile_flag(f, 2), tile_flag(f, 3), tile_flag(f, 4), tile_flag(f, 5), tile_flag(f, 6), tile_flag(f, 7)),
+            (true, false, false, true, false, false, false, false)
+        );
 
         assert_eq!(apps_row_pitch(true), 38);
         assert_eq!(apps_row_pitch(false), 46);
@@ -4156,8 +4275,19 @@ mod phase4_tests {
             }
             let tnames = find_item(&ti, Hit::TileNamesToggle).unwrap();
             assert_eq!(hit_at(&ti, &tm, tnames.left + 8, (tnames.top + tnames.bottom) / 2), Hit::TileNamesToggle);
+            let tround = find_item(&ti, Hit::TileRoundToggle).unwrap();
+            if tround.bottom <= tm.body_bottom {
+                assert_eq!(hit_at(&ti, &tm, tround.left + 8, (tround.top + tround.bottom) / 2), Hit::TileRoundToggle);
+            }
             let clr = find_item(&ti, Hit::ClearTiles).unwrap();
-            assert_eq!(hit_at(&ti, &tm, (clr.left + clr.right) / 2, (clr.top + clr.bottom) / 2), Hit::ClearTiles);
+            if clr.bottom <= tm.body_bottom {
+                assert_eq!(hit_at(&ti, &tm, (clr.left + clr.right) / 2, (clr.top + clr.bottom) / 2), Hit::ClearTiles);
+            } else {
+                let mut ti_s = Vec::new();
+                let tm_s = geometry(scale, w, h, View::Tiles, Ctx::Start, 0, clr.bottom - tm.body_bottom + 20, 14, 14, PatGeom { count: 20, page: 0, pages: 2, tab: 1 }, &mut ti_s);
+                let clr_s = find_item(&ti_s, Hit::ClearTiles).unwrap();
+                assert_eq!(hit_at(&ti_s, &tm_s, (clr_s.left + clr_s.right) / 2, (clr_s.top + clr_s.bottom) / 2), Hit::ClearTiles);
+            }
             for (i, &(a, ah)) in ti.iter().enumerate() {
                 if ah != Hit::Back {
                     assert!(!overlaps(&back, &a));

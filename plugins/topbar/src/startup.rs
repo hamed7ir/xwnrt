@@ -39,8 +39,28 @@ pub(super) fn run() {
             return;
         }
         if let Some(id) = activate_request(&argv) {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            std::process::exit(if activate_here(id) { 0 } else { 1 }); // the exit code tells whether the app started
+            let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+            AllowSetForegroundWindow(u32::MAX);
+            let mut ok = activate_here(id);
+            if !ok {
+                let explorer = std::path::PathBuf::from(
+                    std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into()),
+                )
+                .join("explorer.exe");
+                ok = std::process::Command::new(explorer)
+                    .arg(format!(r"shell:AppsFolder\{id}"))
+                    .spawn()
+                    .is_ok();
+            }
+            if ok {
+                // Let out-of-proc ApplicationActivationManager / TwinUI finish foreground handoff
+                // before tearing down COM (abrupt process::exit on Build 15035 can leave UWP apps suspended).
+                thread::sleep(std::time::Duration::from_millis(120));
+            }
+            if com_ok {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+            std::process::exit(if ok { 0 } else { 1 }); // the exit code tells whether the app started
         }
         if winrust_common::launch::args().any(|a| a == "--restore") {
             init_dpi_awareness(); // monitor, bar and work-area rectangles in real pixels here too

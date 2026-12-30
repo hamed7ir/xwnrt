@@ -78,6 +78,15 @@ pub(crate) unsafe fn click(h: i32, left: bool, mid: bool) {
         POW_R | POW_S | POW_H if left => power_click(h),
         POW_R => restart_menu(tip_cx(&bar_layout(BAR.load(Relaxed) as HWND), POW_R)),
         KEYB if left => fly::touch_keyboard(),
+        BACK_BTN if left => {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VK_BROWSER_BACK};
+            // Send system Back (VK_BROWSER_BACK) to the active app (UWP, File Explorer, Settings, browsers).
+            let mut inp = [
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_BROWSER_BACK, wScan: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 } } },
+                INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_BROWSER_BACK, wScan: 0, dwFlags: KEYEVENTF_KEYUP, time: 0, dwExtraInfo: 0 } } },
+            ];
+            SendInput(2, inp.as_mut_ptr(), size_of::<INPUT>() as i32);
+        }
         TRASH if left => { open(&wide("shell:RecycleBinFolder")); }
         TRASH => {
             let items = vec![fly::MItem::new(t!("Очистить корзину", "Empty Recycle Bin", ar: "إفراغ سلة المحذوفات", ja: "ごみ箱を空にする", pt: "Esvaziar Lixeira", zh: "清空回收站", es: "Vaciar la Papelera", de: "Papierkorb leeren", fr: "Vider la Corbeille", tr: "Geri Dönüşüm Kutusunu boşalt", tw: "清理資源回收筒", ko: "휴지통 비우기", uk: "Очистити Кошик", pl: "Opróżnij Kosz"))];

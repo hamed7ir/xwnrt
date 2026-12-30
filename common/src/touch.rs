@@ -22,6 +22,7 @@ const GC_PAN_WITH_INERTIA: u32 = 0x0000_0010;
 #[derive(Default)]
 struct PanState {
     active: Option<(usize, i32)>,
+    start_x: i32,
     rem: i32,
 }
 
@@ -95,14 +96,40 @@ pub unsafe fn allow_vertical_pan(hwnd: HWND) {
     }
 }
 
-unsafe fn read_pan(lp: LPARAM) -> Option<(i32, u32)> {
+unsafe fn read_pan_at(lp: LPARAM) -> Option<(i32, i32, u32)> {
     let mut gi: GESTUREINFO = unsafe { std::mem::zeroed() };
     gi.cbSize = size_of::<GESTUREINFO>() as u32;
     if unsafe { GetGestureInfo(lp as HGESTUREINFO, &mut gi) } == 0 || gi.dwID != GID_PAN {
         return None;
     }
     unsafe { CloseGestureInfoHandle(lp as HGESTUREINFO) };
-    Some((i32::from(gi.ptsLocation.y), gi.dwFlags))
+    Some((i32::from(gi.ptsLocation.x), i32::from(gi.ptsLocation.y), gi.dwFlags))
+}
+
+unsafe fn read_pan(lp: LPARAM) -> Option<(i32, u32)> {
+    let (_, y, flags) = unsafe { read_pan_at(lp)? };
+    Some((y, flags))
+}
+
+/// Like [`vertical_pan_logical`], and also returns the gesture's starting client X coordinate so
+/// split-pane windows (e.g. left sidebar + right page) scroll the pane where the finger started.
+///
+/// # Safety
+/// `hwnd` must be a valid window handle and `lp` the `LPARAM` (`HGESTUREINFO`) of an active `WM_GESTURE`.
+pub unsafe fn vertical_pan_logical_at(hwnd: HWND, lp: LPARAM, dpi: u32) -> Option<(i32, i32)> {
+    use windows_sys::Win32::{Foundation::POINT, Graphics::Gdi::ScreenToClient};
+    let (sx, y, flags) = unsafe { read_pan_at(lp)? };
+    let mut pt = POINT { x: sx, y };
+    unsafe { ScreenToClient(hwnd, &mut pt) };
+    let (dy, start_x) = PAN.with_borrow_mut(|st| {
+        if flags & GF_BEGIN != 0 || st.active.is_none_or(|(h, _)| h != hwnd as usize) {
+            st.start_x = pt.x;
+        }
+        let x0 = st.start_x;
+        let dy = st.pan_logical(hwnd as usize, y, flags, dpi);
+        (dy, x0)
+    });
+    Some((dy, start_x))
 }
 
 /// Handles a `WM_GESTURE` message if it is `GID_PAN`, returning `Some(dy)` in physical pixels (positive = scroll down).

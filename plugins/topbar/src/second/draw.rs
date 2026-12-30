@@ -47,7 +47,9 @@ pub(super) unsafe fn paint(hwnd: HWND) {
         crate::paint::win7_layer(dc, cr);
     } else {
         if !painted_own {
-            if i18n::style::atmos::current().is_some() {
+            if g_pp {
+                fill(dc, cr, winrust_common::glass::tint_color(p.bg, p.accent), 0);
+            } else if i18n::style::atmos::current().is_some() {
                 i18n::style::atmos::fill(dc, 0, 0, cr.right, cr.bottom, p.bg);
             } else {
                 fill(dc, cr, p.bg, 0);

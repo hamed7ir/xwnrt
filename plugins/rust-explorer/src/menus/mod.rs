@@ -137,10 +137,10 @@ pub(super) fn full_menu_label() -> &'static str {
 }
 
 /// (offers "Run as administrator", offers "Edit"), by extension: the types Windows registers those verbs for.
-fn script_verbs(path: &Path) -> (bool, bool) {
+pub(crate) fn script_verbs(path: &Path) -> (bool, bool) {
     let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let script = matches!(ext.as_str(), "bat" | "cmd" | "ps1");
-    (matches!(ext.as_str(), "bat" | "cmd" | "exe" | "msc"), script)
+    (matches!(ext.as_str(), "bat" | "cmd" | "ps1" | "exe" | "msc" | "msi"), script)
 }
 
 fn run_verb(h: HWND, path: &Path, verb: &str) {

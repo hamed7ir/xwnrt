@@ -110,32 +110,15 @@ pub(crate) fn run_admin(hw: HWND, path: &Path, params: Option<&str>) {
 }
 
 pub(crate) fn run_admin_in(hw: HWND, path: &Path, params: Option<&str>, cwd: Option<&Path>) {
-    use windows_sys::Win32::UI::Shell::{SEE_MASK_INVOKEIDLIST, SEE_MASK_NOASYNC, SEE_MASK_FLAG_NO_UI};
-    use std::os::windows::ffi::OsStrExt;
     let norm_path = super::admin_plan::normalize_shell_path(path);
     let link_info = is_lnk(&norm_path).then(|| super::admin_plan::read_link_info(&norm_path)).flatten();
     let cmd_exe = PathBuf::from(winrust_common::launch::system_program("cmd.exe"));
     let plan = super::admin_plan::plan_admin_launch(&norm_path, params, cwd, link_info.as_ref(), &cmd_exe);
-    let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-    let file = wide(&plan.file);
-    let dir = plan.cwd.as_deref().filter(|d| !d.as_os_str().is_empty()).map(wide);
-    let args = plan.params.as_deref().filter(|s| !s.is_empty()).map(w);
-    let verb = w("runas");
-    unsafe {
-        let mut sei: SHELLEXECUTEINFOW = std::mem::zeroed();
-        sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | if plan.invoke_id_list { SEE_MASK_INVOKEIDLIST } else { 0 };
-        sei.hwnd = hw;
-        sei.lpVerb = verb.as_ptr();
-        sei.lpFile = file.as_ptr();
-        sei.lpParameters = args.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-        sei.lpDirectory = dir.as_ref().map_or(ptr::null(), |s| s.as_ptr());
-        sei.nShow = SW_SHOWNORMAL;
-        if ShellExecuteExW(&mut sei) == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32) {
-                warn(hw, &error.to_string());
-            }
+    if !winrust_common::launch::run_as_admin(hw as _, &plan.file, plan.params.as_deref(), plan.cwd.as_deref()) {
+        let error = std::io::Error::last_os_error();
+        let code = error.raw_os_error();
+        if code != Some(windows_sys::Win32::Foundation::ERROR_CANCELLED as i32) && code != Some(0) {
+            warn(hw, &error.to_string());
         }
     }
 }

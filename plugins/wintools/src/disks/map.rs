@@ -267,6 +267,17 @@ unsafe extern "system" fn proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRE
             }
         }
         WM_MOUSEWHEEL => scroll(h, TOP.get() - (wp >> 16) as i16 as i32 * line / WHEEL_DELTA as i32),
+        winrust_common::touch::WM_GESTURENOTIFY => {
+            unsafe { winrust_common::touch::allow_vertical_pan(h) };
+            return unsafe { DefWindowProcW(h, msg, wp, lp) };
+        }
+        winrust_common::touch::WM_GESTURE => {
+            if let Some(dy) = unsafe { winrust_common::touch::vertical_pan(h, lp) } {
+                if dy != 0 { scroll(h, TOP.get() + dy); }
+            } else {
+                return unsafe { DefWindowProcW(h, msg, wp, lp) };
+            }
+        }
         WM_VSCROLL => {
             let mut s: SCROLLINFO = unsafe { std::mem::zeroed() };
             (s.cbSize, s.fMask) = (size_of::<SCROLLINFO>() as u32, SIF_TRACKPOS);
