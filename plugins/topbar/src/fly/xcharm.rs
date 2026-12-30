@@ -51,7 +51,7 @@ pub(crate) fn charm_brightness_refresh() {
         BRIGHT.store(v, Ordering::Relaxed);
     }
     std::thread::spawn(|| {
-        let v = super::radio::read_brightness();
+        let v = super::radio::read_internal().unwrap_or(-1);
         BRIGHT.store(v, Ordering::Relaxed);
     });
 }
@@ -59,7 +59,7 @@ pub(crate) fn charm_brightness_refresh() {
 pub(crate) fn charm_brightness_set(v: i32) {
     let v = v.clamp(0, 100);
     BRIGHT.store(v, Ordering::Relaxed);
-    super::radio::set_brightness(v);
+    super::radio::set_internal(v);
 }
 
 fn wlan_software_radio_on() -> Option<bool> {
@@ -419,12 +419,7 @@ pub(crate) unsafe fn run_quick_tile(i: u8) -> bool {
                     true
                 }
             },
-            7 => {
-                if crate::quick::set_night_light(!crate::quick::night_light().unwrap_or(false)) { false } else {
-                    crate::open(&wide("ms-settings:nightlight"));
-                    true
-                }
-            }
+            7 => { crate::quick::toggle_night_light(); false }
             8 => { let _ = Command::new("DisplaySwitch.exe").spawn(); true }
             _ => false,
         }

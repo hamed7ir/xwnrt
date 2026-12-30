@@ -1,4 +1,4 @@
-//! DPI calls introduced after Windows 8.1, resolved at run time so every program still loads on RT 8.1.
+//! DPI calls introduced after Windows 8.1, resolved at run time so every program still loads on RT 8.1 and 15035.
 use std::{ffi::c_void, sync::OnceLock};
 use windows_sys::Win32::{
     Foundation::FARPROC,
@@ -47,24 +47,30 @@ pub fn physical_pixels() -> ThreadAwareness {
     ThreadAwareness { set, previous }
 }
 
-/// Enables Per-Monitor V2 DPI awareness dynamically, falling back to Per-Monitor V1 or SetProcessDPIAware
-/// on older Windows builds (such as 15035 or 8.1) without static entry-point imports.
-pub fn init_per_monitor_v2() {
+/// Makes the calling process per-monitor DPI aware (V2) dynamically, falling back to Per-Monitor V1
+/// or `SetProcessDPIAware` on older Windows builds (such as 15035 or 8.1) without static imports.
+pub fn per_monitor_aware_v2() -> bool {
     type SetCtx = unsafe extern "system" fn(*mut c_void) -> i32;
     type SetLegacy = unsafe extern "system" fn() -> i32;
     if let Some(p) = user32_proc(c"SetProcessDpiAwarenessContext") {
         let f: SetCtx = unsafe { std::mem::transmute(p) };
         if unsafe { f(-4isize as *mut c_void) } != 0 {
-            return;
+            return true;
         }
         if unsafe { f(-3isize as *mut c_void) } != 0 {
-            return;
+            return true;
         }
     }
     if let Some(p) = user32_proc(c"SetProcessDPIAware") {
         let f: SetLegacy = unsafe { std::mem::transmute(p) };
-        unsafe { f() };
+        return unsafe { f() } != 0;
     }
+    false
+}
+
+/// Enables Per-Monitor V2 DPI awareness dynamically (alias kept for existing callers).
+pub fn init_per_monitor_v2() {
+    let _ = per_monitor_aware_v2();
 }
 
 impl Drop for ThreadAwareness {

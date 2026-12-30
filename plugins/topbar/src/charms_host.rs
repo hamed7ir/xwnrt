@@ -36,9 +36,6 @@ pub(crate) unsafe fn start(hi: HINSTANCE) {
 unsafe fn bring_window(w: HWND) {
     // Every host().bring call site is an app-switcher pick: dismiss open Start (and its topmost fade ghost) at once so
     // Start cannot stay over the window the user chose.
-    if !fly::start_hwnd().is_null() {
-        fly::close_now();
-    }
     if fly::is_open(fly::Kind::Start) { fly::close_now(); }
     if crate::xstart::host::is_open() { crate::xstart::host::close_now_host(); }
     bring(w);

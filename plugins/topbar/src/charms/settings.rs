@@ -398,7 +398,7 @@ pub(crate) fn quick_is_on(q: QuickItem, wifi_on: bool) -> Option<bool> {
         QuickItem::Bluetooth => crate::quick::bluetooth(),
         QuickItem::Airplane => crate::quick::airplane(),
         QuickItem::EnergySaver => Some(crate::quick::energy_saver()),
-        QuickItem::NightLight => crate::quick::night_light(),
+        QuickItem::NightLight => winrust_common::night_light::on(),
         QuickItem::Hotspot => crate::quick::hotspot(),
         QuickItem::Accessibility => Some(crate::quick::accessibility_on()),
         QuickItem::Volume

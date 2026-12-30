@@ -138,7 +138,7 @@ pub(crate) unsafe fn switcher_app_menu(owner: HWND, target: HWND, x: i32, y: i32
         wm::Pick::Item(ID_PIN) => unsafe {
             match pin_hit {
                 Some(p) => crate::pins::unpin(p),
-                None => crate::pins::pin_exe(&exe, &crate::pins::proc_args(switcher_pid_of(target), &exe)),
+                None => crate::pins::pin_exe(&exe, ""),
             }
             crate::refresh_buttons();
         },
