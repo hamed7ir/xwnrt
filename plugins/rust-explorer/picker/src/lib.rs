@@ -221,7 +221,16 @@ fn custom_com_picker_active() -> bool {
 /// Keep the last folder in this UI thread only.
 pub fn choose(owner: HWND, spec: &str, fallback: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     if custom_com_picker_active() {
-        return fallback();
+        let parsed = winrust_common::pick::parse_filter(spec);
+        let pairs: Vec<(&str, &str)> = parsed.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+        match winrust_common::pick::open_file(owner, "", &pairs) {
+            winrust_common::pick::Picked::File(path) => {
+                LAST.set(path.parent().map(Path::to_owned));
+                return Some(path);
+            }
+            winrust_common::pick::Picked::Cancelled => return None,
+            winrust_common::pick::Picked::Failed => return fallback(),
+        }
     }
     let start=LAST.with_borrow(Clone::clone);
     finish(owner,open(owner,start.as_deref(),spec,false),fallback)

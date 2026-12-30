@@ -3,6 +3,13 @@ use super::*;
 
 /// A folder on disk, None when cancelled. `title` in place of "Select folder"; `start` in place of where the last one was chosen.
 pub fn choose_folder(owner: HWND, title: Option<&str>, start: Option<&Path>) -> Option<PathBuf> {
+    if custom_com_picker_active() {
+        let picked = unsafe { windows_folder(owner, title, start) };
+        if let Some(ref p) = picked {
+            LAST.set(Some(p.clone()));
+        }
+        return picked;
+    }
     let choice=if winrust_common::replacement_file_manager().is_some() {
         let last=LAST.with_borrow(Clone::clone);
         show(owner,start.or(last.as_deref()),&[],false,title)

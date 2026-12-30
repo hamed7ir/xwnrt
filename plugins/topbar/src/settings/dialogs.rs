@@ -33,6 +33,18 @@ unsafe fn ask_look_file(save: bool) -> Option<String> {
 }
 
 pub(crate) unsafe fn pick_file(owner: HWND, save: bool, filter_text: &str, extension: &str, default: &str) -> Option<String> {
+    let parsed = winrust_common::pick::parse_filter(filter_text);
+    let pairs: Vec<(&str, &str)> = parsed.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+    let picked = if save {
+        winrust_common::pick::save_file(owner, "", default, extension, &pairs)
+    } else {
+        winrust_common::pick::open_file(owner, "", &pairs)
+    };
+    match picked {
+        winrust_common::pick::Picked::File(p) => return Some(p.to_string_lossy().into_owned()),
+        winrust_common::pick::Picked::Cancelled => return None,
+        winrust_common::pick::Picked::Failed => {}
+    }
     use windows_sys::Win32::UI::Controls::Dialogs::{OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW, GetOpenFileNameW, GetSaveFileNameW};
     let mut buf = [0u16; 260];
     let name = wide(if save { default } else { "" });

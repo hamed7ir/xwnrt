@@ -62,7 +62,14 @@ pub fn open_file(owner: HWND, filter: &str) -> Option<std::path::PathBuf> {
 }
 
 pub fn save_file(owner: HWND, initial: &str, filter: &str) -> Option<std::path::PathBuf> {
-    file_dialog(owner, true, initial, filter)
+    let parsed = winrust_common::pick::parse_filter(filter);
+    let pairs: Vec<(&str, &str)> = parsed.iter().map(|(n, p)| (n.as_str(), p.as_str())).collect();
+    let def_ext = pairs.first().and_then(|(_, pat)| pat.split(';').next()).and_then(|p| p.trim().strip_prefix("*.")).unwrap_or("");
+    match winrust_common::pick::save_file(owner, "", initial, def_ext, &pairs) {
+        winrust_common::pick::Picked::File(p) => Some(p),
+        winrust_common::pick::Picked::Cancelled => None,
+        winrust_common::pick::Picked::Failed => file_dialog(owner, true, initial, filter),
+    }
 }
 
 thread_local!(static PROMPT: Cell<i32> = const { Cell::new(0) }); // 0 open, 1 OK, 2 cancel

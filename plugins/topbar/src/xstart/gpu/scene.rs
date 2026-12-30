@@ -178,7 +178,8 @@ pub(crate) fn render_home(
     let d2 = presenter.d2().clone();
 
     let alpha_glass = presenter.is_alpha();
-    let (bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, brush) =
+    let sel_badge_px = (scene.focus_stroke * 12.0).round().clamp(22.0, 34.0) as u32;
+    let (bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush) =
         SCENE_CACHE.with_borrow_mut(|c| -> Result<_, String> {
             let bg_bmp = if alpha_glass {
                 None
@@ -257,8 +258,38 @@ pub(crate) fn render_home(
             } else {
                 None
             };
+            let sel_badge_bmp = if scene.tiles.iter().any(|q| q.selected && !q.placeholder) {
+                let bkey = super::tiles::hash_words(&[40, sel_badge_px as u64, scene.accent as u64]);
+                let accent_c = scene.accent;
+                c.chrome.get_or_paint(&d2, &mut c.scratch, bkey, sel_badge_px, sel_badge_px, |sdc, bw, bh| {
+                    use windows_sys::Win32::Foundation::RECT;
+                    use windows_sys::Win32::Graphics::Gdi::{CreatePen, CreateSolidBrush, DeleteObject, FillRect, LineTo, MoveToEx, PS_SOLID, SelectObject};
+                    unsafe {
+                        let br = CreateSolidBrush(accent_c);
+                        let r = RECT { left: 0, top: 0, right: bw, bottom: bh };
+                        FillRect(sdc, &r, br);
+                        DeleteObject(br as _);
+                        let pen_w = (bw / 10).max(2);
+                        let pen = CreatePen(PS_SOLID as i32, pen_w, 0x00FF_FFFF);
+                        let old = SelectObject(sdc, pen as _);
+                        let mx = bw as f32 * 0.5;
+                        let my = bh as f32 * 0.5;
+                        let cr = bw as f32 * 0.36;
+                        let (x0, y0) = ((mx - cr * 0.85).round() as i32, (my + cr * 0.05).round() as i32);
+                        let (x1, y1) = ((mx - cr * 0.15).round() as i32, (my + cr * 0.72).round() as i32);
+                        let (x2, y2) = ((mx + cr * 0.90).round() as i32, (my - cr * 0.65).round() as i32);
+                        MoveToEx(sdc, x0, y0, std::ptr::null_mut());
+                        LineTo(sdc, x1, y1);
+                        LineTo(sdc, x2, y2);
+                        SelectObject(sdc, old);
+                        DeleteObject(pen as _);
+                    }
+                }).ok()
+            } else {
+                None
+            };
             let brush = c.brush(&d2, colorref_to_d2d(0x00FF_FFFF, 1.0))?;
-            Ok((bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, brush))
+            Ok((bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush))
         })?;
 
     let screen_rc = rect_f(0, 0, scene.screen_w, scene.screen_h);
@@ -367,10 +398,25 @@ pub(crate) fn render_home(
                     d2.FillRectangle(&rc, &brush);
                 }
                 if q.selected {
-                    brush.SetColor(&colorref_to_d2d(scene.accent, 0.28));
-                    d2.FillRectangle(&rc, &brush);
+                    let frame_w = (scene.focus_stroke * 1.6).max(3.0);
                     brush.SetColor(&colorref_to_d2d(scene.accent, 1.0));
-                    d2.DrawRectangle(&rc, &brush, scene.focus_stroke.max(2.0), None);
+                    d2.DrawRectangle(&rc, &brush, frame_w, None);
+                    // Top-right Windows 8.1 selection badge (accent square + white checkmark, matching AppList).
+                    // Rendered from a cached bitmap (never D2D DrawLine, whose by-value Vector2 breaks ARM32 HFA ABI).
+                    let b = (sel_badge_px as f32)
+                        .min((rc.right - rc.left) * 0.45)
+                        .min((rc.bottom - rc.top) * 0.45);
+                    let badge = D2D_RECT_F {
+                        left: rc.right - b,
+                        top: rc.top,
+                        right: rc.right,
+                        bottom: rc.top + b,
+                    };
+                    if let Some(sb) = &sel_badge_bmp {
+                        d2.DrawBitmap(sb as &ID2D1Bitmap, Some(&badge), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    } else {
+                        d2.FillRectangle(&badge, &brush);
+                    }
                 }
             } else {
                 brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 0.16 });

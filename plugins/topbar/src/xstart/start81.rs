@@ -6098,7 +6098,7 @@ unsafe fn try_gpu_apps(
     let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::Back | Act::AllApps));
     let foot_focused = foot_focus && focus_shown();
     let foot_key = if bar_open {
-        hash_words(&[4, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, accent() as u64, win81_blur_on() as u64])
+        hash_words(&[4, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, SEL_KEYS.with_borrow(|k| k.len()) as u64, accent() as u64, win81_blur_on() as u64])
     } else {
         hash_words(&[
             3,
@@ -6489,7 +6489,7 @@ unsafe fn try_gpu_home(
     let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::AllApps));
     let foot_focused = foot_focus && focus_shown();
     let foot_key = if bar_open {
-        hash_words(&[33, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, accent() as u64, win81_blur_on() as u64])
+        hash_words(&[33, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, sel_keys.len() as u64, accent() as u64, win81_blur_on() as u64])
     } else {
         hash_words(&[
             32, w as u64, h as u64, hash_bytes(0, cx.note.as_bytes()),
@@ -6901,8 +6901,21 @@ pub(super) fn drag_commit() -> bool {
     let Some(mut st) = DRAG.with_borrow_mut(|slot| slot.take()) else { return false };
     bump_drag_ver();
     let pin_k = super::pin_index(&st.path).unwrap_or(st.k);
+    let drag_sel_key = selection_key_for(&st.path, st.path == DESKTOP_PIN_PATH);
+    let multi_sel: Vec<String> = SEL_KEYS.with_borrow(|k| {
+        if k.len() > 1 && sel_has(k, &drag_sel_key) { k.clone() } else { Vec::new() }
+    });
     if far_outside {
-        super::start::move_pin_to_new_group(pin_k);
+        if !multi_sel.is_empty() {
+            let apps = unsafe { Data::now() }.apps.clone();
+            let paths: Vec<String> = multi_sel.into_iter().map(|k| {
+                if k == DESKTOP_PIN_PATH { k } else { canonical_key_path(&apps, &k) }
+            }).collect();
+            let _ = super::start::move_pins_to_new_group(&paths);
+            clear_selection();
+        } else {
+            super::start::move_pin_to_new_group(pin_k);
+        }
         return true;
     }
     let Some(preview) = st.preview.take() else { return false };
@@ -6913,6 +6926,19 @@ pub(super) fn drag_commit() -> bool {
             return false;
         }
         changed = true;
+        if !multi_sel.is_empty() {
+            let apps = unsafe { Data::now() }.apps.clone();
+            for sk in &multi_sel {
+                if *sk == drag_sel_key {
+                    continue;
+                }
+                let p = if sk == DESKTOP_PIN_PATH { sk.clone() } else { canonical_key_path(&apps, sk) };
+                if let Some(k_now) = super::pin_index(&p) {
+                    let _ = super::start::move_pin_to_group(k_now, target_group);
+                }
+            }
+            clear_selection();
+        }
         if let Some(src) = st.groups.iter().find(|g| g.group == st.source_group) {
             let src_tiles: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != st.k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
             let compacted = tm::compact(Flow::Horizontal, &src_tiles);
