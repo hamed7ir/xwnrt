@@ -24,7 +24,11 @@ xwnrt is a Rust shell replacement built on [WinRust](https://github.com/Lemxy/Wi
 
 To restore the stock Windows shell, run `uninstall.cmd` as administrator. If the taskbar is missing, open Task Manager with **Ctrl+Alt+Del** and run `explorer.exe`.
 
-See the release notes for known issues and share your Windows build, architecture and reproduction steps when [reporting a bug](https://github.com/hamed7ir/xwnrt/issues/new).
+## Report an issue
+
+Use the [xwnrt issue tracker](https://github.com/hamed7ir/xwnrt/issues/new/choose) for fork features, regressions, and platform-specific bugs such as ARM32 compatibility. Check the release notes for known issues and include your xwnrt version, Windows build, architecture, and reproduction steps.
+
+If you can reproduce the issue in WinRust, or your suggestion is for a shared WinRust feature, please use the [upstream issue tracker](https://github.com/HuhDept/WinRust/issues). If you're unsure or cannot run upstream on your device, file it here and say what you tested. We bring relevant upstream fixes into xwnrt when we sync the fork.
 
 ## Build
 

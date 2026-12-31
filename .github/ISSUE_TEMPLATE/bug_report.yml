@@ -1,12 +1,19 @@
 name: Bug report
-description: Report a bug or crash in WinRust
+description: Report a bug in xwnrt or on a platform supported by this fork
 labels: [bug]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Report xwnrt regressions, bugs in fork features, and platform-specific bugs here.
+        If the same issue occurs in upstream WinRust, please [report it upstream](https://github.com/HuhDept/WinRust/issues) and link any existing report.
+        If you're unsure or upstream is unavailable on your device, file it here with your build and reproduction steps. Use one issue per bug.
+
   - type: dropdown
     id: component
     attributes:
       label: Component
-      description: Which part of WinRust is affected?
+      description: Which part of xwnrt is affected?
       options:
         - topbar
         - rust-explorer
@@ -26,16 +33,16 @@ body:
   - type: input
     id: version
     attributes:
-      label: WinRust version
-      placeholder: e.g. v0.8.7
+      label: xwnrt version
+      placeholder: e.g. 0.9.1
     validations:
       required: true
 
   - type: input
     id: os
     attributes:
-      label: Windows version
-      placeholder: e.g. Windows 11 24H2 (Build 26100)
+      label: Windows build and architecture
+      placeholder: e.g. Windows 11 Build 26100 x64 or Windows 10 Build 15035 ARM32
     validations:
       required: true
 
@@ -43,6 +50,6 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Describe the bug, steps to reproduce, and what you expected instead. Screenshots or install.log snippets help.
+      description: Include the steps, what happened, and what you expected. Mention whether you tested upstream WinRust, and include relevant screenshots or redacted log excerpts if available.
     validations:
       required: true

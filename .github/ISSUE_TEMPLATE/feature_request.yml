@@ -1,12 +1,17 @@
 name: Feature request
-description: Suggest an improvement or new feature for WinRust
+description: Suggest an improvement to an xwnrt feature or supported platform
 labels: [enhancement]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for changes to xwnrt features or platform support. For improvements to a feature shared with upstream WinRust, please start with the [WinRust issue tracker](https://github.com/HuhDept/WinRust/issues). Use one issue per suggestion.
+
   - type: dropdown
     id: component
     attributes:
       label: Component
-      description: Which part of WinRust is this for?
+      description: Which part of xwnrt is this for?
       options:
         - topbar
         - rust-explorer
