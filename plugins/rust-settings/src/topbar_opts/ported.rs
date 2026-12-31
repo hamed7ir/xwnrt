@@ -81,6 +81,9 @@ pub(super) fn state(id: u8) -> bool {
         125 => start_gpu_enabled(),
         126 => st::start81_personalization().blur_only,
         128 => super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0),
+        129 => super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-back-btn.txt")).map_or(true, |v| v != 0),
+        130 => read_opt("topbar-bell-btn.txt") != 0,
+        131 => st::start_tile_glass(),
         _ => false,
     }
 }
@@ -134,6 +137,16 @@ pub(super) fn toggle(id: u8) {
         128 => {
             let cur = super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0);
             write_opt("topbar-start-live.txt", (!cur) as u32, 0);
+        }
+        129 => {
+            let cur = super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-back-btn.txt")).map_or(true, |v| v != 0);
+            write_opt("topbar-back-btn.txt", (!cur) as u32, 0);
+        }
+        130 => write_opt("topbar-bell-btn.txt", (read_opt("topbar-bell-btn.txt") == 0) as u32, 0),
+        131 => {
+            st::set_start_tile_glass(!st::start_tile_glass());
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, st::msg(), 0, 0) };
+            reload_topbar(0);
         }
         _ => {}
     }
@@ -224,6 +237,15 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::sw_h::<128>(
             t!("Живые плитки в меню «Пуск»", "Live tiles on Start"),
             t!("Вкл: отображать живые плитки и анимацию для UWP/WinRT приложений. Выкл: только статичные значки приложений.", "On: show live tiles and animations for UWP/WinRT apps. Off: static app logos only.")),
+        super::sections::sw_h::<131>(
+            t!("Прозрачные плитки «Пуск»", "Transparent Start tiles"),
+            t!("Вкл: полупрозрачный стеклянный фон плиток в меню «Пуск» 8.1 и 10. Выкл: сплошная заливка цветом акцента.", "On: translucent glass tile faces in Start 8.1 and 10. Off: solid accent tile fill.")),
+        super::sections::sw_h::<129>(
+            t!("Кнопка «Назад» на панели задач", "Back button on taskbar"),
+            t!("Вкл: показывать кнопку «Назад» слева от кнопки «Пуск» (удобно на планшетах). Выкл: скрыть.", "On: show a Back button to the left of the Start button (handy on tablets). Off: hidden.")),
+        super::sections::sw_h::<130>(
+            t!("Колокольчик уведомлений на панели задач", "Notification bell on taskbar"),
+            t!("Вкл: показывать значок колокольчика рядом с часами для открытия уведомлений. Выкл: скрыть (по умолчанию).", "On: show a bell icon next to the clock to open Notifications. Off: hidden (default).")),
         super::sections::sw_h::<126>(
             t!("Фон «Пуска» Windows 8.1: только размытие", "Windows 8.1 Start: blur-only background"),
             t!("Вкл: вместо узора полноэкранный «Пуск» Windows 8.1 использует выбранный вид системного стекла / размытия (DWM-размытие, акрил, Mica или размытие WinRust). Выкл: выбранный узор или обои.", "On: instead of a pattern, fullscreen Windows 8.1 Start uses your active Glass & blur setting (Windows blur, acrylic, Mica, or WinRust blur). Off: the selected pattern or wallpaper.")),

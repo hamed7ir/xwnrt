@@ -108,6 +108,7 @@ mod sh;
 mod desk;
 
 fn main() {
+    winrust_common::pgo::init();
     runtime_guard::install();
     if winrust_common::launch::args().nth(1).as_deref() == Some("--settings") {
         return winrust_common::settings::open_and_wait(&winrust_common::launch::args().nth(2).unwrap_or_default());

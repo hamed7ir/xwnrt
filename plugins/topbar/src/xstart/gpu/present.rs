@@ -16,9 +16,11 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
+use windows::core::Interface;
 use windows::Win32::Graphics::Dxgi::{
-    IDXGIOutput, IDXGISurface, IDXGISwapChain1, DXGI_PRESENT, DXGI_SCALING, DXGI_SCALING_NONE,
-    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT,
+    IDXGIOutput, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2, DXGI_PRESENT, DXGI_SCALING, DXGI_SCALING_NONE,
+    DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+    DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, DXGI_SWAP_EFFECT,
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_SWAP_EFFECT_SEQUENTIAL,
     DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
@@ -85,6 +87,7 @@ pub(crate) struct Presenter {
     core: Rc<GpuDevice>,
     swap: IDXGISwapChain1,
     composition: Option<super::composition::Composition>,
+    frame_waitable: isize,
     attached: bool,
     _not_send: PhantomData<*mut ()>,
 }
@@ -112,33 +115,44 @@ impl Presenter {
             let mut last_err = None;
             let mut created = None;
             for (effect, scaling) in SWAP_MODES {
-                let desc = DXGI_SWAP_CHAIN_DESC1 {
-                    Width: width,
-                    Height: height,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: BUFFER_COUNT,
-                    Scaling: scaling,
-                    SwapEffect: effect,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    Flags: 0,
-                    ..Default::default()
+                let is_flip = matches!(effect, DXGI_SWAP_EFFECT_FLIP_DISCARD | DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL);
+                let flag_tries: &[u32] = if is_flip {
+                    &[DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32, 0]
+                } else {
+                    &[0]
                 };
-                match unsafe {
-                    core.factory.CreateSwapChainForHwnd(
-                        &core.d3d,
-                        HWND(hwnd as *mut c_void),
-                        &desc as *const DXGI_SWAP_CHAIN_DESC1,
-                        None,
-                        None::<&IDXGIOutput>,
-                    )
-                } {
-                    Ok(s) => {
-                        created = Some((s, desc.Flags, effect.0));
-                        break;
+                for &try_flags in flag_tries {
+                    let desc = DXGI_SWAP_CHAIN_DESC1 {
+                        Width: width,
+                        Height: height,
+                        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                        BufferCount: BUFFER_COUNT,
+                        Scaling: scaling,
+                        SwapEffect: effect,
+                        AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: try_flags,
+                        ..Default::default()
+                    };
+                    match unsafe {
+                        core.factory.CreateSwapChainForHwnd(
+                            &core.d3d,
+                            HWND(hwnd as *mut c_void),
+                            &desc as *const DXGI_SWAP_CHAIN_DESC1,
+                            None,
+                            None::<&IDXGIOutput>,
+                        )
+                    } {
+                        Ok(s) => {
+                            created = Some((s, desc.Flags, effect.0));
+                            break;
+                        }
+                        Err(e) => last_err = Some(e.code()),
                     }
-                    Err(e) => last_err = Some(e.code()),
+                }
+                if created.is_some() {
+                    break;
                 }
             }
             let Some((swap, flags, swap_effect)) = created else {
@@ -152,6 +166,19 @@ impl Presenter {
         };
         let target = make_target(&core.d2, &swap, alpha)?;
         unsafe { core.d2.SetTarget(&target) };
+        let frame_waitable = if (flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32) != 0 {
+            if let Ok(sc2) = swap.cast::<IDXGISwapChain2>() {
+                unsafe {
+                    let _ = sc2.SetMaximumFrameLatency(1);
+                    let h = sc2.GetFrameLatencyWaitableObject();
+                    if !h.is_invalid() { h.0 as isize } else { 0 }
+                }
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         Ok(Self {
             target: Some(target),
             source: None,
@@ -164,6 +191,7 @@ impl Presenter {
             core,
             swap,
             composition,
+            frame_waitable,
             attached: false,
             _not_send: PhantomData,
         })
@@ -292,6 +320,11 @@ impl Presenter {
     }
 
     pub(crate) fn present_swapchain(&mut self) -> Result<(), String> {
+        if self.frame_waitable != 0 {
+            unsafe {
+                windows_sys::Win32::System::Threading::WaitForSingleObjectEx(self.frame_waitable as _, 16, 0);
+            }
+        }
         let hr = unsafe { self.swap.Present(1, DXGI_PRESENT(0)) };
         if hr.is_err() {
             if super::device::is_device_lost_hr(hr) {
@@ -354,6 +387,10 @@ impl Presenter {
         self.target = None;
         self.source = None;
         self.composition = None;
+        if self.frame_waitable != 0 {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(self.frame_waitable as _) };
+            self.frame_waitable = 0;
+        }
         self.source_size = (0, 0);
         unsafe {
             let _ = self.core.d2.Flush(None, None);

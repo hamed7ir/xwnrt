@@ -275,6 +275,12 @@ pub(crate) fn start_shell_explorer() {
     log(&format!("explorer shell started -> {:?}", r.map(|_| ())));
 }
 
+/// True whenever an `explorer.exe` process or shell desktop already exists (avoids spawning a second
+/// `explorer.exe` when PEB cmdline reads fail at logon, which would open a visible File Explorer window).
+fn explorer_process_present() -> bool {
+    !winrust_common::proc::pids("explorer.exe").is_empty() || winrust_common::settings::explorer_shell()
+}
+
 /// Use the same desktop-session launcher as other WinRust programs: inheriting
 /// an elevated overlay's token can break packaged shell experiences.
 fn start_native_explorer() {
@@ -295,8 +301,13 @@ pub(crate) fn overlay() {
     );
     let replace = policy.replace;
     log(&format!("overlay start (replace explorer: {replace}, native desktop: {}, warm shell: {})", !policy.custom_desktop, policy.warm));
-    if (!policy.custom_desktop || policy.warm) && winrust_common::proc::shell_explorers().is_empty() {
-        start_native_explorer();
+    if !policy.custom_desktop || policy.warm {
+        // When Winlogon is already launching Explorer at sign-in, wait briefly instead of launching a second
+        // `explorer.exe` (a second bare launch turns into a visible File Explorer folder window on the desktop).
+        let _ = winrust_common::settings::wait_for_explorer(Duration::from_secs(6));
+        if !explorer_process_present() {
+            start_native_explorer();
+        }
     }
     // Explorer kept as the shell: it must be up before the bar and our desktop (each waits for it too), or it never becomes the
     // shell; and the watch below must not count the waiting bar as one that keeps dying
@@ -361,7 +372,7 @@ fn overlay_watch(policy: DesktopPolicy, desktop: PathBuf, up: impl Fn() -> bool)
         schedule::apply(); // turns Night Light on and off at the user's times while the session runs
         if (!policy.custom_desktop || policy.warm) && native_retry.elapsed() >= Duration::from_secs(15) {
             native_retry = Instant::now();
-            if winrust_common::proc::shell_explorers().is_empty() { start_native_explorer(); }
+            if !explorer_process_present() { start_native_explorer(); }
             if policy.warm { warm_chrome::suppress_explorer_chrome(); }
         }
         if replace && !killed {

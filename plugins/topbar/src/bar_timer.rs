@@ -90,6 +90,12 @@ pub(super) unsafe fn on_timer(hwnd: HWND, wp: WPARAM) {
     match wp {
         _ if wp == DIM_TIMER => dim::tick(hwnd),
         _ if wp == 41 => mac::width_step(hwnd),
+        _ if wp == 46 => {
+            KillTimer(hwnd, 46);
+            if !fly::any_open() {
+                crate::xstart::prewarm_ui();
+            }
+        }
         _ if wp == 43 => {
             KillTimer(hwnd, 43);
             liquid::refresh(hwnd);

@@ -227,6 +227,7 @@ pub(crate) fn title(hwnd: HWND) {
 
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::glass::set_app(winrust_common::glass::Part::Photos);
     unsafe {
         decode::com_init_sta();

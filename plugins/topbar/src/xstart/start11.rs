@@ -324,6 +324,37 @@ pub(super) fn folder_rename_char(c: u32) -> bool {
 }
 
 /// Esc inside Start 11: closes folder rename (discarding) first, else closes the open folder.
+thread_local! {
+    static SEL11: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn sel_toggle(path: &str) {
+    let key = path.to_ascii_lowercase();
+    SEL11.with_borrow_mut(|v| {
+        if let Some(i) = v.iter().position(|x| x.eq_ignore_ascii_case(&key)) {
+            v.remove(i);
+        } else {
+            v.push(path.to_string());
+        }
+    });
+}
+
+pub(super) fn sel_has(path: &str) -> bool {
+    SEL11.with_borrow(|v| v.iter().any(|x| x.eq_ignore_ascii_case(path)))
+}
+
+pub(super) fn sel_list() -> Vec<String> {
+    SEL11.with_borrow(|v| v.clone())
+}
+
+pub(super) fn sel_clear() {
+    SEL11.with_borrow_mut(|v| v.clear());
+}
+
+pub(super) fn sel_count() -> usize {
+    SEL11.with_borrow(|v| v.len())
+}
+
 pub(super) fn escape() -> bool {
     if folder_rename_active() {
         FOLDER_RENAME.with_borrow_mut(|r| *r = None);
@@ -606,11 +637,12 @@ unsafe fn try_gpu_paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(
                             let idx = items.len();
                             items.push(Item11::PinApp(k));
                             let has_ic = !icon(&app.1, sc(32)).is_null();
+                            let is_sel = sel_has(&Data::path_of(app));
                             let key = hash_words(&[
                                 114, k as u64, has_ic as u64,
                                 hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
                                 (rc.right - rc.left) as u64, (rc.bottom - rc.top) as u64,
-                                pal().text as u64,
+                                pal().text as u64, pal().accent as u64, is_sel as u64, super::custom::rev(),
                             ]);
                             sprites.push(PanelSprite {
                                 key, idx, x: rc.left, y: rc.top, w: rc.right - rc.left, h: rc.bottom - rc.top,
@@ -825,6 +857,9 @@ unsafe fn try_gpu_paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(
                             icon_at(sdc, &app.1, (sw - ipx) / 2, sc(12), ipx);
                             SelectObject(sdc, f.small);
                             text(sdc, &app.0, RECT { left: sc(4), top: sc(50), right: sw - sc(4), bottom: sh - sc(6) }, pal().text, DT_CENTER);
+                            if sel_has(&Data::path_of(app)) {
+                                paint_sel_check(sdc, RECT { left: 0, top: 0, right: sw, bottom: sh });
+                            }
                         }
                     }
                     Item11::PinFolder(fi) => {
@@ -1034,6 +1069,9 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
                                     icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, rc.top + sc(12), ipx);
                                     SelectObject(dc, f.small);
                                     text(dc, &app.0, RECT { left: rc.left + sc(4), top: rc.top + sc(50), right: rc.right - sc(4), bottom: rc.bottom - sc(6) }, pal().text, DT_CENTER);
+                                    if sel_has(&Data::path_of(app)) {
+                                        paint_sel_check(dc, rc);
+                                    }
                                 }
                                 push_clipped(&mut v, rc, grid, a);
                             }

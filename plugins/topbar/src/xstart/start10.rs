@@ -664,11 +664,45 @@ pub(super) fn lift_place(k: usize, gx: i32, gy: i32, x: i32, y: i32) -> bool {
     })
 }
 
+thread_local! {
+    static SEL10: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn sel_toggle(path: &str) {
+    let key = path.to_ascii_lowercase();
+    SEL10.with_borrow_mut(|v| {
+        if let Some(i) = v.iter().position(|x| x.eq_ignore_ascii_case(&key)) {
+            v.remove(i);
+        } else {
+            v.push(path.to_string());
+        }
+    });
+}
+
+pub(super) fn sel_has(path: &str) -> bool {
+    SEL10.with_borrow(|v| v.iter().any(|x| x.eq_ignore_ascii_case(path)))
+}
+
+pub(super) fn sel_list() -> Vec<String> {
+    SEL10.with_borrow(|v| v.clone())
+}
+
+pub(super) fn sel_clear() {
+    SEL10.with_borrow_mut(|v| v.clear());
+}
+
+pub(super) fn sel_count() -> usize {
+    SEL10.with_borrow(|v| v.len())
+}
+
 /// Commits the preview once on drop, compacts the target group vertically (and a source group the tile left), and
 /// clears the drag state. Persistence (`pins_save` / `groups_save` / `positions_save`) stays with the caller.
 pub(super) fn drag_commit() -> bool {
     let Some(mut st) = DRAG10.with_borrow_mut(|slot| slot.take()) else { return false };
     let Some(preview) = st.preview.take() else { return false };
+    let multi_sel: Vec<String> = SEL10.with_borrow(|v| {
+        if v.len() > 1 && v.iter().any(|x| x.eq_ignore_ascii_case(&st.path)) { v.clone() } else { Vec::new() }
+    });
     let mut changed = false;
     let target_group;
     if preview.group != st.source_group {
@@ -677,6 +711,17 @@ pub(super) fn drag_commit() -> bool {
             return false;
         }
         changed = true;
+        if !multi_sel.is_empty() {
+            for sp in &multi_sel {
+                if sp.eq_ignore_ascii_case(&st.path) {
+                    continue;
+                }
+                if let Some(mk) = super::pin_index(sp) {
+                    let _ = super::start::move_pin_to_group(mk, preview.group);
+                }
+            }
+            sel_clear();
+        }
         if let Some(src) = st.groups.iter().find(|g| g.group == st.source_group) {
             let rest: Vec<GridTile> = src.tiles.iter().filter(|t| t.id != st.k).map(|t| GridTile::new(t.id, t.col, t.row, t.w, t.h)).collect();
             for t in tm::compact(Flow::Vertical, &rest) {
@@ -858,7 +903,10 @@ unsafe fn tiles(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts, v: &mut Vec<(RECT, Act)>
                         lift_slot(dc, r);
                     } else {
                         tile(dc, cx, f, a, Some(base + p.k), r, app, p.size);
-                        if group_pick_has(&Data::path_of(app)) {
+                        let p_str = Data::path_of(app);
+                        if sel_has(&p_str) {
+                            paint_sel_check(dc, r);
+                        } else if group_pick_has(&p_str) {
                             fill_a(dc, r, pal().accent, 60, tile_rad());
                             stroke_a(dc, r, pal().accent, 255, tile_rad(), sc(3) as f32);
                         }
@@ -1112,13 +1160,14 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
                 tile_items.push(Tile10Item::Tile(p.k, p.size));
                 let ipx = match p.size { TileSize::Small => sc(24), TileSize::Large => sc(48), _ => sc(36) };
                 let has_ic = !icon(&app.1, ipx).is_null();
+                let is_sel = sel_has(&Data::path_of(app));
                 let live_state = super::livetile::gpu_tile_state(app, p.size);
                 let key = hash_words(&[
                     102, p.k as u64, p.size as u64, has_ic as u64, t_glass as u64, t_names as u64,
                     hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
                     (r.right - r.left) as u64, (r.bottom - r.top) as u64,
                     pal().accent as u64, pal().bg as u64, pal().text as u64, tile_rad() as u64,
-                    live_state,
+                    live_state, is_sel as u64, super::custom::rev(),
                 ]);
                 tile_sprites.push(PanelSprite {
                     key, idx, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top,
@@ -1387,6 +1436,9 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
                                 // Keep tile fill/border painted into the cached sprite instead of deferred to CPU GLASS_TILES.
                                 set_per_pixel_tiles(false);
                                 tile(sdc, &clean_cx, f, Act::Item(LIST_PINNED, *k), None, r, app, *sz);
+                                if sel_has(&Data::path_of(app)) {
+                                    paint_sel_check(sdc, r);
+                                }
                                 set_per_pixel_tiles(alpha_glass);
                             }
                         }

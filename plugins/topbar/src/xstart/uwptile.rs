@@ -606,30 +606,36 @@ pub(crate) unsafe fn draw_uwp_logo(dc: HDC, aumid: &str, rc: RECT, rad: i32) -> 
         }
         return false;
     };
-    let shared = crate::paint_g_for(dc);
-    let mut own: *mut GpGraphics = std::ptr::null_mut();
-    let g = if !shared.is_null() {
-        shared
-    } else if GdipCreateFromHDC(dc, &mut own) != 0 || own.is_null() {
-        return false;
-    } else {
-        own
-    };
-    let saved = if logo.full_bleed {
+    // GDI+ snapshots the HDC clip region when GdipCreateFromHDC is called, so any rounded/rect clip
+    // (as well as scroll-viewport / shift_strip clips already on `dc`) MUST be respected by creating
+    // a fresh GpGraphics AFTER applying the clip rather than reusing frame-start `paint_g_for(dc)`.
+    let need_clip = rad > 0 || logo.full_bleed;
+    let saved = if need_clip {
         let s = SaveDC(dc);
-        let rg = if rad > 0 { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad) } else { CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom) };
-        ExtSelectClipRgn(dc, rg, RGN_AND);
-        DeleteObject(rg as _);
+        let rg = if rad > 0 {
+            CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad)
+        } else {
+            CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom)
+        };
+        if !rg.is_null() {
+            ExtSelectClipRgn(dc, rg, RGN_AND);
+            DeleteObject(rg as _);
+        }
         s
     } else {
         0
     };
-    GdipDrawImageRectI(g, logo.img.0 as _, rc.left, rc.top, w, h);
-    if logo.full_bleed {
-        RestoreDC(dc, saved);
+    let mut own: *mut GpGraphics = std::ptr::null_mut();
+    if GdipCreateFromHDC(dc, &mut own) != 0 || own.is_null() {
+        if need_clip {
+            RestoreDC(dc, saved);
+        }
+        return false;
     }
-    if !own.is_null() {
-        GdipDeleteGraphics(own);
+    GdipDrawImageRectI(own, logo.img.0 as _, rc.left, rc.top, w, h);
+    GdipDeleteGraphics(own);
+    if need_clip {
+        RestoreDC(dc, saved);
     }
     true
 }

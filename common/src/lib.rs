@@ -16,6 +16,7 @@ pub mod scrollbars;
 pub mod scroll;
 pub mod frame;
 pub mod pick;
+pub mod pgo;
 pub mod confirm;
 pub mod client_frame;
 pub mod backdrop;

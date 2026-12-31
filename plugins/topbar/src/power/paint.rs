@@ -16,12 +16,12 @@ pub(crate) unsafe fn paint_power(dc: HDC, l: &Layout, hot: i32, f_glyph: HFONT, 
             // No resting pill: every other bar button stays clear at rest, so translucent bars never show an opaque backdrop or dark AA corners (#2637).
             glow(dc, k, hot == k, rc, pal().bg, mix(pal().hover, pal().accent, 0.35), sc(8));
         }
-        if winrust_common::style::caelestia() {
+        if winrust_common::style::caelestia() && k != BELL {
             let shape = if k == KEYB { crate::paint::symbols::KEYBOARD } else { crate::paint::symbols::POWER_SETTINGS_NEW };
             crate::paint::symbol(dc, (rc.left + rc.right) / 2, (rc.top + rc.bottom) / 2, crate::paint::symbol_px(), shape, if k == KEYB { crate::paint::secondary() } else { mix(BAD, pal().text, 0.25) });
             continue;
         }
-        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), _ => "\u{E765}" }, rc, icon_ink(), DT_CENTER);
+        text(dc, match k { POW_R => "\u{E777}", POW_S => "\u{E7E8}", POW_H => hibernate_glyph(), BELL => "\u{EA8F}", _ => "\u{E765}" }, rc, icon_ink(), DT_CENTER);
     }
     SelectObject(dc, f_glyph);
 }

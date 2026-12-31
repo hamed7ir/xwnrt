@@ -77,6 +77,8 @@ const M_AB_DROP_NEW: u16 = 90; // approve moving a far-outside dragged tile to a
 const M_AB_GRP_CANCEL: u16 = 91; // cancel the group bar / picker
 const M_AB_LIVE0: u16 = 92; // 92..=95: Now Playing, Pictures, On/Off, Clear in the inline custom live tile strip
 const M_AB_NEW_GROUP_SEL: u16 = 96; // create a new group directly from the currently selected Home tiles
+const M_AB_ICON: u16 = 97; // pick a custom tile icon for the selected tile
+const M_AB_ICON_RESET: u16 = 98; // reset custom tile icon for the selected tile
 
 // ---------- group bottom-bar modes (no popup dialog boxes) ----------
 
@@ -3517,6 +3519,8 @@ enum BarCmd {
     UnpinTaskbar,
     Resize,
     NewGroup,
+    CustomIcon,
+    ResetIcon,
     CustomLive,
     RunAdmin,
     Uninstall,
@@ -3532,6 +3536,7 @@ struct BarInput {
     all_taskbar_pinned: bool,
     can_run_admin: bool,
     can_uninstall: bool,
+    has_custom_icon: bool,
 }
 
 /// Left-side app bar commands for a selection context (right-side `Customize` is separate and always shown).
@@ -3547,6 +3552,10 @@ fn bar_commands(input: &BarInput, customize: bool) -> Vec<BarCmd> {
             if input.all_taskbar_pinned { v.push(BarCmd::UnpinTaskbar) } else { v.push(BarCmd::PinTaskbar) }
         }
         if input.count == 1 && input.can_uninstall {
+            v.push(BarCmd::CustomIcon);
+            if input.has_custom_icon {
+                v.push(BarCmd::ResetIcon);
+            }
             v.push(BarCmd::CustomLive);
         }
         if input.count == 1 && input.can_run_admin {
@@ -3567,6 +3576,10 @@ fn bar_commands(input: &BarInput, customize: bool) -> Vec<BarCmd> {
             v.push(BarCmd::Resize);
             v.push(BarCmd::NewGroup);
             if input.can_uninstall {
+                v.push(BarCmd::CustomIcon);
+                if input.has_custom_icon {
+                    v.push(BarCmd::ResetIcon);
+                }
                 v.push(BarCmd::CustomLive);
             }
             if input.can_run_admin {
@@ -3593,6 +3606,8 @@ fn bar_cmd_code(c: BarCmd) -> u16 {
         BarCmd::UnpinTaskbar => M_AB_UNPIN_TB,
         BarCmd::Resize => M_AB_RESIZE,
         BarCmd::NewGroup => M_AB_NEW_GROUP_SEL,
+        BarCmd::CustomIcon => M_AB_ICON,
+        BarCmd::ResetIcon => M_AB_ICON_RESET,
         BarCmd::CustomLive => M_AB_LIVE,
         BarCmd::RunAdmin => M_AB_RUN_ADMIN,
         BarCmd::Uninstall => M_AB_UNINSTALL,
@@ -3608,6 +3623,8 @@ fn code_to_bar_cmd(n: u16) -> Option<BarCmd> {
         M_AB_UNPIN_TB => Some(BarCmd::UnpinTaskbar),
         M_AB_RESIZE => Some(BarCmd::Resize),
         M_AB_NEW_GROUP_SEL => Some(BarCmd::NewGroup),
+        M_AB_ICON => Some(BarCmd::CustomIcon),
+        M_AB_ICON_RESET => Some(BarCmd::ResetIcon),
         M_AB_LIVE => Some(BarCmd::CustomLive),
         M_AB_RUN_ADMIN => Some(BarCmd::RunAdmin),
         M_AB_UNINSTALL => Some(BarCmd::Uninstall),
@@ -3624,6 +3641,8 @@ fn bar_cmd_label(c: BarCmd) -> &'static str {
         BarCmd::UnpinTaskbar => t8!("Открепить от панели задач", "Unpin from taskbar"),
         BarCmd::Resize => t8!("Изменить размер", "Resize"),
         BarCmd::NewGroup => t8!("Новая группа", "New group"),
+        BarCmd::CustomIcon => t8!("Значок плитки", "Tile icon"),
+        BarCmd::ResetIcon => t8!("Сбросить значок", "Reset icon"),
         BarCmd::CustomLive => t8!("Живая плитка", "Live tile"),
         BarCmd::RunAdmin => t8!("Запуск от админа", "Run as admin"),
         BarCmd::Uninstall => t8!("Удалить", "Uninstall"),
@@ -3716,7 +3735,13 @@ fn bar_input_now(view_is_apps: bool) -> BarInput {
     let single = if count == 1 { Some(keys[0].as_str()) } else { None };
     let can_run_admin = single.is_some_and(|k| k != DESKTOP_PIN_PATH && !k.starts_with("shell:") && !k.starts_with("winrust:"));
     let can_uninstall = single.is_some_and(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:"));
-    BarInput { apps_view: view_is_apps, count, all_pinned, all_taskbar_capable, all_taskbar_pinned, can_run_admin, can_uninstall }
+    let has_custom_icon = single.is_some_and(|k| {
+        if k == DESKTOP_PIN_PATH || k.starts_with("winrust:") { return false; }
+        let apps = unsafe { Data::now() }.apps.clone();
+        let p = canonical_key_path(&apps, k);
+        super::custom::has_override(&p)
+    });
+    BarInput { apps_view: view_is_apps, count, all_pinned, all_taskbar_capable, all_taskbar_pinned, can_run_admin, can_uninstall, has_custom_icon }
 }
 
 /// Side-effectful commands (pin writes / taskbar shortcut files / elevated launch) are isolated here and NEVER called from unit tests.
@@ -3735,6 +3760,30 @@ unsafe fn run_bar_cmd(cmd: BarCmd) -> bool {
                 if k == DESKTOP_PIN_PATH { k } else { canonical_key_path(&apps, &k) }
             }).collect();
             let _ = super::start::move_pins_to_new_group(&paths);
+            clear_selection();
+        }
+        BarCmd::CustomIcon => {
+            let apps = Data::now().apps.clone();
+            let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
+            if let Some(k) = key.filter(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:")) {
+                let p = canonical_key_path(&apps, &k);
+                let owner = super::FH.get();
+                let types = [("Icons & Images (*.ico;*.png;*.jpg;*.bmp;*.exe)", "*.ico;*.png;*.jpg;*.bmp;*.exe"), ("All files (*.*)", "*.*")];
+                if let winrust_common::pick::Picked::File(ic) = winrust_common::pick::open_file(owner, t8!("Значок плитки", "Tile icon"), &types) {
+                    super::custom::set_icon(&p, Some(&ic.to_string_lossy()));
+                    super::start::evict_icon(&p);
+                }
+            }
+            clear_selection();
+        }
+        BarCmd::ResetIcon => {
+            let apps = Data::now().apps.clone();
+            let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
+            if let Some(k) = key.filter(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:")) {
+                let p = canonical_key_path(&apps, &k);
+                super::custom::clear(&p);
+                super::start::evict_icon(&p);
+            }
             clear_selection();
         }
         BarCmd::CustomLive => {
@@ -5135,6 +5184,8 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
             BarCmd::UnpinStart => draw_pin_glyph(dc, mx, my, r, true),
             BarCmd::Resize => draw_resize_glyph(dc, mx, my, r),
             BarCmd::NewGroup => draw_new_group_glyph(dc, mx, my, r),
+            BarCmd::CustomIcon => draw_live_glyph(dc, mx, my, r),
+            BarCmd::ResetIcon => draw_clear_glyph(dc, mx, my, r),
             BarCmd::CustomLive => draw_live_glyph(dc, mx, my, r),
             BarCmd::PinTaskbar => draw_taskbar_glyph(dc, mx, my, r, false),
             BarCmd::UnpinTaskbar => draw_taskbar_glyph(dc, mx, my, r, true),
@@ -6362,6 +6413,7 @@ unsafe fn try_gpu_home(
             accent() as u64,
             bgc as u64,
             live_state,
+            super::custom::rev(),
         ]);
         let tile_tilt = if !placeholder && crate::charms::settings::tiles_flags().press_tilt {
             super::start::pressed_point()
@@ -6500,7 +6552,7 @@ unsafe fn try_gpu_home(
     let ph = cross_group_placeholder(lay, step, gap, ty, scroll, voff)
         .map(|r| (r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)));
 
-    let alpha_tiles = alpha_glass || (tile_rad() > 0 && !style().square());
+    let alpha_tiles = alpha_glass || tile_glass() || (tile_rad() > 0 && !style().square());
     let scene = HomeScene {
         screen_w: w,
         screen_h: h,
@@ -7109,6 +7161,33 @@ pub(super) fn begin() {
 }
 
 /// Start closed: the screen-sized background (8 MB at 1920 x 1080) and the layouts go; the next open makes them again.
+pub(super) unsafe fn prewarm_background() {
+    PERSON.set(i18n::style::start81_personalization());
+    let p = PERSON.get();
+    if !p.desktop && !p.blur_only && !see_through() {
+        if let Some(id) = imported_id(p.pattern) {
+            sync_dll();
+            sync_dll8();
+            let [ml, mt, mr, mb] = crate::barmon::rect();
+            let (w, h) = ((mr - ml).max(1), (mb - mt).max(1));
+            let dc = CreateCompatibleDC(null_mut());
+            if !dc.is_null() {
+                let bmp = CreateCompatibleBitmap(dc, 1, 1);
+                if !bmp.is_null() {
+                    let old = SelectObject(dc, bmp as _);
+                    paint_imported_background(dc, w, h, p.pattern, id, bg_color(), accent(), bg_color());
+                    SelectObject(dc, old);
+                    DeleteObject(bmp as _);
+                }
+                DeleteDC(dc);
+            }
+        }
+    }
+    if !desktop_hidden() {
+        refresh_desktop_bg_sync();
+    }
+}
+
 pub(super) fn end() {
     invalidate_scroll_reuse();
     clear_selection();
@@ -7841,31 +7920,31 @@ mod phase3_tests {
             }
         }
 
-        // Start single pinned desktop tile: Unpin from Start + Pin to taskbar + Resize + New group + Live tile + Run as admin + Uninstall; Customize on right.
-        let s1 = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true }, false);
-        assert_eq!(s1, vec![BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Start single pinned desktop tile: Unpin from Start + Pin to taskbar + Resize + New group + Tile icon + Live tile + Run as admin + Uninstall; Customize on right.
+        let s1 = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true, has_custom_icon: false }, false);
+        assert_eq!(s1, vec![BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomIcon, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
         // Start Desktop tile (not taskbar-capable, no admin/uninstall): Unpin from Start + Resize + New group.
-        let sd = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        let sd = bar_commands(&BarInput { apps_view: false, count: 1, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false, has_custom_icon: false }, false);
         assert_eq!(sd, vec![BarCmd::UnpinStart, BarCmd::Resize, BarCmd::NewGroup]);
         // Start multi-selection: Unpin + New group + Clear selection (no Resize/RunAdmin/Uninstall).
-        let sm = bar_commands(&BarInput { apps_view: false, count: 2, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        let sm = bar_commands(&BarInput { apps_view: false, count: 2, all_pinned: true, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false, has_custom_icon: false }, false);
         assert_eq!(sm, vec![BarCmd::UnpinStart, BarCmd::NewGroup, BarCmd::ClearSelection]);
-        // Apps single unpinned desktop file app: Pin to Start + Pin to taskbar + Live tile + Run as admin + Uninstall.
-        let a1 = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true }, false);
-        assert_eq!(a1, vec![BarCmd::PinStart, BarCmd::PinTaskbar, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
-        // Apps single already-pinned taskbar-capable app: Unpin from Start + Unpin from taskbar + Live tile + Run as admin + Uninstall.
-        let ap = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: true, can_run_admin: true, can_uninstall: true }, false);
-        assert_eq!(ap, vec![BarCmd::UnpinStart, BarCmd::UnpinTaskbar, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Apps single unpinned desktop file app: Pin to Start + Pin to taskbar + Tile icon + Live tile + Run as admin + Uninstall.
+        let a1 = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: true, can_uninstall: true, has_custom_icon: false }, false);
+        assert_eq!(a1, vec![BarCmd::PinStart, BarCmd::PinTaskbar, BarCmd::CustomIcon, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
+        // Apps single already-pinned taskbar-capable app: Unpin from Start + Unpin from taskbar + Tile icon + Reset icon + Live tile + Run as admin + Uninstall.
+        let ap = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: true, all_taskbar_capable: true, all_taskbar_pinned: true, can_run_admin: true, can_uninstall: true, has_custom_icon: true }, false);
+        assert_eq!(ap, vec![BarCmd::UnpinStart, BarCmd::UnpinTaskbar, BarCmd::CustomIcon, BarCmd::ResetIcon, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall]);
         // Apps Desktop row (not taskbar-capable, no admin/uninstall): only Pin to Start when unpinned (Shot 31).
-        let ad = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        let ad = bar_commands(&BarInput { apps_view: true, count: 1, all_pinned: false, all_taskbar_capable: false, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false, has_custom_icon: false }, false);
         assert_eq!(ad, vec![BarCmd::PinStart]);
         // Apps multi-select: Pin + Pin to taskbar + Clear selection (Shot 1 three left commands).
-        let am = bar_commands(&BarInput { apps_view: true, count: 2, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, false);
+        let am = bar_commands(&BarInput { apps_view: true, count: 2, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false, has_custom_icon: false }, false);
         assert_eq!(am, vec![BarCmd::PinStart, BarCmd::PinTaskbar, BarCmd::ClearSelection]);
         // Customize-only bar state has zero left commands.
-        assert!(bar_commands(&BarInput { apps_view: true, count: 3, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false }, true).is_empty());
+        assert!(bar_commands(&BarInput { apps_view: true, count: 3, all_pinned: false, all_taskbar_capable: true, all_taskbar_pinned: false, can_run_admin: false, can_uninstall: false, has_custom_icon: false }, true).is_empty());
 
-        for c in [BarCmd::PinStart, BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::UnpinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall, BarCmd::ClearSelection] {
+        for c in [BarCmd::PinStart, BarCmd::UnpinStart, BarCmd::PinTaskbar, BarCmd::UnpinTaskbar, BarCmd::Resize, BarCmd::NewGroup, BarCmd::CustomIcon, BarCmd::ResetIcon, BarCmd::CustomLive, BarCmd::RunAdmin, BarCmd::Uninstall, BarCmd::ClearSelection] {
             let code = bar_cmd_code(c);
             assert_eq!(code_to_bar_cmd(code), Some(c));
             // model_act routes 3..=19 and 85..=98 straight to start81::act (below A_LETTER, not M_NAME/M_USED).

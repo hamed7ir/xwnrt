@@ -175,6 +175,7 @@ fn test_request(mode: &str, multi: bool) -> String {
 }
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::scrollbars::install(); // winrust-rt: dark scrollbars on every list or tree this thread makes (Windows before 1809)
     winrust_common::glass::set_app(winrust_common::glass::Part::Picker);
     let args: Vec<String> = std::env::args().collect();

@@ -94,6 +94,7 @@ fn bring_running_forward(hidden: bool) -> bool {
 }
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::launch::trust_env();
     winrust_common::glass::set_app(winrust_common::glass::Part::TaskManager);
     if let Some(i) = winrust_common::launch::args().position(|a| a == "--net-selftest") {

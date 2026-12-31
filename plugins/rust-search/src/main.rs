@@ -202,6 +202,7 @@ fn serve_log(drive: char) {
 }
 
 fn main() {
+    winrust_common::pgo::init();
     if winrust_common::extract::serve_filter() {
         return;
     }

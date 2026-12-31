@@ -72,6 +72,7 @@ fn take_note() -> Option<Vec<String>> {
 }
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::glass::set_app(winrust_common::glass::Part::DiskUsage);
     unsafe {
         let mut args: Vec<String> = winrust_common::launch::args().skip(1).collect();

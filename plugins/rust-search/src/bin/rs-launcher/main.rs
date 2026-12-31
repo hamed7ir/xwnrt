@@ -107,6 +107,7 @@ use state::*;
 use wndproc::*;
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::glass::set_app(winrust_common::glass::Part::Search); // the search card and mod store's material switch
     if winrust_common::extract::serve_filter() {
         return;

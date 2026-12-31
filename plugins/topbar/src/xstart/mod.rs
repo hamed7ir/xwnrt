@@ -35,6 +35,7 @@ pub(crate) mod start81;
 pub(crate) mod start81dll;
 pub(crate) mod tile_motion;
 pub(crate) mod start_profile;
+mod custom;
 pub(crate) mod gpu;
 pub(crate) mod livetile;
 pub(crate) mod uwptile;
@@ -241,15 +242,58 @@ pub(crate) fn parse_win11_start_bin(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// Parses Windows 10 `LayoutModification.xml` / `DefaultLayouts.xml` for pinned tiles (`DesktopApplicationLinkPath`
+/// and `AppUserModelID` attributes), expanding `%ALLUSERSPROFILE%` / `%APPDATA%` / `%PROGRAMDATA%`.
+fn parse_win10_layout_xml(xml: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut push = |item: String| {
+        if !item.is_empty() && seen.insert(item.to_ascii_lowercase()) {
+            out.push(item);
+        }
+    };
+    let expand = |raw: &str| -> String {
+        let mut s = raw.to_string();
+        for (tok, var) in [("%ALLUSERSPROFILE%", "ProgramData"), ("%PROGRAMDATA%", "ProgramData"), ("%APPDATA%", "APPDATA"), ("%LOCALAPPDATA%", "LOCALAPPDATA"), ("%SYSTEMROOT%", "SystemRoot")] {
+            if let Some(val) = std::env::var_os(var) {
+                let v = val.to_string_lossy();
+                let low = s.to_ascii_lowercase();
+                if let Some(pos) = low.find(&tok.to_ascii_lowercase()) {
+                    s.replace_range(pos..pos + tok.len(), &v);
+                }
+            }
+        }
+        s
+    };
+    for (attr, is_aumid) in [("DesktopApplicationLinkPath=\"", false), ("AppUserModelID=\"", true)] {
+        let mut rest = xml;
+        while let Some(pos) = rest.find(attr) {
+            rest = &rest[pos + attr.len()..];
+            let Some(end) = rest.find('"') else { break };
+            let val = rest[..end].trim();
+            if !val.is_empty() {
+                if is_aumid {
+                    push(format!(r"shell:AppsFolder\{val}"));
+                } else {
+                    push(expand(val));
+                }
+            }
+            rest = &rest[end + 1..];
+        }
+    }
+    out
+}
+
 /// Seeds initial Start pins on a fresh install: Desktop tile first (for 8.1), followed by the user's
-/// Windows Start pinned apps (from `start2.bin` / `start.bin`), with a starter fallback if none were found.
+/// Windows Start pinned apps (from Win11 `start2.bin` / `start.bin` or Win10 `LayoutModification.xml` /
+/// `DefaultLayouts.xml`), with a starter fallback if none were found.
 fn seed_pins_from_windows() -> Vec<String> {
     let mut out: Vec<String> = vec![start::DESKTOP_PIN_PATH.to_string()];
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     seen.insert(start::DESKTOP_PIN_PATH.to_ascii_lowercase());
 
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let base = PathBuf::from(local).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState");
+        let base = PathBuf::from(&local).join(r"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState");
         for fname in ["start2.bin", "start.bin"] {
             if let Ok(bytes) = std::fs::read(base.join(fname)) {
                 for item in parse_win11_start_bin(&bytes) {
@@ -263,6 +307,26 @@ fn seed_pins_from_windows() -> Vec<String> {
                 }
                 if out.len() > 1 {
                     break;
+                }
+            }
+        }
+        // Windows 10 (including Build 15035): read Start layout XML when Win11 start2.bin is absent.
+        if out.len() <= 1 {
+            let shell_dir = PathBuf::from(&local).join(r"Microsoft\Windows\Shell");
+            for fname in ["LayoutModification.xml", "DefaultLayouts.xml"] {
+                if let Ok(xml) = std::fs::read_to_string(shell_dir.join(fname)) {
+                    for item in parse_win10_layout_xml(&xml) {
+                        let keep = item.starts_with("shell:AppsFolder\\") || std::path::Path::new(&item).exists();
+                        if keep && seen.insert(item.to_ascii_lowercase()) {
+                            out.push(item);
+                            if out.len() >= 25 {
+                                break;
+                            }
+                        }
+                    }
+                    if out.len() > 1 {
+                        break;
+                    }
                 }
             }
         }
@@ -665,6 +729,31 @@ pub(crate) fn load_apps(icon_px: i32) {
         APPS_GEN.fetch_add(1, Relaxed); // the open Start paints a genuinely new list (start::tick)
     }
     start::warm_apps(&v, icon_px);
+    // Also warm pinned tile icons at tile icon sizes + UWP brand metadata on this background thread so the
+    // very first Start click after sign-in renders all tiles immediately without waiting on icon extraction.
+    let pin_list = pins();
+    if !pin_list.is_empty() {
+        let pin_pairs: Vec<(String, Vec<u16>)> = pin_list
+            .iter()
+            .filter(|p| p.as_str() != start::DESKTOP_PIN_PATH)
+            .map(|p| (String::new(), wide(p)))
+            .collect();
+        for tile_px in [crate::sc(36), crate::sc(48)] {
+            if tile_px != icon_px {
+                start::warm_apps(&pin_pairs, tile_px);
+            }
+        }
+        for p in &pin_list {
+            if let Some(aumid) = uwptile::appsfolder_aumid(p) {
+                let _ = uwptile::brand_bg(&aumid);
+            }
+        }
+    }
+}
+
+/// UI-thread background pre-warm fired once shortly after topbar startup so Start opens instantaneously on first click.
+pub(crate) unsafe fn prewarm_ui() {
+    start::prewarm_ui();
 }
 
 #[cfg(test)]

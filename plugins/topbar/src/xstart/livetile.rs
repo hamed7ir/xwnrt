@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::{
-    GdipCreateLineBrushFromRectI, GdipFillRectangle as GdipFillRectF, GpLineGradient, LinearGradientModeVertical, Rect as GpRect, WrapModeTile,
+    GdipCreateLineBrushFromRectI, GdipFillRectangle as GdipFillRectF, GpLineGradient, LinearGradientModeVertical, Rect as GpRect, WrapModeTileFlipXY,
     GdipCreateBitmapFromFile, GdipCreateFromHDC, GdipCreateHBITMAPFromBitmap, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePen, GdipDisposeImage,
     GdipDrawEllipse, GdipDrawLine, GdipDrawPolygon, GdipDrawRectangle, GdipFillEllipse, GdipFillPolygon2, GdipFillRectangle, GdipGetImageHeight, GdipGetImageThumbnail, GdipGetImageWidth,
     GdipSetPixelOffsetMode, GdipSetSmoothingMode, GpBitmap, GpBrush, GpGraphics, GpImage, GpPen, GpSolidFill, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel,
@@ -491,6 +491,23 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
             keys.push(stem.to_string());
         }
         tiles = keys.iter().find_map(|k| lv.apps.get(k)).cloned();
+        if tiles.is_none() {
+            // WinRT 8.1 apps sometimes register NotificationHandler.PrimaryId under the bare package family
+            // or a slightly different "!App" suffix. Match bare family first, or a single unambiguous
+            // "family!*" entry (skipping multi-app packages like Mail+Calendar to avoid cross-contamination).
+            if let Some(fam) = uwp.as_deref().map(td::family_of).filter(|f| !f.is_empty()) {
+                let fam_lc = fam.to_ascii_lowercase();
+                if let Some(v) = lv.apps.get(&fam_lc) {
+                    tiles = Some(v.clone());
+                } else {
+                    let prefix = format!("{fam_lc}!");
+                    let mut matches = lv.apps.iter().filter(|(k, _)| k.starts_with(&prefix));
+                    if let (Some((_, v)), None) = (matches.next(), matches.next()) {
+                        tiles = Some(v.clone());
+                    }
+                }
+            }
+        }
     }
     let kind = if tiles.as_ref().is_some_and(|t| t.now_playing) { Kind::NowPlaying } else { kind_of(&name) };
     let e: Look = Arc::new(Entry { tiles, kind, path, hash: fnv(&app.1), uwp });
@@ -532,7 +549,7 @@ impl Entry {
             return false;
         }
         match &self.tiles {
-            Some(t) if t.has_faces() => !t.faces[si].is_empty(),
+            Some(t) if t.has_faces() => !t.faces_for(si).is_empty(),
             _ => match self.kind {
                 Kind::None => false,
                 Kind::NowPlaying => now_playing_face().is_some(),
@@ -560,7 +577,7 @@ pub(super) fn gpu_tile_state(app: &(String, Vec<u16>), sz: TileSize) -> u64 {
         return (live_gen << 2) | (off << 1) | has_badge;
     }
     let (n, builtin_stamp) = match &look.tiles {
-        Some(t) if t.has_faces() => (t.faces[si].len(), 0u32),
+        Some(t) if t.has_faces() => (t.faces_for(si).len(), 0u32),
         _ => {
             let stamp = builtin_stamp_now();
             BUILTIN.set((true, stamp));
@@ -944,7 +961,9 @@ unsafe fn shade(dc: HDC, r: RECT, a0: u32, a1: u32) {
     }
     let gr = GpRect { X: r.left, Y: r.top, Width: w, Height: h };
     let mut lb: *mut GpLineGradient = null_mut();
-    if GdipCreateLineBrushFromRectI(&gr, a0 << 24, a1 << 24, LinearGradientModeVertical, WrapModeTile, &mut lb) == 0 && !lb.is_null() {
+    // WrapModeTileFlipXY avoids the classic GDI+ 1px wrap-around seam where bottom alpha (a1)
+    // bleeds into the top row (r.top) when WrapModeTile is used on GdipCreateLineBrushFromRectI.
+    if GdipCreateLineBrushFromRectI(&gr, a0 << 24, a1 << 24, LinearGradientModeVertical, WrapModeTileFlipXY, &mut lb) == 0 && !lb.is_null() {
         GdipFillRectF(g, lb as *mut GpBrush, r.left as f32, r.top as f32, w as f32, h as f32);
         GdipDeleteBrush(lb as *mut GpBrush);
     }
@@ -964,7 +983,7 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
     let lv = live();
     let tmp;
     let faces: &[td::Face] = match &look.tiles {
-        Some(t) if t.has_faces() => &t.faces[si],
+        Some(t) if t.has_faces() => t.faces_for(si),
         _ => {
             tmp = builtin_cached(look.kind);
             std::slice::from_ref(&*tmp)

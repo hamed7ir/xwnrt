@@ -9,6 +9,8 @@ thread_local! {
     /// True while the address/search edit control lost focus to another thread/process (e.g. Win+V, Ditto, IME)
     /// rather than an internal explorer control, so external paste tools can return focus and paste into it.
     static KEEP_EDIT_OPEN: Cell<bool> = const { Cell::new(false) };
+    /// True while our own edit-box WM_CONTEXTMENU popup is tracking, so internal WM_KILLFOCUS does not hide the edit box.
+    static IN_EDIT_MENU: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) fn keep_edit_open() -> bool { KEEP_EDIT_OPEN.get() }
@@ -166,11 +168,58 @@ pub(super) unsafe extern "system" fn label_proc(h: HWND, m: u32, wp: WPARAM, lp:
     }
 }
 
-/// Address bar subclass: Enter / Esc go to the main window, everything else is the normal edit control.
+/// Address bar subclass: Enter / Esc go to the main window, right-click shows our themed edit menu.
 pub(super) unsafe extern "system" fn edit_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         if m == WM_SETFOCUS { KEEP_EDIT_OPEN.set(false); }
-        if m == WM_KILLFOCUS { KEEP_EDIT_OPEN.set(wp == 0); }
+        if m == WM_KILLFOCUS { KEEP_EDIT_OPEN.set(IN_EDIT_MENU.get() || wp == 0); }
+        if m == WM_CONTEXTMENU {
+            let root = GetAncestor(h, GA_ROOT);
+            let (sx, sy) = ((lp as i32) as i16 as i32, ((lp as i32) >> 16) as i16 as i32);
+            let at = if sx == -1 && sy == -1 {
+                let mut rc: RECT = std::mem::zeroed();
+                GetWindowRect(h, &mut rc);
+                POINT { x: rc.left + 8, y: rc.bottom }
+            } else {
+                POINT { x: sx, y: sy }
+            };
+            let (mut sel_s, mut sel_e) = (0u32, 0u32);
+            SendMessageW(h, EM_GETSEL, &mut sel_s as *mut u32 as usize, &mut sel_e as *mut u32 as isize);
+            let has_sel = sel_e > sel_s;
+            let has_text = GetWindowTextLengthW(h) > 0;
+            let has_clip = windows_sys::Win32::System::DataExchange::IsClipboardFormatAvailable(13) != 0; // CF_UNICODETEXT
+            let pm = CreatePopupMenu();
+            let add = |id: usize, glyph: &'static str, label: &str, enabled: bool| {
+                if enabled {
+                    crate::menu::item(pm, id, glyph, label, false);
+                } else {
+                    crate::menu::item_off(pm, id, glyph, label);
+                }
+            };
+            add(1, "\u{E8C6}", t!("Вырезать\tCtrl+X", "Cut\tCtrl+X", ar: "قص\tCtrl+X", ja: "切り取り\tCtrl+X", pt: "Recortar\tCtrl+X", zh: "剪切\tCtrl+X", cs: "Vyjmout\tCtrl+X", es: "Cortar\tCtrl+X", de: "Ausschneiden\tCtrl+X", fr: "Couper\tCtrl+X", tr: "Kes\tCtrl+X", tw: "剪下\tCtrl+X", ko: "잘라내기\tCtrl+X", uk: "Вирізати\tCtrl+X", pl: "Wytnij\tCtrl+X"), has_sel);
+            add(2, "\u{E8C8}", t!("Копировать\tCtrl+C", "Copy\tCtrl+C", ar: "نسخ\tCtrl+C", ja: "コピー\tCtrl+C", pt: "Copiar\tCtrl+C", zh: "复制\tCtrl+C", cs: "Kopírovat\tCtrl+C", es: "Copiar\tCtrl+C", de: "Kopieren\tCtrl+C", fr: "Copier\tCtrl+C", tr: "Kopyala\tCtrl+C", tw: "複製\tCtrl+C", ko: "복사\tCtrl+C", uk: "Копіювати\tCtrl+C", pl: "Kopiuj\tCtrl+C"), has_sel);
+            add(3, "\u{E77F}", t!("Вставить\tCtrl+V", "Paste\tCtrl+V", ar: "لصق\tCtrl+V", ja: "貼り付け\tCtrl+V", pt: "Colar\tCtrl+V", zh: "粘贴\tCtrl+V", cs: "Vložit\tCtrl+V", es: "Pegar\tCtrl+V", de: "Einfügen\tCtrl+V", fr: "Coller\tCtrl+V", tr: "Yapıştır\tCtrl+V", tw: "貼上\tCtrl+V", ko: "붙여넣기\tCtrl+V", uk: "Вставити\tCtrl+V", pl: "Wklej\tCtrl+V"), has_clip);
+            add(4, "\u{E74D}", t!("Удалить", "Delete", ar: "حذف", ja: "削除", pt: "Excluir", zh: "删除", cs: "Odstranit", es: "Eliminar", de: "Löschen", fr: "Supprimer", tr: "Sil", tw: "刪除", ko: "삭제", uk: "Видалити", pl: "Usuń"), has_sel);
+            crate::menu::sep(pm);
+            add(5, "\u{E8B3}", t!("Выделить всё\tCtrl+A", "Select all\tCtrl+A", ar: "تحديد الكل\tCtrl+A", ja: "すべて選択\tCtrl+A", pt: "Selecionar tudo\tCtrl+A", zh: "全选\tCtrl+A", cs: "Vybrat vše\tCtrl+A", es: "Seleccionar todo\tCtrl+A", de: "Alles auswählen\tCtrl+A", fr: "Tout sélectionner\tCtrl+A", tr: "Tümünü seç\tCtrl+A", tw: "全選\tCtrl+A", ko: "모두 선택\tCtrl+A", uk: "Виділити все\tCtrl+A", pl: "Zaznacz wszystko\tCtrl+A"), has_text);
+            IN_EDIT_MENU.set(true);
+            KEEP_EDIT_OPEN.set(true);
+            let cmd = crate::menu::track_at(root, pm, Some(at));
+            IN_EDIT_MENU.set(false);
+            KEEP_EDIT_OPEN.set(false);
+            if cmd != 0 && IsWindowVisible(h) != 0 {
+                SetFocus(h);
+            }
+            match cmd {
+                1 => { SendMessageW(h, WM_CUT, 0, 0); }
+                2 => { SendMessageW(h, WM_COPY, 0, 0); }
+                3 => { SendMessageW(h, WM_PASTE, 0, 0); }
+                4 => { SendMessageW(h, WM_CLEAR, 0, 0); }
+                5 => { SendMessageW(h, EM_SETSEL, 0, -1); }
+                _ => {}
+            }
+            return 0;
+        }
         if matches!(wp, 13 | 27) && matches!(m, WM_KEYDOWN | WM_CHAR) {
             if m == WM_KEYDOWN { PostMessageW(GetAncestor(h, GA_ROOT), WM_GO, wp, 0); }
             return 0; // WM_CHAR swallowed so there is no beep

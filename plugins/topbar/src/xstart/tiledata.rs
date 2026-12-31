@@ -115,6 +115,21 @@ impl AppTiles {
     pub fn has_faces(&self) -> bool {
         self.faces.iter().any(|f| !f.is_empty())
     }
+    /// Faces for tile size index `si` (0=Medium, 1=Wide, 2=Large), falling back to the nearest
+    /// populated size when an app (especially WinRT 8.1 apps) only publishes one or two templates.
+    pub fn faces_for(&self, si: usize) -> &[Face] {
+        let order: [usize; 3] = match si {
+            0 => [0, 1, 2],
+            1 => [1, 0, 2],
+            _ => [2, 1, 0],
+        };
+        for i in order {
+            if !self.faces[i].is_empty() {
+                return &self.faces[i];
+            }
+        }
+        &[]
+    }
 }
 
 // ---------------------------------------------------------------- XML
@@ -324,10 +339,85 @@ fn parse_style(s: &str) -> (Style, bool) {
     (st, subtle)
 }
 
+/// Cached package install directories per lower-case family name so `resolve_ms_appx` never
+/// repeats Appx RPCs across thousands of `wpndatabase.db` rows on ARM32 15035.
+fn cached_pkg_dirs(family: &str) -> Vec<PathBuf> {
+    use std::sync::{LazyLock, Mutex};
+    use windows_sys::Win32::Storage::Packaging::Appx::{GetPackagePathByFullName, GetPackagesByPackageFamily};
+    static CACHE: LazyLock<Mutex<HashMap<String, Vec<PathBuf>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+    let key = family.to_ascii_lowercase();
+    if let Ok(g) = CACHE.lock() {
+        if let Some(v) = g.get(&key) {
+            return v.clone();
+        }
+    }
+    let mut dirs = Vec::new();
+    let fam_w: Vec<u16> = family.encode_utf16().chain([0]).collect();
+    let mut count = 0u32;
+    let mut len = 0u32;
+    unsafe {
+        GetPackagesByPackageFamily(fam_w.as_ptr(), &mut count, std::ptr::null_mut(), &mut len, std::ptr::null_mut());
+        if count > 0 && count <= 64 && len > 0 && len <= 1 << 20 {
+            let mut names = vec![std::ptr::null_mut::<u16>(); count as usize];
+            let mut buf = vec![0u16; len as usize];
+            if GetPackagesByPackageFamily(fam_w.as_ptr(), &mut count, names.as_mut_ptr(), &mut len, buf.as_mut_ptr()) == 0 {
+                for i in 0..(count as usize).min(names.len()) {
+                    if names[i].is_null() {
+                        break;
+                    }
+                    let mut path = [0u16; 1024];
+                    let mut plen = path.len() as u32;
+                    if GetPackagePathByFullName(names[i], &mut plen, path.as_mut_ptr()) == 0 {
+                        let n = (plen as usize).min(path.len());
+                        let s = String::from_utf16_lossy(&path[..n]).trim_end_matches('\0').to_string();
+                        if !s.is_empty() {
+                            dirs.push(PathBuf::from(s));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(mut g) = CACHE.lock() {
+        if g.len() > 256 {
+            g.clear();
+        }
+        g.insert(key, dirs.clone());
+    }
+    dirs
+}
+
+/// Resolves a `ms-appx:///...` relative path inside the app's own installed package folder.
+fn resolve_ms_appx(family: &str, tail: &str) -> Option<PathBuf> {
+    if family.is_empty() || family.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let rel = tail.trim_start_matches(['/', '\\']).replace('/', "\\");
+    if rel.is_empty() || rel.contains("..") || rel.contains(':') {
+        return None;
+    }
+    for dir in cached_pkg_dirs(family) {
+        let cand = dir.join(&rel);
+        if cand.starts_with(&dir) && cand.is_file() {
+            return Some(cand);
+        }
+        // Try common .scale-100 / .scale-140 / .scale-180 / .scale-200 variants for WinRT 8.1 assets.
+        if let (Some(parent), Some(stem), Some(ext)) = (cand.parent(), cand.file_stem().and_then(|s| s.to_str()), cand.extension().and_then(|s| s.to_str())) {
+            for sc in ["scale-180", "scale-140", "scale-100", "scale-200", "scale-150", "scale-125"] {
+                let v = parent.join(format!("{stem}.{sc}.{ext}"));
+                if v.starts_with(&dir) && v.is_file() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Resolves an image source to a local file: ms-appdata:///local|roaming|temp/... (through the package family and
-/// `packages`: %LOCALAPPDATA%\Packages). Plain paths and file:/// only when `allow_files` (the feed folder: a file the
-/// user or a mod put there; never for payloads of other apps). UNC paths, "..", http(s) and ms-appx are never resolved
-/// (a tile may not make the reader open arbitrary files or network shares; http pictures are not downloaded).
+/// `packages`: %LOCALAPPDATA%\Packages) and ms-appx:///... (inside the app's own installed package folder).
+/// Plain paths and file:/// only when `allow_files` (the feed folder: a file the user or a mod put there; never for
+/// payloads of other apps). UNC paths, ".." and http(s) are never resolved.
 pub fn resolve_image(src: &str, base: &str, family: &str, packages: &Path, allow_files: bool) -> Option<String> {
     let src = src.trim();
     if src.is_empty() || src.contains("..") || src.starts_with("\\\\") || src.starts_with("//") {
@@ -362,6 +452,12 @@ pub fn resolve_image(src: &str, base: &str, family: &str, packages: &Path, allow
             return None;
         }
         p
+    } else if let Some(r) = low.strip_prefix("ms-appx:///") {
+        let tail = &s[s.len() - r.len()..];
+        resolve_ms_appx(family, tail)?
+    } else if !allow_files && !low.contains("://") && !(s.len() > 2 && s.as_bytes()[1] == b':') {
+        // Bare package-relative asset path (e.g. "Assets/Tile.png" in WinRT 8.1 tile notifications).
+        resolve_ms_appx(family, &s)?
     } else if !allow_files {
         return None;
     } else if let Some(r) = low.strip_prefix("file:///") {
@@ -636,9 +732,9 @@ pub fn read_db(path: &Path, types: &[&str]) -> Result<Vec<Row>, String> {
     }
     let mut file = path.to_str().ok_or("path")?.as_bytes().to_vec();
     file.push(0);
-    let list: Vec<String> = types.iter().filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric())).map(|t| format!("'{t}'")).collect();
+    let list: Vec<String> = types.iter().filter(|t| t.chars().all(|c| c.is_ascii_alphanumeric())).map(|t| format!("'{}'", t.to_ascii_lowercase())).collect();
     let sql = format!(
-        "SELECT h.PrimaryId, n.Type, n.Payload, n.ExpiryTime, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE n.Type IN ({}) ORDER BY n.ArrivalTime DESC LIMIT 3000\0",
+        "SELECT h.PrimaryId, n.Type, n.Payload, n.ExpiryTime, n.ArrivalTime FROM Notification n JOIN NotificationHandler h ON n.HandlerId = h.RecordId WHERE LOWER(n.Type) IN ({}) ORDER BY n.ArrivalTime DESC LIMIT 3000\0",
         list.join(",")
     );
     unsafe {
@@ -748,7 +844,7 @@ pub fn build(rows: &[Row], now: i64, packages: &Path) -> HashMap<String, AppTile
         }
         let key = r.aumid.to_ascii_lowercase();
         let xml = decode_payload(&r.payload);
-        match r.kind.as_str() {
+        match r.kind.to_ascii_lowercase().as_str() {
             "tile" => {
                 let c = count.entry(key.clone()).or_insert(0);
                 if *c >= 5 {

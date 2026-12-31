@@ -713,6 +713,7 @@ enum Hit {
     TileToggle(usize),
     TileNamesToggle,
     TileRoundToggle,
+    TileGlassToggle,
     ClearTiles,
     ViewConnSettings,
     WifiToggle,
@@ -1152,8 +1153,9 @@ fn geometry(scale: f32, w: i32, h: i32, view: View, ctx: Ctx, net_count: usize, 
             }
             body.push((rc(mx, by(496), right, by(548)), Hit::TileNamesToggle));
             body.push((rc(mx, by(556), right, by(608)), Hit::TileRoundToggle));
-            body.push((rc(mx, by(656), mx + l(100), by(688)), Hit::ClearTiles));
-            content_bottom_l = 704;
+            body.push((rc(mx, by(616), right, by(668)), Hit::TileGlassToggle));
+            body.push((rc(mx, by(716), mx + l(100), by(748)), Hit::ClearTiles));
+            content_bottom_l = 764;
         } else if view == View::Networks {
             // Flyout replica: Wi-Fi switch card at top, rows, and the selected row's controls inline below it.
             body.push((rc(mx, by(0), right, by(68)), Hit::WifiToggle));
@@ -1655,6 +1657,13 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
                     let sr = tile_switch_rect(scale, right, r.top, 26);
                     paint_switch_anim(g, 19, sr, on, p.accent, scale);
                 }
+                Hit::TileGlassToggle => {
+                    let on = style::start_tile_glass();
+                    draw::text(dc, lbl("Transparent Start tiles", t!("Прозрачные плитки «Пуск»", "Transparent Start tiles", ja: "透明なスタート タイル", pt: "Mosaicos transparentes", zh: "透明开始磁贴")), rc(mx, r.top, r.right - l(60), r.top + l(24)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+                    draw::text(dc, yes_no(on), rc(mx, r.top + l(24), r.right - l(60), r.bottom), WHITE, fonts.label, DT_LEFT);
+                    let sr = tile_switch_rect(scale, right, r.top, 26);
+                    paint_switch_anim(g, 20, sr, on, p.accent, scale);
+                }
                 Hit::ClearTiles => {
                     let a = if hot == hit { 95 } else { 52 };
                     gicons::fill_alpha(g, r, WHITE, a);
@@ -1665,9 +1674,9 @@ unsafe fn paint_content(dc: HDC, w: i32, h: i32, scale: f32, m: &Model, hot: Hit
             }
         }
         let by = |y: i32| -> i32 { l(HEADER_L + y) - meta.scroll };
-        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(624), right, by(648)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
+        draw::text(dc, lbl("Clear personal info from my tiles", t!("Очистить личные данные на плитках", "Clear personal info from my tiles", ja: "タイルの個人情報をクリア", pt: "Limpar informações pessoais dos mosaicos", zh: "清除磁贴中的个人信息")), rc(mx, by(684), right, by(708)), MUTED_TEXT, fonts.body, DT_LEFT | DT_END_ELLIPSIS);
         if m.tiles_cleared {
-            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(656), right, by(688)), SOFT_TEXT, fonts.small, DT_LEFT);
+            draw::text(dc, lbl("Cleared", t!("Очищено", "Cleared", ja: "クリアしました", pt: "Limpo", zh: "已清除")), rc(mx + l(110), by(716), right, by(748)), SOFT_TEXT, fonts.small, DT_LEFT);
         }
         RestoreDC(dc, saved);
         if let Some(br) = find_item(items, Hit::Back) {
@@ -2961,6 +2970,13 @@ unsafe fn activate(h: HWND, hit: Hit) {
         }
         Hit::TileRoundToggle => {
             style::set_start_tile_round(!style::start_tile_round());
+            crate::xstart::gpu::scene::clear_caches();
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
+            crate::fly::invalidate_starts();
+            InvalidateRect(h, null(), 0);
+        }
+        Hit::TileGlassToggle => {
+            style::set_start_tile_glass(!style::start_tile_glass());
             crate::xstart::gpu::scene::clear_caches();
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, winrust_common::style::msg(), 0, 0) };
             crate::fly::invalidate_starts();

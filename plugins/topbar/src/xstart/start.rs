@@ -570,7 +570,7 @@ impl Data {
         let serial = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (APPS_GEN.load(Relaxed), g_len, base, pgen, qlen, qhash).hash(&mut h);
+            (APPS_GEN.load(Relaxed), g_len, base, pgen, qlen, qhash, super::custom::rev()).hash(&mut h);
             h.finish()
         };
         if let Some(d) = DATA.with_borrow(|d| d.as_ref().filter(|d| d.serial == serial).cloned()) {
@@ -597,6 +597,12 @@ impl Data {
             }
         }
         let all = apps.len();
+        for a in &mut apps[..all] {
+            let p = wstr(&a.1);
+            if let Some(custom_name) = super::custom::label_override(&p) {
+                a.0 = custom_name;
+            }
+        }
         let pinned: Vec<usize> = pin_w.iter().filter_map(|w| if w == &desktop_w { Some(DESKTOP_PIN_IDX) } else { apps.iter().position(|a| wide_path_eq(&a.1, w)) }).collect();
         for f in found {
             if !apps.iter().any(|a| a.1 == f.1) {
@@ -844,6 +850,12 @@ pub(super) unsafe fn focus_ring(dc: HDC, cx: &Ctx, i: usize, rc: RECT, rad: i32)
 /// Loads an app's icon at exactly `px` px. The app-list worker and the painter share the cache below.
 unsafe fn load_icon(path: &[u16], px: i32) -> HICON {
     let p = wstr(path);
+    if let Some(custom_ic) = super::custom::icon_override(&p) {
+        let ic = super::custom::load_custom_icon(&custom_ic, px);
+        if !ic.is_null() {
+            return ic;
+        }
+    }
     // a shortcut: its own icon (the shell's picture of the .lnk carries the shortcut arrow)
     let mut ic = if p.to_lowercase().ends_with(".lnk") { lnk_own_icon(path, px) } else { null_mut() };
     if ic.is_null() {
@@ -921,6 +933,47 @@ pub(super) unsafe fn icon(path: &[u16], px: i32) -> HICON {
     cache_icon((path.to_vec(), px), load_icon(path, px))
 }
 
+/// Evicts all cached icon sizes for `path` (used after changing or resetting a custom tile icon).
+pub(super) fn evict_icon(path: &str) {
+    let w = wide(path);
+    if let Ok(mut sizes) = ICON2.lock() {
+        for icons in sizes.values_mut() {
+            if let Some(old) = icons.remove(&w) {
+                if old != 0 {
+                    unsafe { DestroyIcon(old as HICON) };
+                }
+            }
+        }
+    }
+    DATA.set(None);
+}
+
+/// Shared GDI selection overlay (accent border + top-right accent square badge + white checkmark)
+/// used by Start 10 and Start 11 multi-selection in both GDI and cached GPU sprites.
+pub(super) unsafe fn paint_sel_check(dc: HDC, r: RECT) {
+    use windows_sys::Win32::Graphics::Gdi::{CreatePen, CreateSolidBrush, DeleteObject, FillRect, LineTo, MoveToEx, PS_SOLID, SelectObject};
+    let acc = pal().accent;
+    stroke_a(dc, r, acc, 255, tile_rad(), sc(3).max(2) as f32);
+    let b = sc(22).max(16).min((r.right - r.left) * 45 / 100).min((r.bottom - r.top) * 45 / 100);
+    let badge = RECT { left: r.right - b, top: r.top, right: r.right, bottom: r.top + b };
+    let br = CreateSolidBrush(acc);
+    FillRect(dc, &badge, br);
+    DeleteObject(br as _);
+    let pen = CreatePen(PS_SOLID as i32, (b / 10).max(2), 0x00FF_FFFF);
+    let old = SelectObject(dc, pen as _);
+    let mx = (badge.left + badge.right) as f32 * 0.5;
+    let my = (badge.top + badge.bottom) as f32 * 0.5;
+    let cr = b as f32 * 0.36;
+    let (x0, y0) = ((mx - cr * 0.85).round() as i32, (my + cr * 0.05).round() as i32);
+    let (x1, y1) = ((mx - cr * 0.15).round() as i32, (my + cr * 0.72).round() as i32);
+    let (x2, y2) = ((mx + cr * 0.90).round() as i32, (my - cr * 0.65).round() as i32);
+    MoveToEx(dc, x0, y0, null_mut());
+    LineTo(dc, x1, y1);
+    LineTo(dc, x2, y2);
+    SelectObject(dc, old);
+    DeleteObject(pen as _);
+}
+
 /// winrust-rt: extracts list icons on load_apps' COM thread, not one batch at a time inside fullscreen repaints.
 pub fn warm_apps(apps: &[(String, Vec<u16>)], px: i32) {
     for (_, path) in apps {
@@ -928,6 +981,16 @@ pub fn warm_apps(apps: &[(String, Vec<u16>)], px: i32) {
             continue;
         }
         cache_icon((path.clone(), px), unsafe { load_icon(path, px) });
+    }
+}
+
+/// UI-thread Start pre-warm run once shortly after sign-in: populates `Data::now()` and (for Start 8.1)
+/// loads personalization + pattern DLLs and pre-renders the full-screen background cache so the first Start
+/// click is instant with all tiles and background ready.
+pub(super) unsafe fn prewarm_ui() {
+    let _ = Data::now();
+    if MODEL.get() == StartMenu::Win81 {
+        super::start81::prewarm_background();
     }
 }
 
@@ -1251,7 +1314,9 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
         // Store (UWP) apps without a live face: crisp native brand logo filling the tile (like original Win10 / 8.1).
         // Until the worker's first decode completes, draw the classic fallback below (one cached async round, then cached).
         let logo_drawn = match look.uwp_aumid() {
-            Some(aumid) if size != TileSize::Small => super::uwptile::draw_uwp_logo(dc, aumid, rc, rad),
+            Some(aumid) if size != TileSize::Small && super::custom::icon_override(&Data::path_of(app)).is_none() => {
+                super::uwptile::draw_uwp_logo(dc, aumid, rc, rad)
+            }
             _ => false,
         };
         if !logo_drawn {
@@ -1767,6 +1832,8 @@ pub(super) fn end() {
     start_profile::flush(true);
     close_alphabet();
     super::start81::end();
+    super::start10::sel_clear();
+    super::start11::sel_clear();
     super::livetile::end();
     super::uwptile::end();
     // Keep DATA across opens/closes: Data::now() already keys its cache by (APPS_GEN, len, base, PINS_GEN, query).
@@ -2156,6 +2223,14 @@ pub(super) fn query_changed() {
 pub(super) fn escape() -> bool {
     if group_pick_active() {
         cancel_group_pick();
+        return true;
+    }
+    if MODEL.get() == StartMenu::Win10 && super::start10::sel_count() > 0 {
+        super::start10::sel_clear();
+        return true;
+    }
+    if MODEL.get() == StartMenu::Win11 && super::start11::sel_count() > 0 {
+        super::start11::sel_clear();
         return true;
     }
     if MODEL.get() == StartMenu::Win11 && super::start11::escape() {
@@ -4023,6 +4098,22 @@ pub(super) unsafe fn request_item(list: u8, i: usize, rect: RECT) -> ItemOpen {
         }
         return ItemOpen::Missing; // picker consumes the tap: never launch the app
     }
+    if list == LIST_PINNED && matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) {
+        let ctrl = GetKeyState(0x11) < 0; // VK_CONTROL
+        let sel_active = if MODEL.get() == StartMenu::Win10 { super::start10::sel_count() > 0 } else { super::start11::sel_count() > 0 };
+        if ctrl || sel_active {
+            let d = drawn();
+            if let Some(app) = d.item(list, i) {
+                let p = Data::path_of(app);
+                if MODEL.get() == StartMenu::Win10 {
+                    super::start10::sel_toggle(&p);
+                } else {
+                    super::start11::sel_toggle(&p);
+                }
+            }
+            return ItemOpen::Missing;
+        }
+    }
     let d = drawn();
     let Some(app) = d.item(list, i).cloned() else { return ItemOpen::Missing };
     if model() == StartMenu::Win81
@@ -4107,6 +4198,26 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             m.submenu("", t!("Своя динамическая плитка", "Custom live tile", ja: "カスタム ライブ タイル", pt: "Bloco dinâmico personalizado", zh: "自定义动态磁贴"), csub);
         }
     }
+    if !desktop {
+        m.item(230, "", t!("Изменить значок плитки…", "Change tile icon...", ja: "タイル アイコンを変更...", pt: "Alterar ícone do bloco...", zh: "更改磁贴图标..."));
+        if super::custom::has_override(&path) {
+            m.item(231, "", t!("Сбросить значок плитки", "Reset tile icon", ja: "タイル アイコンをリセット", pt: "Redefinir ícone do bloco", zh: "重置磁贴图标"));
+        }
+    }
+    if list == LIST_PINNED && matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) {
+        let is10 = MODEL.get() == StartMenu::Win10;
+        let is_sel = if is10 { super::start10::sel_has(&path) } else { super::start11::sel_has(&path) };
+        let sel_n = if is10 { super::start10::sel_count() } else { super::start11::sel_count() };
+        m.item(25, "", if is_sel { t!("Снять выделение плитки", "Deselect tile") } else { t!("Выбрать плитку", "Select tile") });
+        if sel_n >= 2 {
+            if is10 {
+                m.item(26, "", &format!("{} ({sel_n})", t!("Новая группа из выбранных", "New group from selected")));
+            }
+            m.item(27, "", &format!("{} ({sel_n})", t!("Открепить выбранные", "Unpin selected")));
+            m.item(28, "", &format!("{} ({sel_n})", t!("Закрепить выбранные на панели задач", "Pin selected to taskbar")));
+            m.item(29, "", t!("Снять выделение", "Clear selection"));
+        }
+    }
     if MODEL.get() == StartMenu::Win11 && list == LIST_PINNED {
         let folders = super::start11::folder_names();
         if !folders.is_empty() {
@@ -4149,6 +4260,8 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
         Pick::Item(4) => {
             if pinned {
                 group_forget(&path);
+                if super::start10::sel_has(&path) { super::start10::sel_toggle(&path); }
+                if super::start11::sel_has(&path) { super::start11::sel_toggle(&path); }
             }
             start_toggle(pin_path);
             false // stay open: the list just changed
@@ -4200,6 +4313,57 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
         }
         Pick::Item(id) if MODEL.get() == StartMenu::Win11 && (30..230).contains(&id) => {
             super::start11::add_pin_to_folder((id - 30) as usize, &pin_path);
+            false
+        }
+        Pick::Item(230) if !desktop => {
+            let types = [("Icons & Images (*.ico;*.png;*.jpg;*.bmp;*.exe)", "*.ico;*.png;*.jpg;*.bmp;*.exe"), ("All files (*.*)", "*.*")];
+            if let winrust_common::pick::Picked::File(p) = winrust_common::pick::open_file(hw, t!("Значок плитки", "Tile icon"), &types) {
+                super::custom::set_icon(&path, Some(&p.to_string_lossy()));
+                evict_icon(&path);
+            }
+            false
+        }
+        Pick::Item(231) if !desktop => {
+            super::custom::clear(&path);
+            evict_icon(&path);
+            false
+        }
+        Pick::Item(25) if list == LIST_PINNED && matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) => {
+            if MODEL.get() == StartMenu::Win10 { super::start10::sel_toggle(&path); } else { super::start11::sel_toggle(&path); }
+            false
+        }
+        Pick::Item(26) if MODEL.get() == StartMenu::Win10 => {
+            let sel = super::start10::sel_list();
+            if !sel.is_empty() {
+                let _ = move_pins_to_new_group(&sel);
+                super::start10::sel_clear();
+            }
+            false
+        }
+        Pick::Item(27) if matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) => {
+            let sel = if MODEL.get() == StartMenu::Win10 { super::start10::sel_list() } else { super::start11::sel_list() };
+            for p in sel {
+                group_forget(&p);
+                if start_pinned(&p) {
+                    start_toggle(&p);
+                }
+            }
+            if MODEL.get() == StartMenu::Win10 { super::start10::sel_clear(); } else { super::start11::sel_clear(); }
+            false
+        }
+        Pick::Item(28) if matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) => {
+            let sel = if MODEL.get() == StartMenu::Win10 { super::start10::sel_list() } else { super::start11::sel_list() };
+            for p in sel {
+                let l = p.to_ascii_lowercase();
+                if !l.starts_with("shell:") && !l.starts_with("winrust:") && (l.ends_with(".exe") || l.ends_with(".lnk")) {
+                    crate::taskbar_pin_path(&p);
+                }
+            }
+            if MODEL.get() == StartMenu::Win10 { super::start10::sel_clear(); } else { super::start11::sel_clear(); }
+            false
+        }
+        Pick::Item(29) if matches!(MODEL.get(), StartMenu::Win10 | StartMenu::Win11) => {
+            if MODEL.get() == StartMenu::Win10 { super::start10::sel_clear(); } else { super::start11::sel_clear(); }
             false
         }
         _ => false,

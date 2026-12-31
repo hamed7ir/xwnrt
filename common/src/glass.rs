@@ -56,10 +56,11 @@ pub enum Glass {
     Wallpaper,
     Frosted,
     Live,
+    Atmosphere,
     TintedClear,
 }
 
-const ALL: [Glass; 11] = [Glass::Auto, Glass::Solid, Glass::Clear, Glass::Blur, Glass::Acrylic, Glass::Mica, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live, Glass::TintedClear];
+const ALL: [Glass; 12] = [Glass::Auto, Glass::Solid, Glass::Clear, Glass::Blur, Glass::Acrylic, Glass::Mica, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live, Glass::Atmosphere, Glass::TintedClear];
 
 impl Glass {
     pub fn name(self) -> &'static str {
@@ -75,6 +76,7 @@ impl Glass {
             Glass::Wallpaper => "wallpaper",
             Glass::Frosted => "frosted",
             Glass::Live => "live",
+            Glass::Atmosphere => "atmosphere",
         }
     }
     pub fn parse(s: &str) -> Glass {
@@ -90,7 +92,7 @@ impl Glass {
     }
     /// WinRust's own blur: the window paints the blurred wallpaper itself and stays opaque.
     pub fn own(self) -> bool {
-        matches!(self, Glass::Wallpaper | Glass::Frosted | Glass::Live)
+        matches!(self, Glass::Wallpaper | Glass::Frosted | Glass::Live | Glass::Atmosphere)
     }
     /// Its name in the settings lists.
     pub fn label(self) -> &'static str {
@@ -106,6 +108,7 @@ impl Glass {
             Glass::Wallpaper => crate::t!("Размытие WinRust (размытые обои)", "WinRust blur (blurred wallpaper)", ja: "WinRust のぼかし (壁紙をぼかす)", pt: "Desfoque WinRust (papel de parede desfocado)", zh: "WinRust 模糊（模糊壁纸）"),
             Glass::Frosted => crate::t!("Матовое стекло WinRust", "WinRust frosted glass", ja: "WinRust のすりガラス", pt: "Vidro fosco WinRust", zh: "WinRust 磨砂玻璃"),
             Glass::Live => crate::t!("Живое размытие WinRust (то, что позади, проба)", "WinRust live blur (what is behind, trial)", ja: "WinRust ライブぼかし (背後をぼかす、試用)", pt: "Desfoque ao vivo WinRust (o que está atrás, teste)", zh: "WinRust 实时模糊（模糊后方内容，试用）"),
+            Glass::Atmosphere => crate::t!("Атмосфера (WinRust)", "Atmosphere (WinRust)", ja: "Atmosphere (WinRust)", pt: "Atmosphere (WinRust)", zh: "Atmosphere（WinRust）"),
         }
     }
 }
@@ -426,7 +429,7 @@ pub fn options() -> Vec<Glass> {
     if (7600..9200).contains(&b) && composition_on() {
         v.push(Glass::Aero);
     }
-    v.extend([Glass::Wallpaper, Glass::Frosted, Glass::Live]);
+    v.extend([Glass::Wallpaper, Glass::Frosted, Glass::Live, Glass::Atmosphere]);
     v
 }
 
@@ -1319,11 +1322,17 @@ pub fn box_blur(px: &mut [u32], w: usize, h: usize, r: usize) {
 /// and for the frosted kind the grain. False when there is no picture wallpaper (the caller paints its colour).
 pub unsafe fn paint_wallpaper(dc: windows_sys::Win32::Graphics::Gdi::HDC, screen: RECT, tint: u32, tint_a: u8) -> bool {
     let (w, h) = (screen.right - screen.left, screen.bottom - screen.top);
+    let eff = effective();
     if !stretch_wallpaper(dc, screen, w, h) {
+        if eff == Glass::Atmosphere {
+            crate::style::atmos::fill(dc, 0, 0, w, h, tint);
+            return true;
+        }
         return false;
     }
-    veil(dc, RECT { left: 0, top: 0, right: w, bottom: h }, tint, tint_a);
-    if effective() == Glass::Frosted {
+    let alpha = if eff == Glass::Atmosphere { tint_a.saturating_sub(28) } else { tint_a };
+    veil(dc, RECT { left: 0, top: 0, right: w, bottom: h }, tint, alpha);
+    if matches!(eff, Glass::Frosted | Glass::Atmosphere) {
         grain(dc, w, h);
     }
     true
@@ -1897,7 +1906,7 @@ mod tests {
         assert_eq!(system_backdrop(Glass::Mica), 2);
         assert_eq!(system_backdrop(Glass::Blur), 1);
         assert_eq!(system_backdrop(Glass::Acrylic), 1);
-        for kind in [Glass::Auto, Glass::Solid, Glass::Clear, Glass::TintedClear, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live] {
+        for kind in [Glass::Auto, Glass::Solid, Glass::Clear, Glass::TintedClear, Glass::Aero, Glass::Wallpaper, Glass::Frosted, Glass::Live, Glass::Atmosphere] {
             assert_eq!(system_backdrop(kind), 1);
         }
     }

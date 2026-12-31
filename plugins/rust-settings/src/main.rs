@@ -112,6 +112,7 @@ fn start_app_query(start: Option<usize>, arg: Option<&str>) -> Option<String> {
 }
 
 fn main() {
+    winrust_common::pgo::init();
     winrust_common::crash::log_panics("rust-settings");
     winrust_common::glass::set_app(winrust_common::glass::Part::Settings);
     let args: Vec<String> = winrust_common::launch::args().collect();

@@ -216,8 +216,18 @@ pub fn explorer_comes() -> bool {
         && explorer_is_configured_shell()
 }
 
+/// True on Windows 10 builds (such as ARM32 Build 15035) that lack `ShellAppRuntime.exe` and keep
+/// a hidden warm Explorer process alive for UWP activation unless `WarmShell = 0` disables it.
+pub fn warm_shell_active() -> bool {
+    if crate::reg::get_dword(r"HKCU\Software\rs-shell", "WarmShell") == Some(0) {
+        return false;
+    }
+    let root = std::env::var_os("SystemRoot").map(std::path::PathBuf::from).unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    !root.join(r"System32\ShellAppRuntime.exe").exists()
+}
+
 /// Pure gate for [`wait_for_explorer`]: matches `rs-shell`'s `DesktopPolicy` where `NativeDesktop = 1`
-/// overrides `ReplaceExplorer = 1` and keeps Windows Explorer alive as the real desktop shell.
+/// or warm hidden Explorer mode keeps Windows Explorer alive as the real shell host.
 pub(super) fn should_wait_for_explorer(explorer_up: bool, replace_explorer: bool, native_desktop: bool, explorer_configured: bool) -> bool {
     !explorer_up && (!replace_explorer || native_desktop) && explorer_configured
 }
@@ -225,7 +235,7 @@ pub(super) fn should_wait_for_explorer(explorer_up: bool, replace_explorer: bool
 /// At sign-in Explorer and WinRust start together, and Explorer becomes the shell only if no other desktop (Progman) or
 /// taskbar (Shell_TrayWnd) is there yet: with the bar or the rust-explorer desktop up first, the session had no shell
 /// Explorer at all, and so no Settings or Game Bar (COM activation fails with 0x80040900). While Explorer is meant to stay
-/// the shell (`ReplaceExplorer` off, or `NativeDesktop = 1` overriding replacement), our windows wait for it. Returns at
+/// the shell (`ReplaceExplorer` off, `NativeDesktop = 1`, or warm hidden Explorer mode), our windows wait for it. Returns at
 /// once in every other case, gives up when no explorer.exe has appeared within 10 s (it is not coming) and after `max` in
 /// any case. True when Explorer is the shell.
 pub fn wait_for_explorer(max: Duration) -> bool {
@@ -236,7 +246,7 @@ pub fn wait_for_explorer(max: Duration) -> bool {
     }
     let replace = crate::reg::get_dword(r"HKCU\Software\rs-shell", "ReplaceExplorer") == Some(1);
     let native = crate::reg::get_dword(r"HKCU\Software\rs-shell", "NativeDesktop") == Some(1);
-    if !should_wait_for_explorer(already_up, replace, native, explorer_is_configured_shell()) {
+    if !should_wait_for_explorer(already_up, replace, native || warm_shell_active(), explorer_is_configured_shell()) {
         return false;
     }
     let t = std::time::Instant::now();

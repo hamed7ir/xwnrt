@@ -12,14 +12,21 @@ pub(crate) fn show_pill_hibernate(can_hibernate: bool, hide_opt: u32) -> bool {
 /// The buttons of the pill; none when switched off in the bar's settings (#208), and the pill takes no room then.
 /// The Windows 7 style shows only the touch keyboard here: Restart and Shut down live in Start's shut-down button.
 pub(crate) fn power_keys() -> Vec<i32> {
+    let show_bell = opt(Opt::BellButton) != 0 && !mac_dock();
     if win7() {
-        return if opt(Opt::Keyboard) != 0 { vec![KEYB] } else { Vec::new() };
+        let mut keys = Vec::new();
+        if opt(Opt::Keyboard) != 0 { keys.push(KEYB); }
+        if show_bell { keys.push(BELL); }
+        return keys;
     }
     static HIB: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let show_hib = show_pill_hibernate(*HIB.get_or_init(winrust_common::power::can_hibernate), opt(Opt::NoBarHibernate));
     let mut keys = pill_keys(opt(Opt::Keyboard) != 0, power_shown(), show_hib, opt(Opt::PowerOrder));
+    if show_bell {
+        keys.push(BELL);
+    }
     if winrust_common::style::caelestia() {
-        keys.retain(|&k| k == POW_S || k == KEYB); // a side bar offers Shut down only
+        keys.retain(|&k| k == POW_S || k == KEYB || k == BELL); // a side bar offers Shut down only
     }
     keys
 }
