@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="See xwnrt 0.9.1 running on a Surface 2 and Windows 11, including Start, live tiles, Charms and AppSwitcher.">
+  <title>xwnrt 0.9.1 — Screenshot gallery</title>
+  <link rel="stylesheet" href="gallery.css">
+  <script src="gallery.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <a class="brand" href="https://github.com/hamed7ir/xwnrt">xwnrt <span>0.9.1</span></a>
+    <nav aria-label="Project links">
+      <a href="#screenshots">Screenshots</a>
+      <a href="https://github.com/hamed7ir/xwnrt/releases/tag/xwnrt-v0.9.1">Download</a>
+    </nav>
+  </header>
+  <main>
+    <h1 class="visually-hidden">xwnrt 0.9.1</h1>
+    <img class="poster" src="branding/xwnrt-0.9.1.webp" width="1760" height="1456" alt="The Windows 8.1 shell experience, built on WinRust. xwnrt brings GPU Start, WinRT and UWP live tiles, Charms and AppSwitcher to Windows 11 x64 and Windows 10 ARM32.">
+    <section id="screenshots" class="gallery" aria-labelledby="gallery-title">
+      <div class="gallery-header">
+        <h2 id="gallery-title">Screenshots</h2>
+        <div class="controls" aria-label="Gallery controls">
+          <button type="button" id="previous" aria-label="Previous screenshot">←</button>
+          <span id="counter" aria-hidden="true">1 / 11</span>
+          <button type="button" id="next" aria-label="Next screenshot">→</button>
+        </div>
+      </div>
+      <figure class="frame">
+        <a id="full-size" href="branding/gallery/surface-2.webp" target="_blank" rel="noopener" aria-label="Open full-size Surface 2 photo">
+          <img id="shot" src="branding/gallery/surface-2.webp" alt="Surface 2 displaying the Start screen with live tiles.">
+        </a>
+        <figcaption id="caption" aria-live="polite">
+          <strong id="shot-title">Start on Surface 2</strong>
+          <span id="shot-detail">Windows 10 ARM32 Build 15035 with WinRT app live tiles.</span>
+        </figcaption>
+      </figure>
+      <div class="thumbnails" id="thumbnails" aria-label="Choose a screenshot"></div>
+      <noscript><p>JavaScript is required for the slider. <a href="https://github.com/hamed7ir/xwnrt/tree/main/docs/branding/gallery">Browse all 11 images on GitHub.</a></p></noscript>
+    </section>
+  </main>
+</body>
+</html>
