@@ -1,30 +1,34 @@
 # xwnrt
 
-![xwnrt poster](docs/branding/poster.png)
+xwnrt is a Rust shell replacement built on [WinRust](https://github.com/Lemxy/WinRust). It brings a Windows 8.1-inspired fullscreen Start screen, WinRT/UWP live tiles, Charms and an edge AppSwitcher to **Windows 11 x64** and **Windows 10 ARM32 Build 15035**.
 
-xwnrt is our fork of [WinRust](https://github.com/Lemxy/WinRust), rebased on `0.9.0`. **xwnrt 0.9.0 runs on both Windows 11 x64 and Windows 10 ARM32 (Build 15035 / Surface 2).**
+## What you get
 
-## what you get
+- **Four GPU-accelerated Start layouts.** Switch between fullscreen 8.1, Windows 10, Windows 11 and Windows 7. Start 8.1 supports art backgrounds, tile groups, All Apps and alphabet jump.
+- **Live and customizable tiles.** Compatible WinRT and UWP apps can show tile updates and badges. Customize tile icons, names and colors, or turn off live updates and labels.
+- **Charms and AppSwitcher.** Open Search, Settings, Notifications and Wi-Fi from the right edge. Switch apps from the left edge.
+- **A desktop suite.** WinRust Explorer with tabs, NTFS search, Task Manager, disk analysis, PhotoView, Shortcuts and WinTools.
+- **Optional shell features.** Configure Start rendering, tile effects, glass, context menus and the file picker. The custom picker has a **Windows dialog** button for opening the native picker.
 
-- **four GPU-accelerated start models**: windows 8.1-style full screen (with art styles, tile groups, and live tiles), windows 10, windows 11 with pinned folders, and windows 7 — running on hardware D3D11/D2D (including FL 9_1 on Tegra 4), with a global **Live tiles on Start** toggle and automatic windows start pin import.
-- **charms & app switcher**: windows 8.1 charms from the right edge and app switcher from the left edge, with search, settings, notifications (including build 15035 support), and wi-fi charm panes (inline wi-fi connect with password visibility toggle) plus a quick settings flyout.
-- **modern context menu & file picker**: our windows 11-style right-click menu and custom system file picker (with a built-in **Windows dialog** button to open the native dialog on demand), both enabled by default.
-- **full desktop suite**: rust file explorer (custom title bar, tabs, dark scrollbars), task manager, settings, search, photo viewer, disk usage, shortcuts, and wintools.
-- **windows blur, acrylic & mica**: native desktop blur and glass themes with accent color sync across apps, plus GPU adapter selection in settings.
+## Install
 
-## install
+1. Download the matching archive from [GitHub Releases](https://github.com/hamed7ir/xwnrt/releases) and extract it completely.
+   - **Windows 11 x64** · `xwnrt-0.9.1-win11-x64.7z`
+   - **Windows 10 ARM32 Build 15035 / Surface 2** · `xwnrt-0.9.1-arm32.7z`
+2. Right-click `install.cmd` and select **Run as administrator**.
+3. **Restart Windows after installation** to complete the shell transition.
 
-1. download the archive for your platform from [releases](https://github.com/hamed7ir/xwnrt/releases) and extract it:
-   - **Windows 11 x64**: `xwnrt-0.9.0-win11-x64-beta2.7z`
-   - **Windows 10 ARM32 (Build 15035 / Surface 2)**: `xwnrt-0.9.0-arm32-beta1.7z`
-2. right-click `install.cmd` and choose **run as administrator**.
-3. to uninstall and restore the stock windows shell, right-click `uninstall.cmd` and choose **run as administrator**. if you ever end up without a taskbar, press `ctrl+alt+del`, run `explorer.exe` from task manager, then run `uninstall.cmd`.
+To restore the stock Windows shell, run `uninstall.cmd` as administrator. If the taskbar is missing, open Task Manager with **Ctrl+Alt+Del** and run `explorer.exe`.
 
-## build
+See the release notes for known issues and share your Windows build, architecture and reproduction steps when [reporting a bug](https://github.com/hamed7ir/xwnrt/issues/new).
 
-- **x64**: standard `x86_64-pc-windows-msvc` rust toolchain (`scripts\build-all.ps1`).
-- **arm32**: `thumbv7a-pc-windows-msvc` (`rustc-rt24` / `cargo-rt24` + `lld-link`, static CRT, `cortex-a9`, Windows 10 ARM SDK).
+## Build
 
-## license & thanks
+- **x64** · Standard `x86_64-pc-windows-msvc` Rust toolchain with `scripts\build-all.ps1`.
+- **ARM32** · `thumbv7a-pc-windows-msvc` with `rustc-rt24`, `cargo-rt24`, `lld-link`, the static CRT, Cortex-A9 and Windows 10 ARM SDK libraries.
 
-mit or apache-2.0, same as upstream (`LICENSE-MIT` and `LICENSE-APACHE`). thanks to [Lemxy/WinRust](https://github.com/Lemxy/WinRust) for the upstream base.
+## License and thanks
+
+MIT or Apache-2.0. See `LICENSE-MIT` and `LICENSE-APACHE`.
+
+Thanks to the Windows RT community for device testing, Lemxy and the WinRust contributors for the upstream shell, and Madelena's Metrology Start Menu for inspiring some Start and tile changes. [Open Surface RT](https://open-rt.gitbook.io/open-surfacert) · [WinRust](https://github.com/Lemxy/WinRust) · [Metrology Start Menu](https://github.com/Madelena/Metrology-Start-Menu)
