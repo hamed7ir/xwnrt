@@ -43,6 +43,9 @@ pub(crate) struct AppsScene {
     pub(crate) bg_key: u64,
     pub(crate) head_key: u64,
     pub(crate) foot_key: u64,
+    pub(crate) foot_hover: Option<(i32, i32, i32, i32, f32)>,
+    pub(crate) foot_focus: Option<(i32, i32, i32, i32)>,
+    pub(crate) overlay: Option<super::scene::SceneOverlay>,
     pub(crate) accent: u32,
     pub(crate) focus_stroke: f32,
     pub(crate) rows: Vec<AppRowQuad>,
@@ -70,6 +73,7 @@ pub(crate) fn render_apps(
     paint_empty: impl FnMut(HDC, i32, i32),
     paint_head: impl FnMut(HDC, i32, i32),
     paint_foot: impl FnMut(HDC, i32, i32),
+    paint_overlay: impl FnMut(HDC, i32, i32),
 ) -> Result<(), String> {
     let w = scene.screen_w.max(1) as u32;
     let h = scene.screen_h.max(1) as u32;
@@ -77,7 +81,7 @@ pub(crate) fn render_apps(
     let d2 = presenter.d2().clone();
 
     let alpha_glass = presenter.is_alpha();
-    let (bg_bmp, head_bmp, foot_bmp, row_bmps, head_bmps, empty_bmp, brush) =
+    let (bg_bmp, head_bmp, foot_bmp, ov_bmp, row_bmps, head_bmps, empty_bmp, brush) =
         with_cache(|c| -> Result<_, String> {
             let bg_bmp = if alpha_glass {
                 None
@@ -88,6 +92,15 @@ pub(crate) fn render_apps(
             let foot_h = (scene.screen_h - scene.foot_top).max(1) as u32;
             let head_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.head_key, w, head_h, paint_head)?;
             let foot_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.foot_key, w, foot_h, paint_foot)?;
+            let ov_bmp = if let Some(ov) = &scene.overlay {
+                if ov.w > 0 && ov.h > 0 {
+                    Some(c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, ov.key, ov.w as u32, ov.h as u32, paint_overlay)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut row_bmps = Vec::with_capacity(scene.rows.len());
             for r in &scene.rows {
                 if r.w <= 0 || r.h <= 0 {
@@ -128,7 +141,7 @@ pub(crate) fn render_apps(
                 None
             };
             let brush = c.brush(&d2, colorref_to_d2d(0x00FF_FFFF, 1.0))?;
-            Ok((bg_bmp, head_bmp, foot_bmp, row_bmps, head_bmps, empty_bmp, brush))
+            Ok((bg_bmp, head_bmp, foot_bmp, ov_bmp, row_bmps, head_bmps, empty_bmp, brush))
         })?;
 
     let screen_rc = rect_f(0, 0, scene.screen_w, scene.screen_h);
@@ -186,6 +199,10 @@ pub(crate) fn render_apps(
         d2.PopAxisAlignedClip();
         d2.DrawBitmap(&head_bmp as &ID2D1Bitmap, Some(&head_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
         d2.DrawBitmap(&foot_bmp as &ID2D1Bitmap, Some(&foot_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        super::scene::draw_foot_highlights(&d2, &brush, scene.foot_hover, scene.foot_focus, scene.focus_stroke);
+        if let (Some(ov), Some(bmp)) = (&scene.overlay, &ov_bmp) {
+            super::scene::draw_scene_overlay(&d2, &brush, ov, bmp, scene.focus_stroke);
+        }
     }
 
     let end = unsafe { d2.EndDraw(None, None) };

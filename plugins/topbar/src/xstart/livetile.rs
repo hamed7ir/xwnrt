@@ -27,9 +27,9 @@ use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Graphics::GdiPlus::{
     GdipCreateLineBrushFromRectI, GdipFillRectangle as GdipFillRectF, GpLineGradient, LinearGradientModeVertical, Rect as GpRect, WrapModeTileFlipXY,
-    GdipCreateBitmapFromFile, GdipCreateFromHDC, GdipCreateHBITMAPFromBitmap, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePen, GdipDisposeImage,
-    GdipDrawEllipse, GdipDrawLine, GdipDrawPolygon, GdipDrawRectangle, GdipFillEllipse, GdipFillPolygon2, GdipFillRectangle, GdipGetImageHeight, GdipGetImageThumbnail, GdipGetImageWidth,
-    GdipSetPixelOffsetMode, GdipSetSmoothingMode, GpBitmap, GpBrush, GpGraphics, GpImage, GpPen, GpSolidFill, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel,
+    GdipCreateBitmapFromFile, GdipCreateBitmapFromHBITMAP, GdipCreateFromHDC, GdipCreateHBITMAPFromBitmap, GdipCreatePen1, GdipCreateSolidFill, GdipDeleteBrush, GdipDeleteGraphics, GdipDeletePen, GdipDisposeImage,
+    GdipDrawEllipse, GdipDrawImageRectRectI, GdipDrawLine, GdipDrawPolygon, GdipDrawRectangle, GdipFillEllipse, GdipFillPolygon2, GdipFillRectangle, GdipGetImageHeight, GdipGetImageThumbnail, GdipGetImageWidth,
+    GdipSetCompositingQuality, GdipSetInterpolationMode, GdipSetPixelOffsetMode, GdipSetSmoothingMode, GpBitmap, GpBrush, GpGraphics, GpImage, GpPen, GpSolidFill, CompositingQualityHighQuality, InterpolationModeHighQualityBicubic, PixelOffsetModeHalf, PointF, SmoothingModeAntiAlias, UnitPixel,
 };
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
 
@@ -75,12 +75,16 @@ static READING: AtomicBool = AtomicBool::new(false);
 static FRESH: AtomicBool = AtomicBool::new(false); // a read finished: tick() reports it
 static LAST_SIG: Mutex<u64> = Mutex::new(0);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum Kind {
     None,
     Calendar,
     Clock,
     NowPlaying,
+    SysMon,
+    Battery,
+    Storage,
+    Network,
 }
 
 /// What one app shows (cached per path until a new read arrives).
@@ -109,8 +113,11 @@ thread_local! {
     static TURN_T0: Cell<u64> = const { Cell::new(0) };
     static BUILTIN: Cell<(bool, u32)> = const { Cell::new((false, 0)) }; // a clock / calendar face was drawn; its minute
     static WRAPS: RefCell<HashMap<(u64, i32, i32), i32>> = RefCell::new(HashMap::new()); // (text, font px, width) -> lines
-    static BFACE: RefCell<Option<(Kind, u32, Arc<td::Face>)>> = const { RefCell::new(None) }; // clock / calendar face of this minute
+    static BFACE: RefCell<HashMap<Kind, (u32, Arc<td::Face>)>> = RefCell::new(HashMap::new()); // per-kind dynamic face cache
     static OVER: Cell<bool> = const { Cell::new(false) }; // the last face is a picture (text is white)
+    static PREV_CPU: Cell<(u64, u64, u64)> = const { Cell::new((0, 0, 0)) }; // (idle, kernel, user) for SysMon delta
+    static CPU_PCT: Cell<u32> = const { Cell::new(0) };
+    static TELEMETRY_STAMP: Cell<u32> = const { Cell::new(0) };
 }
 
 fn off_file() -> PathBuf {
@@ -159,6 +166,7 @@ fn sources_sig() -> u64 {
     let db = td::db_path();
     stamp_of(&db, &mut h);
     stamp_of(&PathBuf::from(format!("{}-wal", db.display())), &mut h);
+    stamp_of(&PathBuf::from(format!("{}-shm", db.display())), &mut h);
     let dir = feed_dir();
     stamp_of(&dir, &mut h);
     if let Ok(rd) = std::fs::read_dir(&dir) {
@@ -214,8 +222,14 @@ fn read_all() {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
     let mut apps: HashMap<String, td::AppTiles> = HashMap::new();
     let mut ok = true;
-    match td::read_db(&td::db_path(), &["tile", "badge", "toast"]) {
-        Ok(rows) => apps = td::build(&rows, td::now_filetime(), &local.join("Packages")),
+    // Query tile/badge separately from toast so high-volume toasts never crowd out persistent WinRT 8.1 tiles.
+    match td::read_db(&td::db_path(), &["tile", "badge"]) {
+        Ok(mut rows) => {
+            if let Ok(trows) = td::read_db(&td::db_path(), &["toast"]) {
+                rows.extend(trows.into_iter().take(500));
+            }
+            apps = td::build(&rows, td::now_filetime(), &local.join("Packages"));
+        }
         Err(_) => {
             // busy / locked right now: keep what is shown and try again at the next read (the signature stays old)
             if have {
@@ -226,7 +240,8 @@ fn read_all() {
         }
     }
     for (k, v) in td::read_feed_dir(&feed_dir()) {
-        apps.entry(k).or_insert(v); // Windows' own tiles win
+        // Explicit user-configured custom live-tile feeds take precedence over wpndatabase.db.
+        apps.insert(k, v);
     }
     let mut pics: Vec<Pic> = Vec::new();
     let mut known: HashMap<String, usize> = HashMap::new();
@@ -237,7 +252,7 @@ fn read_all() {
                     let i = match known.get(&path) {
                         Some(&i) => i,
                         None => {
-                            let i = match (pics.len() < 24).then(|| unsafe { load_pic(&path) }).flatten() {
+                            let i = match (pics.len() < 128).then(|| unsafe { load_pic(&path) }).flatten() {
                                 Some(p) => {
                                     pics.push(p);
                                     pics.len() - 1
@@ -287,11 +302,11 @@ fn start_read() {
 pub(super) fn begin() {
     let off = std::fs::read_to_string(off_file()).unwrap_or_default().lines().map(|l| l.trim().to_lowercase()).filter(|l| !l.is_empty()).collect();
     OFF.set(off);
-    TICKS.set(0);
-    LAST_READ.set(0);
+    LAST_READ.set(TICKS.get());
     MASK.set(0);
     BUILTIN.set((false, 0));
     TURN_T0.set(0);
+    sample_telemetry();
     start_read();
 }
 
@@ -302,10 +317,24 @@ pub(super) fn paint_begin() {
     BUILTIN.set((false, 0));
 }
 
-/// Start closed: release size-dependent drawing caches, but keep the bounded live database/picture cache and Store ID
-/// resolutions. The next `begin()` still checks the source signature on a worker; clearing these made every warm open
-/// repeat per-tile COM lookups and image decoding on its first frames (latency grew linearly with the tile count).
+/// Start closed: keep bounded SCALED (<= 24) and FONTS across warm opens so tiles don't re-decode or flicker.
 pub(super) fn end() {
+    SCALED.with_borrow_mut(|s| {
+        while s.len() > 24 {
+            let e = s.remove(0);
+            unsafe { DeleteObject(e.1 as _) };
+        }
+    });
+    WRAPS.with_borrow_mut(|w| {
+        if w.len() > 256 {
+            w.clear();
+        }
+    });
+}
+
+/// Clears cached live-tile faces and decoded data so tiles rebuild from fresh sources (Settings > Tiles > Clear personal
+/// info from my tiles). Runtime-only user action; never called from unit tests. Off-list preferences are kept intact.
+pub(crate) fn clear_personal_faces() {
     SCALED.with_borrow_mut(|s| {
         for e in s.drain(..) {
             unsafe { DeleteObject(e.1 as _) };
@@ -319,13 +348,7 @@ pub(super) fn end() {
     LOCAL.set((u32::MAX, None));
     KEYS.with_borrow_mut(|k| k.clear());
     WRAPS.with_borrow_mut(|w| w.clear());
-    BFACE.set(None);
-}
-
-/// Clears cached live-tile faces and decoded data so tiles rebuild from fresh sources (Settings > Tiles > Clear personal
-/// info from my tiles). Runtime-only user action; never called from unit tests. Off-list preferences are kept intact.
-pub(crate) fn clear_personal_faces() {
-    end();
+    BFACE.with_borrow_mut(|b| b.clear());
     // This explicit privacy action is stronger than an ordinary close: drop retained pictures and metadata immediately.
     if let Ok(mut s) = SHARED.lock() {
         *s = None;
@@ -362,6 +385,9 @@ pub(super) fn tick() -> bool {
     }
     let t = TICKS.get() + 1;
     TICKS.set(t);
+    if t % 5 == 0 {
+        sample_telemetry();
+    }
     let mut ch = FRESH.swap(false, SeqCst);
     if !READING.load(SeqCst) && t.saturating_sub(LAST_READ.get()) >= 60 {
         LAST_READ.set(t);
@@ -402,19 +428,21 @@ fn kind_of(name: &str) -> Kind {
 /// Canonicalize a candidate AUMID against the cached shell AppsFolder list (exact casing for GetPackagesByPackageFamily),
 /// or accept it directly when it is a plausible Store id (used if AppsFolder enumeration was unavailable).
 fn canonical_uwp_aumid(cand: &str, apps: &[(String, String)]) -> Option<String> {
-    if apps.is_empty() {
-        return super::uwptile::plausible_uwp_aumid(cand).then(|| cand.to_string());
-    }
     if let Some(c) = super::uwptile::match_apps_folder_aumid(cand, apps) {
         return Some(c);
     }
-    None
+    super::uwptile::plausible_uwp_aumid(cand).then(|| cand.to_string())
 }
 
 fn cached_apps_folder() -> Vec<(String, String)> {
     APPS_CACHE.with_borrow_mut(|c| {
-        if c.is_none() {
-            *c = Some(super::apps_folder());
+        if c.as_ref().is_none_or(|v| v.is_empty()) {
+            let list = super::apps_folder();
+            if !list.is_empty() {
+                *c = Some(list);
+            } else {
+                return Vec::new();
+            }
         }
         c.clone().unwrap_or_default()
     })
@@ -478,14 +506,15 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
     let name = app.0.to_lowercase();
     let mut tiles = None;
     if let Some(lv) = &lv {
+        // Check explicit path first so user-assigned custom live tiles override wpndatabase.db for UWP/WinRT apps.
         let mut keys: Vec<String> = Vec::new();
+        keys.push(path.clone());
         if let Some(u) = &uwp {
             keys.push(u.to_ascii_lowercase()); // wpndatabase NotificationHandler.PrimaryId is keyed by lower-case AUMID
         }
         if let Some(a) = path.strip_prefix("shell:appsfolder\\") {
             keys.push(a.to_string());
         }
-        keys.push(path.clone());
         keys.push(name.clone());
         if let Some(stem) = Path::new(&path).file_stem().and_then(|s| s.to_str()) {
             keys.push(stem.to_string());
@@ -509,7 +538,16 @@ pub(super) fn lookup(app: &(String, Vec<u16>)) -> Look {
             }
         }
     }
-    let kind = if tiles.as_ref().is_some_and(|t| t.now_playing) { Kind::NowPlaying } else { kind_of(&name) };
+    let kind = match tiles.as_ref().and_then(|t| t.builtin) {
+        Some(td::Builtin::NowPlaying) => Kind::NowPlaying,
+        Some(td::Builtin::Clock) => Kind::Clock,
+        Some(td::Builtin::Calendar) => Kind::Calendar,
+        Some(td::Builtin::SysMon) => Kind::SysMon,
+        Some(td::Builtin::Battery) => Kind::Battery,
+        Some(td::Builtin::Storage) => Kind::Storage,
+        Some(td::Builtin::Network) => Kind::Network,
+        None => kind_of(&name),
+    };
     let e: Look = Arc::new(Entry { tiles, kind, path, hash: fnv(&app.1), uwp });
     KEYS.with_borrow_mut(|k| {
         if k.len() > 400 {
@@ -553,7 +591,7 @@ impl Entry {
             _ => match self.kind {
                 Kind::None => false,
                 Kind::NowPlaying => now_playing_face().is_some(),
-                Kind::Calendar | Kind::Clock => true,
+                Kind::Calendar | Kind::Clock | Kind::SysMon | Kind::Battery | Kind::Storage | Kind::Network => true,
             },
         }
     }
@@ -724,8 +762,51 @@ fn now_playing_stamp() -> u32 {
     h
 }
 
+fn sample_telemetry() {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    use windows_sys::Win32::System::Threading::GetSystemTimes;
+    let ft = |f: FILETIME| ((f.dwHighDateTime as u64) << 32) | f.dwLowDateTime as u64;
+    unsafe {
+        let (mut idle, mut kern, mut user): (FILETIME, FILETIME, FILETIME) = zeroed();
+        if GetSystemTimes(&mut idle, &mut kern, &mut user) != 0 {
+            let (i, k, u) = (ft(idle), ft(kern), ft(user));
+            let (pi, pk, pu) = PREV_CPU.get();
+            PREV_CPU.set((i, k, u));
+            if pk != 0 || pu != 0 {
+                let di = i.saturating_sub(pi);
+                let dt = k.saturating_sub(pk).saturating_add(u.saturating_sub(pu));
+                if dt > 0 {
+                    CPU_PCT.set(((dt.saturating_sub(di) * 100) / dt).min(100) as u32);
+                }
+            }
+        }
+        let mut ms: MEMORYSTATUSEX = zeroed();
+        ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        let ram = if GlobalMemoryStatusEx(&mut ms) != 0 { ms.dwMemoryLoad } else { 0 };
+        let bat = crate::BAT.get();
+        let net_tag = match crate::net() {
+            crate::Link::Wifi(q) => 0x1000u32 | (q as u32),
+            crate::Link::Cable => 0x2000,
+            crate::Link::NoInternet(q) => 0x3000 | (q as u32),
+            crate::Link::Offline => 0x4000,
+        };
+        let bat_bits = ((bat.0 as u32) << 1) | (bat.1 as u32);
+        TELEMETRY_STAMP.set((CPU_PCT.get() << 24) ^ (ram << 16) ^ bat_bits ^ net_tag);
+    }
+}
+
+fn stamp_for_kind(kind: Kind) -> u32 {
+    match kind {
+        Kind::Clock | Kind::Calendar => minute_stamp(),
+        Kind::NowPlaying => now_playing_stamp(),
+        Kind::SysMon | Kind::Battery | Kind::Storage | Kind::Network => TELEMETRY_STAMP.get(),
+        Kind::None => 0,
+    }
+}
+
 fn builtin_stamp_now() -> u32 {
-    minute_stamp() ^ now_playing_stamp()
+    minute_stamp() ^ now_playing_stamp() ^ TELEMETRY_STAMP.get()
 }
 
 fn minute_stamp() -> u32 {
@@ -744,25 +825,30 @@ unsafe fn date_text(st: &SYSTEMTIME, fmt: Option<&str>, flags: u32) -> String {
     if n <= 1 { String::new() } else { String::from_utf16_lossy(&b[..n as usize - 1]) }
 }
 
-/// The clock / calendar / now-playing face (rebuilt when the minute or playing track changes).
+/// The dynamic built-in face per `Kind` (rebuilt only when the minute / media / throttled telemetry stamp changes).
 fn builtin_cached(kind: Kind) -> Arc<td::Face> {
-    let stamp = builtin_stamp_now();
-    if let Some(f) = BFACE.with_borrow(|b| b.as_ref().filter(|b| b.0 == kind && b.1 == stamp).map(|b| b.2.clone())) {
-        BUILTIN.set((true, stamp));
+    let stamp = stamp_for_kind(kind);
+    if let Some(f) = BFACE.with_borrow(|m| m.get(&kind).filter(|b| b.0 == stamp).map(|b| b.1.clone())) {
+        BUILTIN.set((true, builtin_stamp_now()));
         return f;
     }
     let f = Arc::new(if kind == Kind::NowPlaying {
-        BUILTIN.set((true, stamp));
+        BUILTIN.set((true, builtin_stamp_now()));
         now_playing_face().unwrap_or_default()
     } else {
         builtin_face(kind)
     });
-    BFACE.with_borrow_mut(|b| *b = Some((kind, stamp, f.clone())));
+    BFACE.with_borrow_mut(|m| {
+        m.insert(kind, (stamp, f.clone()));
+    });
     f
 }
 
 fn builtin_face(kind: Kind) -> td::Face {
     use windows_sys::Win32::Globalization::GetTimeFormatEx;
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    use windows_sys::Win32::System::SystemInformation::{GetTickCount64, GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let ln = |text: String, style: td::Style, subtle: bool| td::Line { text, style, subtle, wrap: false, max_lines: 1 };
     unsafe {
         let mut st: SYSTEMTIME = zeroed();
@@ -774,6 +860,73 @@ fn builtin_face(kind: Kind) -> td::Face {
                 ln(st.wDay.to_string(), td::Style::Header, false),
                 ln(date_text(&st, Some("MMMM yyyy"), 0), td::Style::Caption, true),
             ],
+            Kind::SysMon => {
+                let mut ms: MEMORYSTATUSEX = zeroed();
+                ms.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+                let (ram_pct, used_gb, tot_gb) = if GlobalMemoryStatusEx(&mut ms) != 0 && ms.ullTotalPhys > 0 {
+                    let tot = ms.ullTotalPhys as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let used = ms.ullTotalPhys.saturating_sub(ms.ullAvailPhys) as f64 / (1024.0 * 1024.0 * 1024.0);
+                    (ms.dwMemoryLoad, used, tot)
+                } else {
+                    (0, 0.0, 0.0)
+                };
+                let up_mins = GetTickCount64() / 60_000;
+                let (uh, um) = (up_mins / 60, up_mins % 60);
+                vec![
+                    ln(format!("CPU {}%", CPU_PCT.get()), td::Style::Title, false),
+                    ln(format!("RAM {ram_pct}% ({used_gb:.1}/{tot_gb:.1} GB)"), td::Style::Body, false),
+                    ln(format!("Up {uh}h {um:02}m"), td::Style::Caption, true),
+                ]
+            }
+            Kind::Battery => {
+                let mut ps: SYSTEM_POWER_STATUS = zeroed();
+                if GetSystemPowerStatus(&mut ps) != 0 && ps.BatteryFlag != 128 && ps.BatteryLifePercent <= 100 {
+                    let ac = ps.ACLineStatus == 1;
+                    let sub = if ac {
+                        t!("От сети", "Plugged in").to_string()
+                    } else if ps.BatteryLifeTime != u32::MAX && ps.BatteryLifeTime > 60 {
+                        let h = ps.BatteryLifeTime / 3600;
+                        let m = (ps.BatteryLifeTime % 3600) / 60;
+                        format!("{h}h {m:02}m left")
+                    } else {
+                        t!("От батареи", "On battery").to_string()
+                    };
+                    vec![
+                        ln(format!("{}%", ps.BatteryLifePercent), td::Style::Header, false),
+                        ln(sub, td::Style::Body, true),
+                    ]
+                } else {
+                    vec![
+                        ln("AC".to_string(), td::Style::Header, false),
+                        ln(t!("Питание от сети", "AC Power").to_string(), td::Style::Body, true),
+                    ]
+                }
+            }
+            Kind::Storage => {
+                let root = wide("C:\\");
+                let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+                if GetDiskFreeSpaceExW(root.as_ptr(), &mut avail, &mut total, &mut free) != 0 && total > 0 {
+                    let free_gb = avail as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let tot_gb = total as f64 / (1024.0 * 1024.0 * 1024.0);
+                    let used_pct = ((total.saturating_sub(avail) as f64 / total as f64) * 100.0).round() as u32;
+                    vec![
+                        ln(format!("{free_gb:.1} GB"), td::Style::Title, false),
+                        ln(format!("C:\\ · {used_pct}% used"), td::Style::Body, false),
+                        ln(format!("free of {tot_gb:.0} GB"), td::Style::Caption, true),
+                    ]
+                } else {
+                    vec![ln("C:\\".to_string(), td::Style::Title, false)]
+                }
+            }
+            Kind::Network => {
+                let (head, sub) = match crate::net() {
+                    crate::Link::Wifi(q) => (format!("Wi-Fi {q}%"), t!("Подключено", "Connected").to_string()),
+                    crate::Link::Cable => ("Ethernet".to_string(), t!("Подключено", "Connected").to_string()),
+                    crate::Link::NoInternet(q) => (format!("Wi-Fi {q}%"), t!("Нет интернета", "No internet").to_string()),
+                    crate::Link::Offline => (t!("Не в сети", "Offline").to_string(), t!("Нет подключения", "Disconnected").to_string()),
+                };
+                vec![ln(head, td::Style::Title, false), ln(sub, td::Style::Body, true)]
+            }
             _ => {
                 let mut b = [0u16; 40];
                 let n = GetTimeFormatEx(null(), 2, &st, null(), b.as_mut_ptr(), 40); // TIME_NOSECONDS
@@ -824,13 +977,33 @@ unsafe fn blit_cover(dc: HDC, lv: &Live, idx: usize, dst: RECT) {
             DeleteDC(mem);
             return;
         }
-        let (o1, o2) = (SelectObject(src, p.bmp as _), SelectObject(mem, nb as _));
-        SetStretchBltMode(mem, HALFTONE);
-        SetBrushOrgEx(mem, 0, 0, null_mut());
+        let o2 = SelectObject(mem, nb as _);
         let s = (w as f32 / p.w as f32).max(h as f32 / p.h as f32);
         let (sw, sh) = (((w as f32 / s) as i32).clamp(1, p.w), ((h as f32 / s) as i32).clamp(1, p.h));
-        StretchBlt(mem, 0, 0, w, h, src, (p.w - sw) / 2, (p.h - sh) / 2, sw, sh, SRCCOPY);
-        SelectObject(src, o1);
+        let (sx, sy) = ((p.w - sw) / 2, (p.h - sh) / 2);
+        // Use GDI+ HighQualityBicubic instead of GDI StretchBlt(HALFTONE) to avoid jagged staircase pixels on Large tiles.
+        let mut drew_gdip = false;
+        let mut g: *mut GpGraphics = null_mut();
+        let mut src_bmp: *mut GpBitmap = null_mut();
+        if GdipCreateFromHDC(mem, &mut g) == 0 && !g.is_null() {
+            if GdipCreateBitmapFromHBITMAP(p.bmp as _, null_mut(), &mut src_bmp) == 0 && !src_bmp.is_null() {
+                GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+                GdipSetInterpolationMode(g, InterpolationModeHighQualityBicubic);
+                GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+                GdipSetCompositingQuality(g, CompositingQualityHighQuality);
+                GdipDrawImageRectRectI(g, src_bmp as *mut GpImage, 0, 0, w, h, sx, sy, sw, sh, UnitPixel, null(), 0, null_mut());
+                GdipDisposeImage(src_bmp as *mut GpImage);
+                drew_gdip = true;
+            }
+            GdipDeleteGraphics(g);
+        }
+        if !drew_gdip {
+            let o1 = SelectObject(src, p.bmp as _);
+            SetStretchBltMode(mem, HALFTONE);
+            SetBrushOrgEx(mem, 0, 0, null_mut());
+            StretchBlt(mem, 0, 0, w, h, src, sx, sy, sw, sh, SRCCOPY);
+            SelectObject(src, o1);
+        }
         SelectObject(mem, o2);
         DeleteDC(src);
         DeleteDC(mem);
@@ -1016,7 +1189,7 @@ pub(super) unsafe fn face(dc: HDC, _f: &Fonts, rc: RECT, app: &(String, Vec<u16>
     let image = faces[cur].image.is_some() || (moving && faces[(cur + n - 1) % n].image.is_some());
     let saved = SaveDC(dc);
     if moving || image {
-        let rg = if rad > 0 && !style().square() { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad) } else { CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom) };
+        let rg = if rad > 0 { CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad) } else { CreateRectRgn(rc.left, rc.top, rc.right, rc.bottom) };
         ExtSelectClipRgn(dc, rg, RGN_AND);
         DeleteObject(rg as _);
         if moving && !image && faces[cur].brand && !crate::charms::settings::tiles_flags().livetile_3d {
@@ -1243,4 +1416,61 @@ unsafe fn draw_glyph(dc: HDC, gl: td::Glyph, x: i32, y: i32, s: i32, ink: u32, c
     GdipDeletePen(pen);
     GdipDeletePen(pen_c);
     GdipDeleteGraphics(g);
+}
+
+#[cfg(test)]
+mod cover_live_tests {
+    use super::*;
+
+    #[test]
+    fn cover_wpndb_resolves_and_loads_comic_cover_if_installed() {
+        let db = td::db_path();
+        if !db.is_file() {
+            return;
+        }
+        let Ok(rows) = td::read_db(&db, &["tile", "badge"]) else { return };
+        let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default());
+        let apps = td::build(&rows, td::now_filetime(), &local.join("Packages"));
+        let Some((k, t)) = apps.iter().find(|(k, _)| k.contains("frenchfry.cover")) else {
+            return; // Cover not installed on this host
+        };
+        let wide = &t.faces[1];
+        assert!(!wide.is_empty(), "Cover ({k}) has no Wide faces");
+        let face = &wide[0];
+        let im = face.image.as_ref().expect("Cover Wide face should resolve its ms-appdata comic cover image");
+        assert!(std::path::Path::new(&im.path).is_file(), "Resolved Cover image missing on disk: {}", im.path);
+        unsafe {
+            let mut tok = 0usize;
+            let mut inp: windows_sys::Win32::Graphics::GdiPlus::GdiplusStartupInput = zeroed();
+            inp.GdiplusVersion = 1;
+            assert_eq!(windows_sys::Win32::Graphics::GdiPlus::GdiplusStartup(&mut tok, &inp, null_mut()), 0);
+            let pic = load_pic(&im.path).expect("load_pic failed on Cover comic cover JPEG");
+            assert!(pic.w > 0 && pic.h > 0, "Cover pic invalid dimensions: {}x{}", pic.w, pic.h);
+            // Blit via blit_cover onto a 310x150 DIB and verify non-flat image pixels are rendered.
+            let scr = GetDC(null_mut());
+            let dc = CreateCompatibleDC(scr);
+            ReleaseDC(null_mut(), scr);
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = 310;
+            bi.bmiHeader.biHeight = -150;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let dib = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            assert!(!dib.is_null() && !bits.is_null());
+            let old = SelectObject(dc, dib as _);
+            let lv = Live { apps: HashMap::new(), pics: vec![pic] };
+            blit_cover(dc, &lv, 0, RECT { left: 0, top: 0, right: 310, bottom: 150 });
+            GdiFlush();
+            let px = std::slice::from_raw_parts(bits as *const u32, 310 * 150);
+            let first = px[0] & 0x00FF_FFFF;
+            let distinct = px.iter().filter(|&&p| (p & 0x00FF_FFFF) != first).count();
+            SelectObject(dc, old);
+            DeleteObject(dib as _);
+            DeleteDC(dc);
+            assert!(distinct > 5000, "blit_cover produced a flat/blank image (distinct={distinct})");
+        }
+    }
 }

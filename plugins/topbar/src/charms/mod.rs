@@ -24,12 +24,16 @@ mod qcards;
 mod search;
 pub(crate) mod settings;
 
-/// Open visible charm pane windows (Settings, Search, Action) for `wheelrouter`.
+/// Open visible charm pane windows (Settings, Search, Action, Switcher) for `wheelrouter`.
 pub(crate) fn router_wnds() -> Vec<windows_sys::Win32::Foundation::HWND> {
-    [settings::router_wnd() as _, search::router_wnd() as _, action::router_wnd() as _]
+    [settings::router_wnd() as _, search::router_wnd() as _, action::router_wnd() as _, switcher::router_wnd() as _]
         .into_iter()
         .filter(|w: &windows_sys::Win32::Foundation::HWND| !w.is_null())
         .collect()
+}
+
+pub(crate) fn switcher_modal() -> bool {
+    switcher::modal()
 }
 
 mod switcher;

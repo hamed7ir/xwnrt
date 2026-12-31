@@ -47,11 +47,6 @@ fn read_gpu_adapter_pref() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "auto".to_string())
 }
-fn start_gpu_enabled() -> bool {
-    super::appdata_dir().and_then(|d| super::read_opt_in(&d, START_GPU_FILE))
-        .map_or_else(|| cfg!(target_arch = "arm") || g::build() >= 22000, |value| value != 0)
-}
-
 const OPACITY_LEVELS: [u8; 5] = [100, 85, 70, 55, 40];
 
 pub(super) fn state(id: u8) -> bool {
@@ -78,12 +73,13 @@ pub(super) fn state(id: u8) -> bool {
         122 => super::windows_touch::enabled(),
         123 => super::file_picker::enabled(),
         124 => read_opt(EXPLORER_MENUS_FILE) == 1,
-        125 => start_gpu_enabled(),
+        125 => read_opt(START_GPU_FILE) != 0,
         126 => st::start81_personalization().blur_only,
-        128 => super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0),
-        129 => super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-back-btn.txt")).map_or(true, |v| v != 0),
+        128 => read_opt("topbar-start-live.txt") != 0,
+        129 => read_opt("topbar-back-btn.txt") != 0,
         130 => read_opt("topbar-bell-btn.txt") != 0,
         131 => st::start_tile_glass(),
+        132 => read_opt("topbar-start-tile-icon-color.txt") != 0,
         _ => false,
     }
 }
@@ -121,33 +117,22 @@ pub(super) fn toggle(id: u8) {
         122 => super::windows_touch::toggle(),
         123 => super::file_picker::toggle(),
         124 => write_opt(EXPLORER_MENUS_FILE, (read_opt(EXPLORER_MENUS_FILE) == 0) as u32, 0),
-        125 => {
-            if let Some(dir) = super::appdata_dir() {
-                let value = if start_gpu_enabled() { "0" } else { "1" };
-                let _ = std::fs::write(dir.join(START_GPU_FILE), value);
-            }
-            reload_topbar(0);
-        }
+        125 => write_opt(START_GPU_FILE, (read_opt(START_GPU_FILE) == 0) as u32, 0),
         126 => {
             let mut p = st::start81_personalization();
             p.blur_only = !p.blur_only;
             st::set_start81_personalization(p);
             reload_topbar(0);
         }
-        128 => {
-            let cur = super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-start-live.txt")).map_or(true, |v| v != 0);
-            write_opt("topbar-start-live.txt", (!cur) as u32, 0);
-        }
-        129 => {
-            let cur = super::appdata_dir().and_then(|d| super::read_opt_in(&d, "topbar-back-btn.txt")).map_or(true, |v| v != 0);
-            write_opt("topbar-back-btn.txt", (!cur) as u32, 0);
-        }
+        128 => write_opt("topbar-start-live.txt", (read_opt("topbar-start-live.txt") == 0) as u32, 0),
+        129 => write_opt("topbar-back-btn.txt", (read_opt("topbar-back-btn.txt") == 0) as u32, 0),
         130 => write_opt("topbar-bell-btn.txt", (read_opt("topbar-bell-btn.txt") == 0) as u32, 0),
         131 => {
             st::set_start_tile_glass(!st::start_tile_glass());
             unsafe { windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(windows_sys::Win32::UI::WindowsAndMessaging::HWND_BROADCAST, st::msg(), 0, 0) };
             reload_topbar(0);
         }
+        132 => write_opt("topbar-start-tile-icon-color.txt", (read_opt("topbar-start-tile-icon-color.txt") == 0) as u32, 0),
         _ => {}
     }
 }
@@ -240,6 +225,9 @@ pub(crate) fn rows() -> Vec<Row> {
         super::sections::sw_h::<131>(
             t!("Прозрачные плитки «Пуск»", "Transparent Start tiles"),
             t!("Вкл: полупрозрачный стеклянный фон плиток в меню «Пуск» 8.1 и 10. Выкл: сплошная заливка цветом акцента.", "On: translucent glass tile faces in Start 8.1 and 10. Off: solid accent tile fill.")),
+        super::sections::sw_h::<132>(
+            t!("Цвет плитки по значку приложения", "Tile color from app icon"),
+            t!("Вкл: каждая плитка получает собственный цвет акцента из своего значка (как в Windows 8.1). Выкл: общий цвет акцента.", "On: each tile derives its own accent color from its app icon (classic Windows 8.1 look). Off: shared accent color.")),
         super::sections::sw_h::<129>(
             t!("Кнопка «Назад» на панели задач", "Back button on taskbar"),
             t!("Вкл: показывать кнопку «Назад» слева от кнопки «Пуск» (удобно на планшетах). Выкл: скрыть.", "On: show a Back button to the left of the Start button (handy on tablets). Off: hidden.")),

@@ -96,14 +96,14 @@ impl Group {
                     return None;
                 }
                 let yy = even(y).min((self.rows - h).max(0));
-                (!small && yy % 2 != 0).then_some(None).unwrap_or(Some((even(x), yy)))
+                (!small && yy % 2 != 0).then_some(None).unwrap_or(Some((x.max(0), yy)))
             }
             Flow::Vertical => {
                 if w > self.cols {
                     return None;
                 }
-                let xx = even(x).min((self.cols - w).max(0));
-                (!small && xx % 2 != 0).then_some(None).unwrap_or(Some((xx, even(y))))
+                let xx = x.max(0).min((self.cols - w).max(0));
+                Some((xx, even(y)))
             }
         }
     }
@@ -120,7 +120,7 @@ impl Group {
         }
         let covered: Vec<Tile> = self.tiles.iter().copied().filter(|t| t.overlaps(d)).collect();
         let inside = |t: &Tile| t.x >= d.x && t.y >= d.y && t.right() <= d.right() && t.bottom() <= d.bottom();
-        let whole = covered.len() == 1 && covered[0].w == d.w && covered[0].h == d.h;
+        let whole = covered.len() == 1 && covered[0].x == d.x && covered[0].y == d.y && covered[0].w == d.w && covered[0].h == d.h;
         let smalls = d.w == 2 && d.h == 2 && covered.len() == 4 && covered.iter().all(|t| t.small() && inside(t));
         if !whole && !smalls {
             return None;
@@ -200,10 +200,9 @@ impl Group {
                     return None;
                 }
                 let y_step = if small { 1 } else { 2 };
-                let offs = if small { 2 } else { 1 };
                 for strip in after.0.max(0)..after.0.max(0) + 1024 {
                     for y in (0..=(self.rows - h)).step_by(y_step) {
-                        for off in 0..offs {
+                        for off in 0..2 {
                             let key = (strip, y, off);
                             if key <= after {
                                 continue;
@@ -222,10 +221,9 @@ impl Group {
                     return None;
                 }
                 let offs = if small { 2 } else { 1 };
-                let x_step = if small { 1 } else { 2 };
                 for band in after.0.max(0)..after.0.max(0) + 1024 {
                     for off in 0..offs {
-                        for x in (0..=(self.cols - w)).step_by(x_step) {
+                        for x in 0..=(self.cols - w) {
                             let key = (band, off, x);
                             if key <= after {
                                 continue;
@@ -243,10 +241,10 @@ impl Group {
     }
 }
 
-/// Collapses empty 2-wide column strips (8.1) or 2-tall row bands (10); partial strips and geometry gaps stay intact.
+/// Collapses empty 1-wide columns (8.1) or empty 2-tall row bands (10); occupied tracks stay intact.
 pub(crate) fn compact(flow: Flow, tiles: &[Tile]) -> Vec<Tile> {
     let band = |t: &Tile| match flow {
-        Flow::Horizontal => (t.x.div_euclid(2), (t.x + t.w - 1).div_euclid(2)),
+        Flow::Horizontal => (t.x, t.x + t.w - 1),
         Flow::Vertical => (t.y.div_euclid(2), (t.y + t.h - 1).div_euclid(2)),
     };
     let mut used: Vec<i32> = tiles.iter().flat_map(|t| {
@@ -263,7 +261,7 @@ pub(crate) fn compact(flow: Flow, tiles: &[Tile]) -> Vec<Tile> {
         }
         let mut t = *t;
         match flow {
-            Flow::Horizontal => t.x -= (a - rank) * 2,
+            Flow::Horizontal => t.x -= a - rank,
             Flow::Vertical => t.y -= (a - rank) * 2,
         }
         t
@@ -272,7 +270,7 @@ pub(crate) fn compact(flow: Flow, tiles: &[Tile]) -> Vec<Tile> {
     out
 }
 
-/// Zero overlap, even alignment for every non-Small tile, and inside the group's fixed bound.
+/// Zero overlap, even row alignment for every non-Small tile, and inside the group's fixed bound.
 pub(crate) fn valid(flow: Flow, rows: i32, cols: i32, tiles: &[Tile]) -> bool {
     let (rows, cols) = match flow {
         Flow::Horizontal => (rows.max(2) & !1, cols.max(0)),
@@ -282,7 +280,7 @@ pub(crate) fn valid(flow: Flow, rows: i32, cols: i32, tiles: &[Tile]) -> bool {
         if t.w <= 0 || t.h <= 0 || t.x < 0 || t.y < 0 {
             return false;
         }
-        if !t.small() && (t.x.rem_euclid(2) != 0 || t.y.rem_euclid(2) != 0) {
+        if !t.small() && t.y.rem_euclid(2) != 0 {
             return false;
         }
         match flow {
@@ -409,8 +407,9 @@ mod tests {
         let tiles = vec![t(0, 0, 0, 2, 2), t(1, 4, 0, 2, 2), t(2, 6, 0, 2, 2)];
         let c = compact(Flow::Horizontal, &tiles);
         assert_eq!(c, vec![t(0, 0, 0, 2, 2), t(1, 2, 0, 2, 2), t(2, 4, 0, 2, 2)]);
+        // Tight 1-column compaction packs a Medium directly beside a single Small tile (closing the empty column 3).
         let partial = vec![t(0, 0, 0, 2, 2), t(1, 2, 0, 1, 1), t(2, 4, 0, 2, 2)];
-        assert_eq!(compact(Flow::Horizontal, &partial), partial, "a partially filled strip is not collapsed");
+        assert_eq!(compact(Flow::Horizontal, &partial), vec![t(0, 0, 0, 2, 2), t(1, 2, 0, 1, 1), t(2, 3, 0, 2, 2)]);
         let v = compact(Flow::Vertical, &[t(0, 0, 0, 2, 2), t(1, 0, 4, 2, 2)]);
         assert_eq!(v, vec![t(0, 0, 0, 2, 2), t(1, 0, 2, 2, 2)]);
         let vp = compact(Flow::Vertical, &[t(0, 0, 0, 2, 2), t(1, 0, 2, 1, 1), t(2, 0, 4, 2, 2)]);
@@ -427,12 +426,12 @@ mod tests {
         let out = g.solve(1, 4, 4, 1, rows - 1).unwrap();
         check(Flow::Horizontal, rows, 0, &out, &expected);
         let at = |id: usize| out.iter().find(|t| t.id == id).copied().unwrap();
-        assert_eq!((at(1).x, at(1).y), (2, 4), "growing at (1, max_rows-1) snaps to even and clamps inside max_rows");
+        assert_eq!((at(1).x, at(1).y), (1, 4), "growing at (1, max_rows-1) keeps column 1 and clamps row inside max_rows");
         assert_ne!((at(0).x, at(0).y), (2, 4), "the colliding neighbour is pushed");
         assert_eq!((at(2).x, at(2).y), (0, 0), "a non-colliding tile stays put");
-        // Horizontal snap clamps an odd row inside the bound; Medium targets always land on even cells.
-        assert_eq!(g.snap(3, 5, 2, 2), Some((4, 6)));
-        assert_eq!(g.snap(1, 7, 2, 2), Some((2, 6)));
+        // Horizontal snap clamps an odd row inside the bound while preserving any column >= 0.
+        assert_eq!(g.snap(3, 5, 2, 2), Some((3, 6)));
+        assert_eq!(g.snap(1, 7, 2, 2), Some((1, 6)));
     }
 
     #[test]

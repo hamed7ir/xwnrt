@@ -50,6 +50,7 @@ struct Entry {
     icon: HICON,
     thumb: Option<(isize, SIZE)>,
     thumb_visible: bool,
+    last_props: Option<(RECT, RECT, u8)>,
 }
 
 struct Browser {
@@ -158,7 +159,15 @@ unsafe fn entries(manager: Option<&IVirtualDesktopManager>, current: Option<GUID
     let mut labels = HashMap::new();
     windows().into_iter().filter_map(|window| {
         let desk = manager.and_then(|manager| desktop_of(manager, window));
-        if (desk.is_none() || desk == current) && !listable(window) { return None; }
+        if desk.is_none() || desk == current {
+            if !listable(window) { return None; }
+        } else {
+            // On other virtual desktops, Windows cloaks windows with DWM_CLOAKED_SHELL (2).
+            // Still exclude suspended/hidden UWP apps (DWM_CLOAKED_APP = 1 | DWM_CLOAKED_INHERITED = 4).
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(window, DWMWA_CLOAKED as u32, (&mut cloaked as *mut u32).cast(), size_of::<u32>() as u32);
+            if (cloaked & !2) != 0 { return None; }
+        }
         let mut pid = 0;
         GetWindowThreadProcessId(window, &mut pid);
         let exe = labels.entry(pid).or_insert_with(|| winrust_common::proc::exe_name(pid).unwrap_or_default());
@@ -174,7 +183,7 @@ unsafe fn entries(manager: Option<&IVirtualDesktopManager>, current: Option<GUID
             (exe.to_lowercase(), exe.trim_end_matches(".exe").to_string())
         };
         let icon = GetClassLongPtrW(window, GCLP_HICON) as HICON;
-        Some(Entry { window, pid, desk, app, label, title, icon, thumb: None, thumb_visible: false })
+        Some(Entry { window, pid, desk, app, label, title, icon, thumb: None, thumb_visible: false, last_props: None })
     }).collect()
 }
 
@@ -186,6 +195,8 @@ pub(super) unsafe fn reset(window: HWND) {
     HOLD_TARGET.set(None);
     LAST_MENU_AT.set(None);
     SCROLL_WHEEL_POS.set(None);
+    SCROLL_WHEEL_FRAC.set(0.0);
+    DRAG_VEL.set(None);
     if let Some(state) = BROWSER.take() {
         for entry in state.entries {
             if let Some((thumb, _)) = entry.thumb.filter(|(thumb, _)| *thumb != 0) {
@@ -437,6 +448,7 @@ pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
                     DwmUnregisterThumbnail(thumb);
                 }
                 entry.thumb_visible = false;
+                entry.last_props = None;
                 continue;
             };
             if register && entry.thumb.is_none() && rect.bottom > top && rect.top < state.height {
@@ -451,17 +463,29 @@ pub(super) unsafe fn place(window: HWND, fade: u8, register: bool) {
                         dwFlags: DWM_TNP_VISIBLE, fVisible: 0, ..std::mem::zeroed()
                     });
                     entry.thumb_visible = false;
+                    entry.last_props = None;
                 }
             } else {
                 let height = i64::from(dest.bottom - dest.top);
                 let source_y = |y| (i64::from(y - dest.top) * i64::from(size.cy) / height) as i32;
                 let bottom = source_y(clipped.bottom);
                 let source = rc(0, source_y(clipped.top).min(bottom.saturating_sub(1)), size.cx, bottom.max(1));
-                DwmUpdateThumbnailProperties(thumb, &DWM_THUMBNAIL_PROPERTIES {
-                    dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY,
-                    rcDestination: clipped, rcSource: source, opacity: fade, fVisible: 1, ..std::mem::zeroed()
+                let next_props = (clipped, source, fade);
+                let same = entry.thumb_visible && entry.last_props.is_some_and(|(pc, ps, pf)| {
+                    pc.left == next_props.0.left && pc.top == next_props.0.top
+                        && pc.right == next_props.0.right && pc.bottom == next_props.0.bottom
+                        && ps.left == next_props.1.left && ps.top == next_props.1.top
+                        && ps.right == next_props.1.right && ps.bottom == next_props.1.bottom
+                        && pf == next_props.2
                 });
-                entry.thumb_visible = true;
+                if !same {
+                    DwmUpdateThumbnailProperties(thumb, &DWM_THUMBNAIL_PROPERTIES {
+                        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY,
+                        rcDestination: clipped, rcSource: source, opacity: fade, fVisible: 1, ..std::mem::zeroed()
+                    });
+                    entry.thumb_visible = true;
+                    entry.last_props = Some(next_props);
+                }
             }
         }
     }));
@@ -501,7 +525,7 @@ pub(super) unsafe fn paint(dc: HDC) {
         let saved = SaveDC(dc);
         if saved != 0 {
             IntersectClipRect(dc, 0, top, state.width, state.height);
-            if state.cards.is_empty() {
+            if state.loaded && state.cards.is_empty() {
                 draw::text(dc, "No open windows", rc(sc(11), top, state.width - sc(11), top + sc(40)), colors.dim, font, DT_CENTER);
             }
             for &(index, y) in &state.headings {
@@ -532,7 +556,7 @@ pub(super) unsafe fn paint(dc: HDC) {
                 let cr = card_close_rect(rect);
                 draw::text(dc, &entry.label, rc(rect.left + sc(8), rect.top, cr.left - sc(4), rect.top + sc(CARD_BAND)),
                     colors.dim, font, DT_LEFT | DT_END_ELLIPSIS);
-                draw::round(dc, cr, if state.active == Some(index) { colors.active } else { colors.bg }, sc(4));
+                draw::round(dc, cr, if state.active == Some(index) { colors.bg } else { colors.hover }, sc(4));
                 draw::text(dc, "×", cr, colors.text, font, DT_CENTER);
                 draw::fill(dc, rc(rect.left + sc(6), rect.top + sc(CARD_BAND), rect.right - sc(6), rect.top + sc(CARD_BAND) + 1), colors.line);
                 let mut title_right = rect.right - sc(4);
@@ -915,7 +939,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             if view.is_some_and(|view| view != View::Add) { selection(window, view, false); }
         }
         WM_MOUSEMOVE => {
-            let (hover_changed, dragging) = BROWSER.with_borrow_mut(|state| {
+            let (hover_changed, drag_changed) = BROWSER.with_borrow_mut(|state| {
                 let state = state.as_mut().unwrap();
                 if let Some((origin, start, moved)) = state.press {
                     if moved || (y - origin).abs() >= sc(12) {
@@ -923,10 +947,24 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                         HOLD_TARGET.set(None);
                         state.press = Some((origin, start, true));
                         SCROLL_WHEEL_POS.set(None);
+                        let now = std::time::Instant::now();
+                        match DRAG_VEL.get() {
+                            Some((ly, lt, lv)) => {
+                                let dt = lt.elapsed().as_secs_f32();
+                                if dt >= 0.25 {
+                                    DRAG_VEL.set(Some((y, now, 0.0)));
+                                } else if dt >= 0.002 {
+                                    let inst = (ly - y) as f32 / dt; // px/s in scroll direction
+                                    DRAG_VEL.set(Some((y, now, lv * 0.45 + inst * 0.55)));
+                                }
+                            }
+                            None => DRAG_VEL.set(Some((y, now, 0.0))),
+                        }
+                        let prev = state.scroll;
                         state.scroll = start + origin - y;
                         state.scroll_target = state.scroll;
                         state.clamp();
-                        return (false, true);
+                        return (false, state.scroll != prev);
                     }
                 }
                 let hover = state.tiles().into_iter().find(|(_, rect)| draw::inside(rect, x, y)).map(|(view, _)| view);
@@ -944,7 +982,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                     SetTimer(window, PREVIEW, 180, None);
                 }
             }
-            if dragging { schedule_scroll(window); } else if hover_changed { InvalidateRect(window, null(), 0); }
+            if drag_changed { refresh(window); } else if hover_changed { InvalidateRect(window, null(), 0); }
             // Finger jitter while holding still: cancel only outside a generous box, not on tiny drift.
             if let Some((_, hx, hy)) = HOLD_TARGET.get() {
                 if (x - hx).abs() > sc(16) || (y - hy).abs() > sc(16) {
@@ -956,10 +994,22 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         }
         0x02A3 => {
             KillTimer(window, PREVIEW);
-            BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.hover = None; state.active = None; });
-            selection(window, None, false);
+            let had_preview = BROWSER.with_borrow_mut(|state| {
+                if let Some(state) = state {
+                    state.hover = None;
+                    state.active = None;
+                    return state.preview.is_some();
+                }
+                false
+            });
+            if had_preview {
+                selection(window, None, false);
+            } else {
+                InvalidateRect(window, null(), 0);
+            }
         }
         WM_LBUTTONDOWN => {
+            DRAG_VEL.set(None);
             BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = Some((y, state.scroll, false)); });
             SetCapture(window);
             KillTimer(window, PREVIEW); // a press-and-hold is not a hover preview
@@ -981,6 +1031,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
         WM_CAPTURECHANGED => {
             KillTimer(window, HOLD_MENU);
             HOLD_TARGET.set(None);
+            DRAG_VEL.set(None);
             BROWSER.with_borrow_mut(|state| if let Some(state) = state { state.press = None; });
         }
         WM_CONTEXTMENU => {
@@ -1031,6 +1082,27 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
             });
             if message == WM_LBUTTONUP {
                 ReleaseCapture();
+                if pressed.is_some_and(|(_, _, moved)| moved) {
+                    if let Some((_, lt, vel)) = DRAG_VEL.take() {
+                        if lt.elapsed().as_millis() < 120 && vel.abs() > 140.0 {
+                            let start_fling = BROWSER.with_borrow_mut(|state| {
+                                let Some(state) = state.as_mut() else { return false; };
+                                let max = (state.end - state.height).max(0) as f32;
+                                let dest = (state.scroll as f32 + vel * 0.28).clamp(0.0, max);
+                                state.scroll_target = dest.round() as i32;
+                                state.clamp();
+                                if state.scroll_target != state.scroll {
+                                    SCROLL_WHEEL_POS.set(Some((state.scroll as f32, std::time::Instant::now())));
+                                    return true;
+                                }
+                                false
+                            });
+                            if start_fling { schedule_scroll(window); }
+                        }
+                    }
+                    return Some(0);
+                }
+                DRAG_VEL.set(None);
                 if !pressed.is_some_and(|(_, _, moved)| !moved) { return Some(0); }
             }
             match tile {
@@ -1061,8 +1133,8 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
                 let mut frac = SCROLL_WHEEL_FRAC.get();
                 let step = winrust_common::scroll::wheel_scroll_px(&mut frac, delta, sc(144) as f32);
                 SCROLL_WHEEL_FRAC.set(frac);
-                let pos = SCROLL_WHEEL_POS.get().map(|(p, _)| p).unwrap_or(state.scroll as f32);
-                SCROLL_WHEEL_POS.set(Some((pos, std::time::Instant::now())));
+                let (pos, ts) = SCROLL_WHEEL_POS.get().unwrap_or_else(|| (state.scroll as f32, std::time::Instant::now()));
+                SCROLL_WHEEL_POS.set(Some((pos, ts)));
                 state.scroll_target = state.scroll_target.saturating_add(step);
                 state.clamp();
             });
@@ -1117,6 +1189,7 @@ pub(super) unsafe fn message(window: HWND, message: u32, wp: WPARAM, x: i32, y: 
 thread_local! {
     static SCROLL_WHEEL_FRAC: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
     static SCROLL_WHEEL_POS: std::cell::Cell<Option<(f32, std::time::Instant)>> = const { std::cell::Cell::new(None) };
+    static DRAG_VEL: std::cell::Cell<Option<(i32, std::time::Instant, f32)>> = const { std::cell::Cell::new(None) };
 }
 
 unsafe fn scroll_interval_ms(window: HWND) -> u32 {
@@ -1229,7 +1302,7 @@ pub(super) fn sample_mode(width: i32, height: i32, selected_desk: Option<usize>,
         (4, "WinRust Settings", "Appearance"),
     ].into_iter().filter(|(desktop, _, _)| *desktop <= desktop_count).map(|(desktop, app, title)| Entry {
         window: null_mut(), pid: 0, desk: Some(ids[desktop - 1]), app: app.into(),
-        label: app.into(), title: title.into(), icon: null_mut(), thumb: None, thumb_visible: false,
+        label: app.into(), title: title.into(), icon: null_mut(), thumb: None, thumb_visible: false, last_props: None,
     }).collect();
     let selected = selected_desk.map(View::Desk).unwrap_or(View::All);
     let mut state = Browser { current: Some(ids[0]), ids, entries, selected, hover: None,

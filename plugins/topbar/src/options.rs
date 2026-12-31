@@ -12,15 +12,15 @@ pub(super) fn appdata_file(name: &str) -> PathBuf {
     PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(name)
 }
 
-fn read_opt_file(name: &str) -> Option<u32> {
-    std::fs::read_to_string(appdata_file(name)).ok().and_then(|s| s.trim().parse().ok())
+pub(super) fn read_opt_file(name: &str) -> Option<u32> {
+    winrust_common::bar_options::read(&appdata_file(""), name)
 }
 
 const ISLAND_REST_LINE: u32 = 0;
 const ISLAND_REST_PILL: u32 = 2;
 
 /// Maps legacy Dynamic Island files onto `Opt::IslandRest` when `topbar-island-rest.txt` is absent.
-/// `set_opt` deletes files when set to 0, so on real upgrades legacy flags are absent or non-zero:
+/// Legacy island flags are absent or non-zero:
 /// `IslandSlim` (1) folded the island into a thin line at rest, while `IslandKeepOpen` (1) without
 /// `IslandSlim` kept it visible instead of folding to a line.
 fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u32>) -> u32 {
@@ -37,11 +37,7 @@ fn resolve_island_rest(rest: Option<u32>, slim: Option<u32>, keep_open: Option<u
 }
 
 pub(super) fn opt_default(opt: Opt) -> u32 {
-    match opt {
-        Opt::TileNames | Opt::StartLiveTiles | Opt::Keyboard | Opt::BackButton | Opt::StartFirst => 1,
-        Opt::StartGpu => (cfg!(target_arch = "arm") || winrust_common::glass::build() >= 22000) as u32,
-        _ => 0,
-    }
+    winrust_common::bar_options::default_value(OPTS[opt as usize].1)
 }
 
 pub(super) fn opt_vals() -> &'static [std::sync::atomic::AtomicU32; OPTS.len()] {
@@ -181,6 +177,12 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
         crate::start_prefs::set_grid(v != 0);
         return;
     }
+    let file = OPTS[o as usize].1;
+    let dir = appdata_file("");
+    if let Err(e) = winrust_common::bar_options::write(&dir, file, v) {
+        winrust_common::trace::log("settings", &format!("failed to save {file}: {e}"));
+        return;
+    }
     opt_vals()[o as usize].store(v, Relaxed);
     if matches!(o, Opt::Attention) {
         let bar = BAR.load(Relaxed) as HWND;
@@ -190,8 +192,6 @@ pub(crate) fn set_opt(o: Opt, v: u32) {
         let bar = BAR.load(Relaxed) as HWND;
         if !bar.is_null() { unsafe { PostMessageW(bar, DIM_CHANGED, 0, 0); } }
     }
-    let f = appdata_file(OPTS[o as usize].1);
-    let _ = if v == 0 { winrust_common::user_fs::remove_file(f) } else { winrust_common::user_fs::write(f, v.to_string()) };
     sync_glass_opt(o, v);
     if matches!(o, Opt::NoDeviceBattery) { devbat::on_opt_change(v != 0); }
     if matches!(o, Opt::StartProgram) { start_program::forget(); }

@@ -119,7 +119,7 @@ static QUEUED_ICONS: std::sync::LazyLock<std::sync::Mutex<std::collections::Hash
     std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
 static ICON_WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 static ICON_WORKER: std::sync::LazyLock<Option<std::sync::mpsc::SyncSender<IconKey>>> = std::sync::LazyLock::new(|| {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<IconKey>(96);
+    let (tx, rx) = std::sync::mpsc::sync_channel::<IconKey>(256);
     std::thread::Builder::new().name("start-icons".into()).spawn(move || {
         use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
         let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
@@ -276,8 +276,9 @@ pub(super) fn input_trace(event: &str) {
     append_start_log("start-input.log", &format!("{} {:?} {event}", unsafe { now_ms() }, MODEL.get()));
 }
 
-/// Low-volume open timing milestones (a handful of lines per Start open, never per input event).
+/// Low-volume open timing milestones (gated by start-input-trace.flag so warm opens do zero disk I/O).
 pub(super) fn open_trace(event: &str) {
+    if !input_trace_enabled() { return; }
     append_start_log("start-input.log", &format!("{} {:?} {event}", unsafe { now_ms() }, MODEL.get()));
 }
 
@@ -719,17 +720,29 @@ fn alphabet_dimensions(count: i32, width: i32, height: i32, target: i32) -> (i32
     (cols, (width / cols).min(sc(64)), (height / rows).min(sc(56)))
 }
 
-pub(super) unsafe fn paint_alphabet(
-    dc: HDC, cx: &Ctx, f: &Fonts, area: RECT, available: impl IntoIterator<Item = char>,
-    hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>,
-) -> usize {
+pub(super) struct AlphabetLayout {
+    pub(super) cols: usize,
+    pub(super) panel: RECT,
+    pub(super) zoom_scale: f32,
+    pub(super) cells: Vec<(RECT, char, bool, Act)>,
+    pub(super) hover_rect: Option<RECT>,
+    pub(super) focus_rect: Option<RECT>,
+    pub(super) avail_mask: u64,
+}
+
+pub(super) fn alphabet_layout(
+    cx: &Ctx,
+    area: RECT,
+    available: impl IntoIterator<Item = char>,
+    hits: &mut Vec<(RECT, Act)>,
+    focus: &mut Vec<Act>,
+) -> AlphabetLayout {
     let letters = alphabet_letters(available);
     let pad = sc(8);
-    // Metrology ZoomJumpGrid: 200 ms ease-out scale 1.08 -> 1.0 when opening the semantic zoom grid.
     let zoom_scale = if i18n::style::reduce_motion() {
         1.0f32
     } else {
-        let elapsed = ALPHABET.with_borrow(|s| s.as_ref().map_or(200, |a| now_ms().saturating_sub(a.opened_ms)));
+        let elapsed = ALPHABET.with_borrow(|s| s.as_ref().map_or(200, |a| unsafe { now_ms() }.saturating_sub(a.opened_ms)));
         if elapsed < 200 {
             BUSY.set(true);
             let t = elapsed as f32 / 200.0;
@@ -739,39 +752,87 @@ pub(super) unsafe fn paint_alphabet(
             1.0
         }
     };
-    let (cols, base_cw, base_ch) = alphabet_dimensions(letters.len() as i32,
-        (area.right - area.left - 2 * pad).max(1), (area.bottom - area.top - 2 * pad).max(1), sc(42));
-    let cell_w = ((base_cw as f32 * zoom_scale).round() as i32).max(1);
-    let cell_h = ((base_ch as f32 * zoom_scale).round() as i32).max(1);
+    let (cols, cell_w, cell_h) = alphabet_dimensions(
+        letters.len() as i32,
+        (area.right - area.left - 2 * pad).max(1),
+        (area.bottom - area.top - 2 * pad).max(1),
+        sc(42),
+    );
     let rows = (letters.len() as i32 + cols - 1) / cols;
     let left = (area.left + area.right - cols * cell_w) / 2;
     let top = (area.top + area.bottom - rows * cell_h) / 2;
     let panel = RECT { left: left - pad, top: top - pad, right: left + cols * cell_w + pad, bottom: top + rows * cell_h + pad };
-    fill(dc, panel, pal().bg, 0);
     hits.clear();
     focus.clear();
     AREAS_NOW.with_borrow_mut(|areas| areas.clear()); // winrust-rt: the modal grid takes input, not the list below it
     hits.push((RECT { left: 0, top: 0, right: cx.w, bottom: cx.h }, Act::Model(A_GRID_OFF)));
-    let face = mix(pal().bg, pal().text, 0.08);
+    let mut cells = Vec::with_capacity(letters.len());
+    let mut hover_rect = None;
+    let mut focus_rect = None;
+    let mut avail_mask = 0u64;
     for (index, &(letter, enabled)) in letters.iter().enumerate() {
+        if enabled && index < 64 {
+            avail_mask |= 1u64 << index;
+        }
         let x = left + index as i32 % cols * cell_w;
         let y = top + index as i32 / cols * cell_h;
         let rect = RECT { left: x + 1, top: y + 1, right: x + cell_w - 1, bottom: y + cell_h - 1 };
         let action = if enabled { Act::Model(A_LETTER + index as u16) } else { Act::Nop };
         if enabled {
-            fill(dc, rect, face, 0);
-            hover(dc, cx, action, rect, face, 0);
-            focus_ring(dc, cx, focus.len(), rect, 0);
+            if cx.over == Some(action) {
+                hover_rect = Some(rect);
+            }
+            if cx.focus == focus.len() && focus_shown() {
+                focus_rect = Some(rect);
+            }
             focus.push(action);
         }
         hits.push((rect, action));
-        SelectObject(dc, f.head);
-        text(dc, &letter.to_string(), rect, if enabled { pal().text } else { mix(pal().bg, pal().text, 0.34) }, DT_CENTER);
+        cells.push((rect, letter, enabled, action));
     }
     ALPHABET.with_borrow_mut(|state| {
         if let Some(state) = state { state.letters = letters; }
     });
-    cols as usize
+    AlphabetLayout { cols: cols as usize, panel, zoom_scale, cells, hover_rect, focus_rect, avail_mask }
+}
+
+/// Paints the static alphabet jump panel into a local `(0, 0, w, h)` surface (hover/focus/zoom are drawn on GPU).
+pub(super) unsafe fn paint_alphabet_static(dc: HDC, f: &Fonts, lay: &AlphabetLayout) {
+    let ox = lay.panel.left;
+    let oy = lay.panel.top;
+    let local_panel = RECT { left: 0, top: 0, right: lay.panel.right - ox, bottom: lay.panel.bottom - oy };
+    fill(dc, local_panel, pal().bg, 0);
+    let face = mix(pal().bg, pal().text, 0.08);
+    let dim_txt = mix(pal().bg, pal().text, 0.34);
+    SelectObject(dc, f.head);
+    for &(rect, letter, enabled, _) in &lay.cells {
+        let lr = RECT { left: rect.left - ox, top: rect.top - oy, right: rect.right - ox, bottom: rect.bottom - oy };
+        if enabled {
+            fill(dc, lr, face, 0);
+        }
+        text(dc, &letter.to_string(), lr, if enabled { pal().text } else { dim_txt }, DT_CENTER);
+    }
+}
+
+pub(super) unsafe fn paint_alphabet(
+    dc: HDC, cx: &Ctx, f: &Fonts, area: RECT, available: impl IntoIterator<Item = char>,
+    hits: &mut Vec<(RECT, Act)>, focus: &mut Vec<Act>,
+) -> usize {
+    let lay = alphabet_layout(cx, area, available, hits, focus);
+    fill(dc, lay.panel, pal().bg, 0);
+    let face = mix(pal().bg, pal().text, 0.08);
+    let dim_txt = mix(pal().bg, pal().text, 0.34);
+    let mut fi = 0usize;
+    for &(rect, letter, enabled, action) in &lay.cells {
+        if enabled {
+            fill(dc, rect, if cx.over == Some(action) { pal().hover } else { face }, 0);
+            focus_ring(dc, cx, fi, rect, 0);
+            fi += 1;
+        }
+        SelectObject(dc, f.head);
+        text(dc, &letter.to_string(), rect, if enabled { pal().text } else { dim_txt }, DT_CENTER);
+    }
+    lay.cols
 }
 
 // ---------------------------------------------------------------- what the models draw with
@@ -1277,10 +1338,86 @@ fn tile_background() -> u32 {
 /// badge; the hover glow and the keyboard mark follow the tile's rounded corners.
 pub(super) fn tile_icon_px(size: TileSize) -> i32 {
     sc(match size {
-        TileSize::Small => 24,
-        TileSize::Medium | TileSize::Wide => 32,
-        TileSize::Large => 48,
+        TileSize::Small => 34,
+        TileSize::Medium | TileSize::Wide => 48,
+        TileSize::Large => 64,
     })
+}
+
+/// Dominant saturated color extracted from an app's icon (0x00BBGGRR), cached per path, for optional
+/// "Tile color from app icon" mode (classic Windows 8.1 look). Zero per-frame cost once cached.
+unsafe fn icon_accent_color(path: &[u16], size: TileSize) -> Option<u32> {
+    thread_local! {
+        static CACHE: RefCell<HashMap<Vec<u16>, Option<u32>>> = RefCell::new(HashMap::new());
+    }
+    if let Some(hit) = CACHE.with_borrow(|m| m.get(path).copied()) {
+        return hit;
+    }
+    let ic = icon(path, tile_icon_px(size));
+    if ic.is_null() {
+        return None; // icon not decoded yet — retry once ready
+    }
+    let mut out = None;
+    let scr = GetDC(null_mut());
+    if !scr.is_null() {
+        let mem = CreateCompatibleDC(scr);
+        ReleaseDC(null_mut(), scr);
+        if !mem.is_null() {
+            let mut bi: BITMAPINFO = zeroed();
+            bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bi.bmiHeader.biWidth = 16;
+            bi.bmiHeader.biHeight = -16;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let dib = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if !dib.is_null() && !bits.is_null() {
+                let old = SelectObject(mem, dib as _);
+                let _ = DrawIconEx(mem, 0, 0, ic, 16, 16, 0, null_mut(), DI_NORMAL);
+                GdiFlush();
+                let px = std::slice::from_raw_parts(bits as *const u32, 256);
+                let (mut sr, mut sg, mut sb, mut sw) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+                for &p in px {
+                    let a_raw = (p >> 24) & 0xFF;
+                    let rgb = p & 0x00FF_FFFF;
+                    // Transparent pixel (either alpha==0 & black background, or low-alpha fringe)
+                    if (a_raw == 0 && rgb == 0) || (a_raw > 0 && a_raw < 64) { continue; }
+                    let a_eff = if a_raw == 0 { 255.0 } else { a_raw as f32 };
+                    let (r, g, b) = (((p >> 16) & 0xFF) as f32, ((p >> 8) & 0xFF) as f32, (p & 0xFF) as f32);
+                    let max = r.max(g).max(b);
+                    let min = r.min(g).min(b);
+                    let sat = if max > 1.0 { (max - min) / max } else { 0.0 };
+                    // Skip near-white, near-black, and neutral greys so colorful accents win.
+                    if sat < 0.22 || max < 36.0 || min > 235.0 { continue; }
+                    let w = sat * sat * (a_eff / 255.0);
+                    sr += r * w;
+                    sg += g * w;
+                    sb += b * w;
+                    sw += w;
+                }
+                if sw > 1.0 {
+                    // Rich Metro tile luminance: gently darken overly bright colors so white text reads crisply.
+                    let (mut r, mut g, mut b) = (sr / sw, sg / sw, sb / sw);
+                    let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                    if lum > 145.0 {
+                        let k = 145.0 / lum;
+                        r *= k; g *= k; b *= k;
+                    }
+                    let (ri, gi, bi) = (r.clamp(18.0, 220.0) as u32, g.clamp(18.0, 220.0) as u32, b.clamp(18.0, 220.0) as u32);
+                    out = Some((bi << 16) | (gi << 8) | ri);
+                }
+                SelectObject(mem, old);
+            }
+            if !dib.is_null() { DeleteObject(dib as _); }
+            DeleteDC(mem);
+        }
+    }
+    CACHE.with_borrow_mut(|m| {
+        if m.len() >= 512 { m.clear(); }
+        m.insert(path.to_vec(), out);
+    });
+    out
 }
 
 pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<usize>, rc: RECT, app: &(String, Vec<u16>), size: TileSize) {
@@ -1288,7 +1425,12 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
     let rad = tile_rad();
     let look = super::livetile::lookup(app);
     let live = look.shows(app, size);
-    let (accent, background) = (tile_accent(), tile_background());
+    let (mut accent, background) = (tile_accent(), tile_background());
+    if crate::opt(crate::Opt::StartTileIconColor) != 0 {
+        if let Some(c) = icon_accent_color(&app.1, size) {
+            accent = c;
+        }
+    }
     let base = if tile_glass() {
         // one glass strength for every tile (strong enough for text over a bright wallpaper)
         let alpha = GLASS_TILE_ALPHA;
@@ -1314,14 +1456,18 @@ pub(super) unsafe fn tile(dc: HDC, cx: &Ctx, f: &Fonts, a: Act, focus: Option<us
         // Store (UWP) apps without a live face: crisp native brand logo filling the tile (like original Win10 / 8.1).
         // Until the worker's first decode completes, draw the classic fallback below (one cached async round, then cached).
         let logo_drawn = match look.uwp_aumid() {
-            Some(aumid) if size != TileSize::Small && super::custom::icon_override(&Data::path_of(app)).is_none() => {
+            Some(aumid) if super::custom::icon_override(&Data::path_of(app)).is_none() => {
                 super::uwptile::draw_uwp_logo(dc, aumid, rc, rad)
             }
             _ => false,
         };
         if !logo_drawn {
             let ipx = tile_icon_px(size);
-            let iy = rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8);
+            let iy = if size == TileSize::Small {
+                rc.top + (rc.bottom - rc.top - ipx) / 2
+            } else {
+                rc.top + (rc.bottom - rc.top - ipx) / 2 - sc(8)
+            };
             icon_at(dc, &app.1, (rc.left + rc.right - ipx) / 2, iy, ipx);
         }
         if size != TileSize::Small && crate::opt(crate::Opt::TileNames) != 0 {
@@ -1839,10 +1985,29 @@ pub(super) fn end() {
     // Keep DATA across opens/closes: Data::now() already keys its cache by (APPS_GEN, len, base, PINS_GEN, query).
     PAINTED.set(None);
     let mut sizes = ICON2.lock().unwrap_or_else(|e| e.into_inner());
-    if sizes.values().map(HashMap::len).sum::<usize>() > 300 {
-        for (_, ic) in sizes.drain().flat_map(|(_, icons)| icons) {
-            if ic != 0 {
-                unsafe { DestroyIcon(ic as HICON) };
+    let total: usize = sizes.values().map(HashMap::len).sum();
+    if total > 1024 {
+        // Trim excess icons by dropping non-active sizes first instead of wiping the entire cache on every close.
+        let keep_sizes = [sc(24), sc(26), sc(32), sc(48), sc(64)];
+        let drop_keys: Vec<i32> = sizes.keys().copied().filter(|k| !keep_sizes.contains(k)).collect();
+        for k in drop_keys {
+            if let Some(map) = sizes.remove(&k) {
+                for (_, ic) in map {
+                    if ic != 0 { unsafe { DestroyIcon(ic as HICON) }; }
+                }
+            }
+        }
+        let mut remaining: usize = sizes.values().map(HashMap::len).sum();
+        if remaining > 1024 {
+            for map in sizes.values_mut() {
+                while remaining > 1024 && !map.is_empty() {
+                    if let Some(k) = map.keys().next().cloned() {
+                        if let Some(ic) = map.remove(&k) {
+                            if ic != 0 { unsafe { DestroyIcon(ic as HICON) }; }
+                        }
+                        remaining -= 1;
+                    }
+                }
             }
         }
     }
@@ -4192,6 +4357,13 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             let mut csub = Menu::new();
             csub.item(22, "", t!("Сейчас играет (Now Playing)", "Now Playing", ja: "再生中", pt: "Reproduzindo agora", zh: "正在播放"));
             csub.item(23, "", t!("Галерея изображений (Pictures)", "Pictures gallery", ja: "ピクチャ ギャラリー", pt: "Galeria de imagens", zh: "图片库"));
+            csub.item(240, "", t!("Часы и дата", "Clock & Date", ja: "時計と日付", pt: "Relógio e Data", zh: "时钟与日期"));
+            csub.item(241, "", t!("Календарь", "Calendar", ja: "カレンダー", pt: "Calendário", zh: "日历"));
+            csub.item(242, "", t!("Монитор системы (CPU / RAM)", "System Monitor (CPU / RAM)", ja: "システム モニター", pt: "Monitor do Sistema", zh: "系统监视器"));
+            csub.item(243, "", t!("Батарея и питание", "Battery & Power", ja: "バッテリーと電源", pt: "Bateria e Energia", zh: "电池与电源"));
+            csub.item(244, "", t!("Место на диске (C:)", "Storage Space (C:)", ja: "ストレージ容量 (C:)", pt: "Espaço em Disco (C:)", zh: "存储空间 (C:)"));
+            csub.item(245, "", t!("Заметка / список…", "Quick Note / Checklist...", ja: "クイック メモ...", pt: "Nota Rápida...", zh: "快速笔记..."));
+            csub.item(246, "", t!("Сеть / Wi-Fi", "Network / Wi-Fi", ja: "ネットワーク / Wi-Fi", pt: "Rede / Wi-Fi", zh: "网络 / Wi-Fi"));
             if super::livetile::has_custom_feed(&path) {
                 csub.item(24, "", t!("Сбросить пользовательскую плитку", "Clear custom live tile", ja: "カスタム ライブ タイルを解除", pt: "Limpar bloco dinâmico", zh: "清除自定义动态磁贴"));
             }
@@ -4291,7 +4463,37 @@ pub(super) unsafe fn item_menu(hw: HWND, list: u8, i: usize, x: i32, y: i32) -> 
             false
         }
         Pick::Item(22) if !desktop => {
-            super::livetile::set_custom_feed(&path, Some("nowplaying=1"));
+            super::livetile::set_custom_feed(&path, Some("builtin=nowplaying"));
+            false
+        }
+        Pick::Item(240) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=clock"));
+            false
+        }
+        Pick::Item(241) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=calendar"));
+            false
+        }
+        Pick::Item(242) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=sysmon"));
+            false
+        }
+        Pick::Item(243) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=battery"));
+            false
+        }
+        Pick::Item(244) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=storage"));
+            false
+        }
+        Pick::Item(245) if !desktop => {
+            if let winrust_common::pick::Picked::File(p) = winrust_common::pick::open_file(hw, "Note / Checklist", &[("Text & Markdown", "*.txt;*.md"), ("All files", "*.*")]) {
+                super::livetile::set_custom_feed(&path, Some(&format!("notes={}", p.display())));
+            }
+            false
+        }
+        Pick::Item(246) if !desktop => {
+            super::livetile::set_custom_feed(&path, Some("builtin=network"));
             false
         }
         Pick::Item(23) if !desktop => {

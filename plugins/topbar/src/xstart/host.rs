@@ -321,11 +321,7 @@ unsafe fn free_paint_cache() {
         DeleteObject(bmp as _);
         DeleteDC(dc);
     }
-    for (_, fonts) in FLY_FONTS.take() {
-        for f in fonts {
-            DeleteObject(f);
-        }
-    }
+    // Keep FLY_FONTS across opens (bounded to 4 DPI/style sets) to avoid per-open font churn.
     i18n::glass::canvas_trim();
 }
 
@@ -353,10 +349,10 @@ unsafe fn paint_fonts() -> [HFONT; 9] {
 
 /// winrust-rt: the key of a panel's background layer: the window, its size and corners, where it rests (our blur shows
 /// the wallpaper under that place), the glass and the theme.
-fn bg_key(hw: HWND, cr: RECT, prad: i32) -> u64 {
+fn bg_key(_hw: HWND, cr: RECT, prad: i32) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    (hw as usize, cr.right, cr.bottom, prad, FIN.get()).hash(&mut h);
+    (cr.right, cr.bottom, prad, FIN.get()).hash(&mut h);
     (i18n::glass::effective() as u8, i18n::glass::strength(), i18n::glass::accent_tint(), i18n::glass::panel_alpha(), i18n::glass::live_gen()).hash(&mut h);
     if i18n::glass::effective().own() {
         // our blur: the wallpaper's picture and time, and the glass level (its tint), as the bar's own layer key has them
@@ -1500,7 +1496,13 @@ pub(crate) unsafe fn open_start_window() {
                 start::begin(); // winrust-rt: the chosen model, a fresh state (start.rs)
                 pinned_load(); // the search card (rs-launcher) can add to this list from another process
                 start::open_trace(&format!("open-begin-done ms={:.1}", open_t0.elapsed().as_secs_f64() * 1000.0));
-                std::thread::spawn(move || load_apps(sc(30))); // apps installed since the last open show up; only changes repaint
+                let list_px = match start::model() {
+                    winrust_common::style::StartMenu::Win81 => sc(26),
+                    winrust_common::style::StartMenu::Win10 => sc(32),
+                    winrust_common::style::StartMenu::Win11 => sc(24),
+                    winrust_common::style::StartMenu::Win7 => sc(20),
+                };
+                super::maybe_reload_apps(list_px);
             
         // winrust-rt: the full-screen Start screen takes the monitor's exact size
         let fullscreen_start = k == Kind::Start && start::fullscreen();

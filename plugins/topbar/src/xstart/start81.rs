@@ -75,7 +75,7 @@ const M_AB_NEW_GROUP: u16 = 88; // start picking tiles for a new group
 const M_AB_PICK_DONE: u16 = 89; // finish picking: create the group from chosen tiles
 const M_AB_DROP_NEW: u16 = 90; // approve moving a far-outside dragged tile to a new group
 const M_AB_GRP_CANCEL: u16 = 91; // cancel the group bar / picker
-const M_AB_LIVE0: u16 = 92; // 92..=95: Now Playing, Pictures, On/Off, Clear in the inline custom live tile strip
+const M_AB_LIVE0: u16 = 2000; // 2000..2010: custom live tile presets + On/Off + Clear in the inline strip
 const M_AB_NEW_GROUP_SEL: u16 = 96; // create a new group directly from the currently selected Home tiles
 const M_AB_ICON: u16 = 97; // pick a custom tile icon for the selected tile
 const M_AB_ICON_RESET: u16 = 98; // reset custom tile icon for the selected tile
@@ -144,8 +144,16 @@ pub(super) fn group_bar_for_caption(gi: usize) {
 }
 
 /// Right-click / touch-hold on empty Home background.
+/// Opens the same unified bottom bar (with "New group" + "Customize") instead of a separate bar.
 pub(super) fn group_bar_for_empty() {
-    set_group_bar(GroupBar::Empty);
+    GROUP_BAR.set(None);
+    super::start::cancel_group_pick();
+    SEL_KEYS.with_borrow_mut(|k| k.clear());
+    SEL_APPS.set(false);
+    CUSTOMIZE_MODE.set(true);
+    SIZE_MENU_OPEN.set(false);
+    LIVE_MENU_OPEN.set(false);
+    set_power_open(false);
 }
 
 unsafe fn run_group_bar_cmd(n: u16) {
@@ -1590,7 +1598,7 @@ unsafe fn desktop_tile_body(dc: HDC, f: &Fonts, rc: RECT) {
             if !dst.is_null() { DeleteDC(dst); }
         }
         let rad = tile_rad();
-        let saved_clip = if rad > 0 && !style().square() {
+        let saved_clip = if rad > 0 {
             let s = SaveDC(dc);
             let rg = CreateRoundRectRgn(rc.left, rc.top, rc.right + 1, rc.bottom + 1, rad, rad);
             if !rg.is_null() {
@@ -1766,10 +1774,13 @@ unsafe fn try_gpu_launch_flip(cx: &Ctx, f: &Fonts) -> bool {
     ]);
     let alpha_glass = super::host::alpha_gpu_steady();
     let live_state = super::livetile::gpu_tile_state(&app, size);
+    let logo_ok = super::livetile::lookup(&app).uwp_aumid().is_some_and(|a| super::uwptile::logo_ready(a, tw, th));
     let app_h = gpu_hash_u16(&app.1);
+    let tile_icon_color = crate::opt(crate::Opt::StartTileIconColor) != 0;
     let front_key = hash_words(&[
         91, app_h, size as u64, tw as u64, th as u64, accent() as u64, bgc as u64,
-        tile_glass() as u64, tile_rad() as u64, alpha_glass as u64, live_state,
+        tile_glass() as u64, tile_rad() as u64, alpha_glass as u64, live_state, logo_ok as u64,
+        tile_icon_color as u64,
     ]);
     let back_key = hash_words(&[92, app_h, back_w as u64, back_h as u64, launch_splash_color(&app) as u64]);
 
@@ -3540,9 +3551,16 @@ struct BarInput {
 }
 
 /// Left-side app bar commands for a selection context (right-side `Customize` is separate and always shown).
-/// In `customize` mode the bar has NO left commands (Customize-only state).
+/// In Home `customize` mode with no selection, offers `New group` in the same unified bottom bar.
 fn bar_commands(input: &BarInput, customize: bool) -> Vec<BarCmd> {
-    if customize || input.count == 0 {
+    if customize {
+        return if !input.apps_view && input.count == 0 {
+            vec![BarCmd::NewGroup]
+        } else {
+            Vec::new()
+        };
+    }
+    if input.count == 0 {
         return Vec::new();
     }
     let mut v = Vec::with_capacity(6);
@@ -3714,6 +3732,7 @@ pub(super) fn select_context(a: Act) {
         SIZE_MENU_OPEN.set(false);
         LIVE_MENU_OPEN.set(false);
     } else {
+        CUSTOMIZE_MODE.set(false);
         SEL_KEYS.with_borrow_mut(|k| {
             sel_toggle(k, &key);
         });
@@ -3754,13 +3773,18 @@ unsafe fn run_bar_cmd(cmd: BarCmd) -> bool {
             SIZE_MENU_OPEN.set(!SIZE_MENU_OPEN.get());
         }
         BarCmd::NewGroup => {
-            let apps = Data::now().apps.clone();
             let keys = SEL_KEYS.with_borrow(|k| k.clone());
-            let paths: Vec<String> = keys.into_iter().map(|k| {
-                if k == DESKTOP_PIN_PATH { k } else { canonical_key_path(&apps, &k) }
-            }).collect();
-            let _ = super::start::move_pins_to_new_group(&paths);
-            clear_selection();
+            if keys.is_empty() {
+                super::start::begin_group_pick();
+                set_group_bar(GroupBar::PickNewGroup);
+            } else {
+                let apps = Data::now().apps.clone();
+                let paths: Vec<String> = keys.into_iter().map(|k| {
+                    if k == DESKTOP_PIN_PATH { k } else { canonical_key_path(&apps, &k) }
+                }).collect();
+                let _ = super::start::move_pins_to_new_group(&paths);
+                clear_selection();
+            }
         }
         BarCmd::CustomIcon => {
             let apps = Data::now().apps.clone();
@@ -3891,6 +3915,7 @@ fn toggle_customize_mode() {
         return;
     }
     SEL_KEYS.with_borrow_mut(|k| k.clear());
+    SEL_APPS.set(false);
     CUSTOMIZE_MODE.set(true);
     SIZE_MENU_OPEN.set(false);
     LIVE_MENU_OPEN.set(false);
@@ -3925,7 +3950,7 @@ pub(super) unsafe fn tap_intercept(a: Act, _rc: RECT) -> bool {
     match a {
         Act::Model(n) => {
             // App bar codes and group-name boxes run through start81::act / model_act (which return false = stay open).
-            if n == M_AB_BG || n == M_AB_CUSTOMIZE || is_group_bar_code(n) || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || (M_AB_LIVE0..M_AB_LIVE0 + 4).contains(&n) || n >= M_GROUP {
+            if n == M_AB_BG || n == M_AB_CUSTOMIZE || is_group_bar_code(n) || code_to_bar_cmd(n).is_some() || (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) || (M_AB_LIVE0..M_AB_LIVE0 + 10).contains(&n) || n >= M_GROUP {
                 return false;
             }
             if appbar_open() {
@@ -4507,7 +4532,7 @@ fn place_group(d: &Data, items: &[(u8, usize, TileSize)], group: usize, rows: i3
         let saved = if item.0 == LIST_DESKTOP { tile_position(DESKTOP_PIN_PATH).or_else(|| tile_position("desktop")) } else { tile_position(&Data::path_of(app)) };
         let Some((saved_group, col, row)) = saved else { continue };
         let (w, h) = item.2.cells();
-        let aligned = item.2 == TileSize::Small || (col.rem_euclid(2) == 0 && row.rem_euclid(2) == 0);
+        let aligned = item.2 == TileSize::Small || row.rem_euclid(2) == 0;
         if saved_group == group && aligned && col >= 0 && col <= 1024 && row >= 0 && row + h <= rows && free(&occupied, col, row, w, h) {
             out[k] = (col, row);
             occupy(&mut occupied, col, row, w, h);
@@ -5047,7 +5072,9 @@ unsafe fn paint_group_bar_overlay(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, v: &
 
     for (i, (code, label)) in items.iter().enumerate() {
         let c = g.circles[i];
-        lit(dc, cx, Act::Model(*code), HK + 1200 + i as i32, c, c.right - c.left);
+        if cx.over == Some(Act::Model(*code)) {
+            fill_a(dc, c, WHITE, 52, c.right - c.left);
+        }
         let sym = match *code {
             M_AB_GRP_ONLY => "-",
             M_AB_GRP_TILES | M_AB_GRP_CANCEL => "×",
@@ -5143,26 +5170,44 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
         }
     }
 
-    // 2b) Inline Custom Live Tile strip above the bar (Now Playing, Pictures, On/Off, Clear).
+    // 2b) Inline Custom Live Tile strip above the bar (2 rows x 5 cols).
     if LIVE_MENU_OPEN.get() {
         let l = |x: i32| rl(x, scale);
         let live_pos = cmds.iter().position(|c| *c == BarCmd::CustomLive).unwrap_or(0);
-        let left = g.cells.get(live_pos).map(|c| c.left).unwrap_or(l(28)).min((w - l(4 * 104) - l(12)).max(l(12)));
+        let cols = 5i32;
+        let rows = 2i32;
         let cw = l(104);
-        let strip = RECT { left, top: g.bar.top - l(62), right: left + 4 * cw, bottom: g.bar.top - l(4) };
+        let ch = l(46);
+        let left = g.cells.get(live_pos).map(|c| c.left).unwrap_or(l(28)).min((w - cols * cw - l(12)).max(l(12)));
+        let strip = RECT { left, top: g.bar.top - rows * ch - l(4), right: left + cols * cw, bottom: g.bar.top - l(4) };
         fill_a(dc, strip, acc, if blur { 240 } else { 255 }, 0);
         stroke_a(dc, strip, WHITE, 110, 0, 1.0);
         v.push((strip, Act::Model(M_AB_BG)));
         let labels = [
             t8!("Сейчас играет", "Now Playing"),
             t8!("Галерея", "Pictures"),
+            t8!("Часы", "Clock"),
+            t8!("Календарь", "Calendar"),
+            t8!("CPU / RAM", "Sys Monitor"),
+            t8!("Батарея", "Battery"),
+            t8!("Диск C:", "Storage"),
+            t8!("Сеть", "Network"),
             t8!("Вкл / Выкл", "On / Off"),
             t8!("Сбросить", "Clear"),
         ];
         for (i, lbl) in labels.iter().enumerate() {
-            let cell = RECT { left: strip.left + i as i32 * cw, top: strip.top, right: strip.left + (i as i32 + 1) * cw, bottom: strip.bottom };
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
+            let cell = RECT {
+                left: strip.left + col * cw,
+                top: strip.top + row * ch,
+                right: strip.left + (col + 1) * cw,
+                bottom: strip.top + (row + 1) * ch,
+            };
             let act = Act::Model(M_AB_LIVE0 + i as u16);
-            lit(dc, cx, act, HK + 940 + i as i32, cell, 0);
+            if cx.over == Some(act) {
+                fill_a(dc, cell, WHITE, 48, 0);
+            }
             SelectObject(dc, f.get(12, 400, false));
             text(dc, lbl, cell, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             v.push((cell, act));
@@ -5174,7 +5219,9 @@ unsafe fn paint_appbar_overlay_at(dc: HDC, cx: &Ctx, f: &Fonts, scale: f32, top:
     let mut ring_rects: Vec<RECT> = g.circles.clone();
     for (i, cmd) in cmds.iter().enumerate() {
         let c = g.circles[i];
-        lit(dc, cx, Act::Model(bar_cmd_code(*cmd)), HK + 900 + i as i32, c, c.right - c.left);
+        if cx.over == Some(Act::Model(bar_cmd_code(*cmd))) {
+            fill_a(dc, c, WHITE, 52, c.right - c.left);
+        }
     }
     for (i, cmd) in cmds.iter().enumerate() {
         let c = g.circles[i];
@@ -5316,16 +5363,12 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
     let foot_top = h - sc(FOOT);
     let scale = sc(100) as f32 / 100.0;
     let bar_open = appbar_open();
-    let gpu_bar_ok = !bar_open || (!CUSTOMIZE_MODE.get() && !SIZE_MENU_OPEN.get() && !LIVE_MENU_OPEN.get());
     let gpu_eligible = (super::host::has_opaque_gpu() || super::host::alpha_gpu_steady())
-        && gpu_bar_ok
         && !personalizing()
         && !item_launching()
-        && !alphabet_open()
         && !SORT_MENU_OPEN.get()
         && !cx.user
-        && !cx.power
-        && GROUP_BAR.get().is_none();
+        && !cx.power;
 
     // ---- the body: the Apps view or the results (columns of rows), else the tile groups
     if searching || apps_view {
@@ -5351,10 +5394,12 @@ pub(super) unsafe fn paint(dc: HDC, cx: &Ctx, d: &Data, f: &Fonts) -> (Vec<(RECT
             }
         }
         let scroll = scroll_area(0, area, true);
-        if gpu_eligible && try_gpu_apps(dc, cx, d, f, &lay, searching, apps_view, scroll, slide, voff, bgc, lm, rm, top, foot_top, colw, rowh, content_w, scale, &mut v, &mut focus) {
-            LAY.set(lay);
-            super::host::mark_gpu_frame_presented();
-            return (v, focus, 1);
+        if gpu_eligible {
+            if let Some(cols) = try_gpu_apps(dc, cx, d, f, &lay, searching, apps_view, scroll, slide, voff, bgc, lm, rm, top, foot_top, colw, rowh, content_w, scale, &mut v, &mut focus) {
+                LAY.set(lay);
+                super::host::mark_gpu_frame_presented();
+                return (v, focus, cols);
+            }
         }
         // Blit-scroll reuse: when only `scroll` moved since a complete Apps body paint, shift MEM's already-drawn body
         // horizontally with one BitBlt and redraw only the newly exposed column strip. Hit rects and focus list are still
@@ -5950,6 +5995,327 @@ unsafe fn paint_gpu_foot(dc: HDC, cx: &Ctx, f: &Fonts, cw: i32, ch: i32, bgc: u3
     }
 }
 
+enum GpuOverlayKind {
+    None,
+    Size(Option<TileSize>),
+    Live,
+    GroupHint(GroupBar),
+    Alphabet(super::start::AlphabetLayout),
+}
+
+unsafe fn paint_size_strip_local(dc: HDC, f: &Fonts, scale: f32, cur_now: Option<TileSize>, sw: i32, sh: i32) {
+    let acc = accent();
+    let blur = win81_blur_on();
+    let l = |x: i32| rl(x, scale);
+    let strip = RECT { left: 0, top: 0, right: sw, bottom: sh };
+    fill_a(dc, strip, acc, if blur { 240 } else { 255 }, 0);
+    stroke_a(dc, strip, WHITE, 110, 0, 1.0);
+    let cw = l(92);
+    for (i, s) in TILE_SIZES.iter().enumerate() {
+        let cell = RECT { left: i as i32 * cw, top: 0, right: (i as i32 + 1) * cw, bottom: sh };
+        if cur_now == Some(*s) {
+            fill_a(dc, cell, WHITE, 42, 0);
+        }
+        let sq = l(16).max(10);
+        let gx = (cell.left + cell.right) / 2 - sq / 2;
+        let gy = l(12);
+        let icon_rc = match s {
+            TileSize::Small => RECT { left: gx + sq / 4, top: gy, right: gx + sq * 3 / 4, bottom: gy + sq },
+            TileSize::Medium => RECT { left: gx, top: gy, right: gx + sq, bottom: gy + sq },
+            TileSize::Wide => RECT { left: gx, top: gy + sq / 5, right: gx + sq, bottom: gy + sq * 4 / 5 },
+            TileSize::Large => RECT { left: gx, top: gy - sq / 8, right: gx + sq, bottom: gy + sq * 9 / 8 },
+        };
+        let b = CreateSolidBrush(WHITE);
+        FrameRect(dc, &icon_rc, b);
+        DeleteObject(b as _);
+        SelectObject(dc, f.get(11, 400, false));
+        text(dc, t_size_label(*s), RECT { top: gy + sq + l(4), ..cell }, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+unsafe fn paint_live_strip_local(dc: HDC, f: &Fonts, scale: f32, sw: i32, sh: i32) {
+    let acc = accent();
+    let blur = win81_blur_on();
+    let l = |x: i32| rl(x, scale);
+    let strip = RECT { left: 0, top: 0, right: sw, bottom: sh };
+    fill_a(dc, strip, acc, if blur { 240 } else { 255 }, 0);
+    stroke_a(dc, strip, WHITE, 110, 0, 1.0);
+    let cols = 5i32;
+    let cw = l(104);
+    let ch = l(46);
+    let labels = [
+        t8!("Сейчас играет", "Now Playing"),
+        t8!("Галерея", "Pictures"),
+        t8!("Часы", "Clock"),
+        t8!("Календарь", "Calendar"),
+        t8!("CPU / RAM", "Sys Monitor"),
+        t8!("Батарея", "Battery"),
+        t8!("Диск C:", "Storage"),
+        t8!("Сеть", "Network"),
+        t8!("Вкл / Выкл", "On / Off"),
+        t8!("Сбросить", "Clear"),
+    ];
+    SelectObject(dc, f.get(12, 400, false));
+    for (i, lbl) in labels.iter().enumerate() {
+        let col = (i as i32) % cols;
+        let row = (i as i32) / cols;
+        let cell = RECT { left: col * cw, top: row * ch, right: (col + 1) * cw, bottom: (row + 1) * ch };
+        text(dc, lbl, cell, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+}
+
+unsafe fn paint_group_hint_local(dc: HDC, f: &Fonts, scale: f32, mode: GroupBar, sw: i32, sh: i32) {
+    let acc = accent();
+    let l = |x: i32| rl(x, scale);
+    let hint_rc = RECT { left: 0, top: 0, right: sw, bottom: sh };
+    fill_a(dc, hint_rc, acc, 215, l(6));
+    SelectObject(dc, f.get(11, 500, false));
+    text(dc, &group_bar_hint(mode, super::start::group_pick_count()), RECT { left: l(10), top: 0, right: sw - l(8), bottom: sh }, WHITE, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+}
+
+unsafe fn paint_group_bar_only_at(dc: HDC, f: &Fonts, scale: f32, w: i32, sh: i32, mode: GroupBar) {
+    let acc = accent();
+    let blur = win81_blur_on();
+    let items = group_bar_items(mode);
+    let g = appbar_layout_with_bh(w, 0, sh, scale, items.len());
+    if blur {
+        fill_a(dc, g.bar, acc, appbar_fill_alpha(true), 0);
+    } else {
+        fill(dc, g.bar, acc, 0);
+    }
+    let l = |x: i32| rl(x, scale);
+    for (i, (code, label)) in items.iter().enumerate() {
+        let c = g.circles[i];
+        let sym = match *code {
+            M_AB_GRP_ONLY => "-",
+            M_AB_GRP_TILES | M_AB_GRP_CANCEL => "×",
+            M_AB_GRP_NAME => "Aa",
+            _ => "+",
+        };
+        SelectObject(dc, f.get(if sym == "Aa" { 15 } else { 22 }, 500, false));
+        text(dc, sym, c, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        rings_draw(dc, &[c], WHITE, (1.5 * scale).max(1.2));
+        SelectObject(dc, f.get(11, 400, false));
+        text(dc, label, g.labels[i], WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+    fill_disc(dc, g.cust_circle, WHITE, 255);
+    let sq = l(8);
+    let gap = l(2);
+    let total = 2 * sq + gap;
+    let x0 = (g.cust_circle.left + g.cust_circle.right) / 2 - total / 2;
+    let y0 = (g.cust_circle.top + g.cust_circle.bottom) / 2 - total / 2;
+    for (dx, dy) in [(0, 0), (sq + gap, 0), (0, sq + gap), (sq + gap, sq + gap)] {
+        fill(dc, RECT { left: x0 + dx, top: y0 + dy, right: x0 + dx + sq, bottom: y0 + dy + sq }, acc, 0);
+    }
+    SelectObject(dc, f.get(11, 400, false));
+    text(dc, t_customize(), g.cust_label, WHITE, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    rings_draw(dc, &[g.cust_circle], WHITE, (1.5 * scale).max(1.2));
+}
+
+/// Builds hit rects, focus entries, hover/focus GPU highlights, and any floating submenu/hint overlay for Start 8.1's
+/// bottom bar without baking hover/focus into `foot_key` (so hovering bar buttons triggers 0 CPU re-rasterization).
+fn build_gpu_bar(
+    w: i32,
+    h: i32,
+    scale: f32,
+    cx: &Ctx,
+    v: &mut Vec<(RECT, Act)>,
+    focus: &mut Vec<Act>,
+) -> (u64, Option<(i32, i32, i32, i32, f32)>, Option<(i32, i32, i32, i32)>, Option<super::gpu::scene::SceneOverlay>, GpuOverlayKind) {
+    use super::gpu::scene::SceneOverlay;
+    use super::gpu::tiles::hash_words;
+
+    let mut foot_hover: Option<(i32, i32, i32, i32, f32)> = None;
+    let mut foot_focus: Option<(i32, i32, i32, i32)> = None;
+    let l = |x: i32| rl(x, scale);
+    let acc = accent();
+    let blur = win81_blur_on();
+
+    if let Some(mode) = GROUP_BAR.get() {
+        let items = group_bar_items(mode);
+        let g = appbar_layout(w, h, scale, items.len());
+        v.push((g.bar, Act::Model(M_AB_BG)));
+        let mut hsh = 700u64;
+        for (i, (code, _)) in items.iter().enumerate() {
+            hsh = hsh.wrapping_mul(31).wrapping_add(*code as u64);
+            let act = Act::Model(*code);
+            let c = g.circles[i];
+            if cx.over == Some(act) {
+                foot_hover = Some((c.left, c.top, c.right - c.left, c.bottom - c.top, (c.right - c.left) as f32 * 0.5));
+            }
+            if cx.focus == focus.len() && focus_shown() {
+                foot_focus = Some((c.left, c.top, c.right - c.left, c.bottom - c.top));
+            }
+            focus.push(act);
+            v.push((g.cells[i], act));
+        }
+        let cust_act = Act::Model(M_AB_CUSTOMIZE);
+        if cx.focus == focus.len() && focus_shown() {
+            let c = g.cust_circle;
+            foot_focus = Some((c.left, c.top, c.right - c.left, c.bottom - c.top));
+        }
+        focus.push(cust_act);
+        v.push((g.cust_cell, cust_act));
+        let hint_rc = RECT { left: l(28), top: g.bar.top - l(30), right: (w - l(140)).max(l(228)).min(w - l(8)), bottom: g.bar.top - l(3) };
+        let hw = (hint_rc.right - hint_rc.left).max(1);
+        let hh = (hint_rc.bottom - hint_rc.top).max(1);
+        let mode_tag = match mode {
+            GroupBar::Caption(gi) => 1u64 | ((gi as u64) << 8),
+            GroupBar::Empty => 2,
+            GroupBar::PickNewGroup => 3,
+            GroupBar::DropNewGroup(n) => 4u64 | ((n as u64) << 8),
+        };
+        let ov = SceneOverlay {
+            key: hash_words(&[81, hw as u64, hh as u64, mode_tag, super::start::group_pick_count() as u64, acc as u64]),
+            x: hint_rc.left,
+            y: hint_rc.top,
+            w: hw,
+            h: hh,
+            scale: 1.0,
+            hover_rect: None,
+            focus_rect: None,
+        };
+        return (hsh, foot_hover, foot_focus, Some(ov), GpuOverlayKind::GroupHint(mode));
+    }
+
+    let input = bar_input_now(SEL_APPS.get());
+    let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
+    let g = appbar_layout(w, h, scale, cmds.len());
+    v.push((g.bar, Act::Model(M_AB_BG)));
+    let mut ov_opt: Option<SceneOverlay> = None;
+    let mut ov_kind = GpuOverlayKind::None;
+
+    if SIZE_MENU_OPEN.get() {
+        let left = g.cells.first().map(|c| c.left).unwrap_or(l(28));
+        let cw = l(92);
+        let strip = RECT { left, top: g.bar.top - l(96), right: left + 4 * cw, bottom: g.bar.top - l(4) };
+        v.push((strip, Act::Model(M_AB_BG)));
+        let cur_now = SEL_KEYS.with_borrow(|k| k.first().cloned()).map(|k| if k == DESKTOP_PIN_PATH { tile_size_or("desktop", TileSize::Wide) } else { tile_size(&k) });
+        let mut hover_rect = None;
+        let mut focus_rect = None;
+        for i in 0..TILE_SIZES.len() {
+            let cell = RECT { left: strip.left + i as i32 * cw, top: strip.top, right: strip.left + (i as i32 + 1) * cw, bottom: strip.bottom };
+            let act = Act::Model(M_AB_SIZE0 + i as u16);
+            if cx.over == Some(act) {
+                hover_rect = Some((cell.left, cell.top, cell.right - cell.left, cell.bottom - cell.top, WHITE, 48.0 / 255.0));
+            }
+            if cx.focus == focus.len() && focus_shown() {
+                focus_rect = Some((cell.left, cell.top, cell.right - cell.left, cell.bottom - cell.top, WHITE));
+            }
+            v.push((cell, act));
+            focus.push(act);
+        }
+        let sw = (strip.right - strip.left).max(1);
+        let sh = (strip.bottom - strip.top).max(1);
+        ov_opt = Some(SceneOverlay {
+            key: hash_words(&[82, sw as u64, sh as u64, cur_now.map_or(99, |s| s as u64), acc as u64, blur as u64]),
+            x: strip.left,
+            y: strip.top,
+            w: sw,
+            h: sh,
+            scale: 1.0,
+            hover_rect,
+            focus_rect,
+        });
+        ov_kind = GpuOverlayKind::Size(cur_now);
+    } else if LIVE_MENU_OPEN.get() {
+        let live_pos = cmds.iter().position(|c| *c == BarCmd::CustomLive).unwrap_or(0);
+        let cols = 5i32;
+        let rows = 2i32;
+        let cw = l(104);
+        let ch = l(46);
+        let left = g.cells.get(live_pos).map(|c| c.left).unwrap_or(l(28)).min((w - cols * cw - l(12)).max(l(12)));
+        let strip = RECT { left, top: g.bar.top - rows * ch - l(4), right: left + cols * cw, bottom: g.bar.top - l(4) };
+        v.push((strip, Act::Model(M_AB_BG)));
+        let mut hover_rect = None;
+        let mut focus_rect = None;
+        for i in 0..10usize {
+            let col = (i as i32) % cols;
+            let row = (i as i32) / cols;
+            let cell = RECT {
+                left: strip.left + col * cw,
+                top: strip.top + row * ch,
+                right: strip.left + (col + 1) * cw,
+                bottom: strip.top + (row + 1) * ch,
+            };
+            let act = Act::Model(M_AB_LIVE0 + i as u16);
+            if cx.over == Some(act) {
+                hover_rect = Some((cell.left, cell.top, cell.right - cell.left, cell.bottom - cell.top, WHITE, 48.0 / 255.0));
+            }
+            if cx.focus == focus.len() && focus_shown() {
+                focus_rect = Some((cell.left, cell.top, cell.right - cell.left, cell.bottom - cell.top, WHITE));
+            }
+            v.push((cell, act));
+            focus.push(act);
+        }
+        let sw = (strip.right - strip.left).max(1);
+        let sh = (strip.bottom - strip.top).max(1);
+        ov_opt = Some(SceneOverlay {
+            key: hash_words(&[83, sw as u64, sh as u64, acc as u64, blur as u64]),
+            x: strip.left,
+            y: strip.top,
+            w: sw,
+            h: sh,
+            scale: 1.0,
+            hover_rect,
+            focus_rect,
+        });
+        ov_kind = GpuOverlayKind::Live;
+    }
+
+    let mut ab_cmd_hash = 0u64;
+    for (i, cmd) in cmds.iter().enumerate() {
+        let code = bar_cmd_code(*cmd);
+        ab_cmd_hash = ab_cmd_hash.wrapping_mul(31).wrapping_add(code as u64);
+        let act = Act::Model(code);
+        let c = g.circles[i];
+        if cx.over == Some(act) {
+            foot_hover = Some((c.left, c.top, c.right - c.left, c.bottom - c.top, (c.right - c.left) as f32 * 0.5));
+        }
+        if cx.focus == focus.len() && focus_shown() {
+            foot_focus = Some((c.left, c.top, c.right - c.left, c.bottom - c.top));
+        }
+        focus.push(act);
+        v.push((g.cells[i], act));
+    }
+    let cust_act = Act::Model(M_AB_CUSTOMIZE);
+    if cx.focus == focus.len() && focus_shown() {
+        let c = g.cust_circle;
+        foot_focus = Some((c.left, c.top, c.right - c.left, c.bottom - c.top));
+    }
+    focus.push(cust_act);
+    v.push((g.cust_cell, cust_act));
+    (ab_cmd_hash, foot_hover, foot_focus, ov_opt, ov_kind)
+}
+
+unsafe fn paint_gpu_bar_foot(sdc: HDC, sw: i32, sh: i32, cx: &Ctx, f: &Fonts, scale: f32) {
+    let _g = super::host::host_begin_paint_g(sdc);
+    if let Some(mode) = GROUP_BAR.get() {
+        paint_group_bar_only_at(sdc, f, scale, sw, sh, mode);
+    } else {
+        // Temporarily mask SIZE/LIVE menus so foot_bmp contains ONLY the static bar strip (submenus live in SceneOverlay).
+        let sz_was = SIZE_MENU_OPEN.replace(false);
+        let lv_was = LIVE_MENU_OPEN.replace(false);
+        let bar_cx = Ctx { w: sw, h: sh, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
+        let mut dv = Vec::new();
+        let mut df = Vec::new();
+        paint_appbar_overlay_at(sdc, &bar_cx, f, scale, 0, sh, &mut dv, &mut df);
+        SIZE_MENU_OPEN.set(sz_was);
+        LIVE_MENU_OPEN.set(lv_was);
+    }
+}
+
+unsafe fn paint_gpu_overlay(sdc: HDC, sw: i32, sh: i32, f: &Fonts, scale: f32, kind: &GpuOverlayKind) {
+    let _g = super::host::host_begin_paint_g(sdc);
+    match kind {
+        GpuOverlayKind::None => {}
+        GpuOverlayKind::Size(cur) => paint_size_strip_local(sdc, f, scale, *cur, sw, sh),
+        GpuOverlayKind::Live => paint_live_strip_local(sdc, f, scale, sw, sh),
+        GpuOverlayKind::GroupHint(mode) => paint_group_hint_local(sdc, f, scale, *mode, sw, sh),
+        GpuOverlayKind::Alphabet(al) => super::start::paint_alphabet_static(sdc, f, al),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn try_gpu_apps(
     dc: HDC,
@@ -5973,7 +6339,7 @@ unsafe fn try_gpu_apps(
     scale: f32,
     v: &mut Vec<(RECT, Act)>,
     focus: &mut Vec<Act>,
-) -> bool {
+) -> Option<usize> {
     use super::gpu::applist::{render_apps, AppHeadQuad, AppRowQuad, AppsScene};
     use super::gpu::tiles::{hash_bytes, hash_words};
 
@@ -6081,33 +6447,37 @@ unsafe fn try_gpu_apps(
     let bar_open = appbar_open();
     let ab_h = if bar_open { appbar_height(h, scale) } else { 0 };
     let effective_foot_top = if bar_open { h - ab_h } else { foot_top };
-    let mut ab_cmd_hash = 0u64;
-    let mut ab_over_code = 0u64;
-    let mut ab_focus_idx = usize::MAX;
-    if bar_open {
-        let input = bar_input_now(SEL_APPS.get());
-        let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
-        let g = appbar_layout(w, h, scale, cmds.len());
-        v.push((g.bar, Act::Model(M_AB_BG)));
-        let base_focus = focus.len();
-        for (i, cmd) in cmds.iter().enumerate() {
-            let code = bar_cmd_code(*cmd);
-            ab_cmd_hash = ab_cmd_hash.wrapping_mul(31).wrapping_add(code as u64);
-            let act = Act::Model(code);
-            if cx.over == Some(act) { ab_over_code = code as u64; }
-            if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
-            focus.push(act);
-            v.push((g.cells[i], act));
+    let (ab_cmd_hash, bar_hover, bar_focus, mut overlay, mut overlay_kind) = if bar_open {
+        build_gpu_bar(w, h, scale, cx, v, focus)
+    } else {
+        if !searching {
+            let a = if apps_view { Act::Back } else { Act::AllApps };
+            v.push((footer_arrow_touch_rect(lm, h, scale), a));
+            focus.push(a);
         }
-        let cust_act = Act::Model(M_AB_CUSTOMIZE);
-        if cx.over == Some(cust_act) { ab_over_code = M_AB_CUSTOMIZE as u64; }
-        if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
-        focus.push(cust_act);
-        v.push((g.cust_cell, cust_act));
-    } else if !searching {
-        let a = if apps_view { Act::Back } else { Act::AllApps };
-        v.push((footer_arrow_touch_rect(lm, h, scale), a));
-        focus.push(a);
+        (0u64, None, None, None, GpuOverlayKind::None)
+    };
+    let mut alpha_cols = 1usize;
+    let mut bar_hover = bar_hover;
+    let mut bar_focus = bar_focus;
+    if apps_view && SORT.get() == 0 && alphabet_open() {
+        bar_hover = None;
+        bar_focus = None;
+        let al = super::start::alphabet_layout(cx, RECT { top: sc(HEAD), bottom: foot_top, ..screen_rc }, lay.heads.iter().map(|head| head.2), v, focus);
+        alpha_cols = al.cols;
+        let pw = (al.panel.right - al.panel.left).max(1);
+        let ph = (al.panel.bottom - al.panel.top).max(1);
+        overlay = Some(super::gpu::scene::SceneOverlay {
+            key: hash_words(&[84, pw as u64, ph as u64, al.avail_mask, pal().bg as u64, pal().text as u64, accent() as u64]),
+            x: al.panel.left,
+            y: al.panel.top,
+            w: pw,
+            h: ph,
+            scale: al.zoom_scale,
+            hover_rect: al.hover_rect.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top, pal().text, 0.18)),
+            focus_rect: al.focus_rect.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top, pal().accent)),
+        });
+        overlay_kind = GpuOverlayKind::Alphabet(al);
     }
 
     let p_now = PERSON.get();
@@ -6149,7 +6519,7 @@ unsafe fn try_gpu_apps(
     let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::Back | Act::AllApps));
     let foot_focused = foot_focus && focus_shown();
     let foot_key = if bar_open {
-        hash_words(&[4, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, SEL_KEYS.with_borrow(|k| k.len()) as u64, accent() as u64, win81_blur_on() as u64])
+        hash_words(&[4, w as u64, ab_h as u64, ab_cmd_hash, CUSTOMIZE_MODE.get() as u64, GROUP_BAR.get().is_some() as u64, SEL_KEYS.with_borrow(|k| k.len()) as u64, accent() as u64, win81_blur_on() as u64])
     } else {
         hash_words(&[
             3,
@@ -6175,6 +6545,9 @@ unsafe fn try_gpu_apps(
         bg_key,
         head_key,
         foot_key,
+        foot_hover: bar_hover,
+        foot_focus: bar_focus,
+        overlay,
         accent: accent(),
         focus_stroke: sc(2) as f32,
         rows,
@@ -6252,30 +6625,29 @@ unsafe fn try_gpu_apps(
             },
             |sdc, sw, sh| {
                 if bar_open {
-                    let _g = super::host::host_begin_paint_g(sdc);
-                    let bar_cx = Ctx { w: sw, h: sh, view: cx.view, focus: ab_focus_idx, power: false, user: false, over: cx.over, confirm: 0, note: String::new() };
-                    let mut dv = Vec::new();
-                    let mut df = Vec::new();
-                    paint_appbar_overlay_at(sdc, &bar_cx, f, scale, 0, sh, &mut dv, &mut df);
+                    paint_gpu_bar_foot(sdc, sw, sh, cx, f, scale);
                 } else {
                     paint_gpu_foot(sdc, cx, f, sw, sh, apps_bg_color(accent()), lm, rm, scale, apps_view, searching, foot_focused);
                 }
             },
+            |sdc, sw, sh| {
+                paint_gpu_overlay(sdc, sw, sh, f, scale, &overlay_kind);
+            },
         )
     });
     match res {
-        Some(Ok(())) => true,
+        Some(Ok(())) => Some(alpha_cols),
         Some(Err(e)) => {
             super::start::open_trace(&format!("gpu-apps-error {e} fallback=gdi"));
             super::host::drop_gpu_presenter();
             v.clear();
             focus.clear();
-            false
+            None
         }
         None => {
             v.clear();
             focus.clear();
-            false
+            None
         }
     }
 }
@@ -6328,6 +6700,8 @@ unsafe fn try_gpu_home(
         }
         let cw = (rect.right - rect.left).max(0);
         let ch = (rect.bottom - rect.top).max(0);
+        let customize_box = CUSTOMIZE_MODE.get() && cap.group.is_some();
+        let ren = cap.group.and_then(renaming);
         let key = hash_words(&[
             20,
             ci as u64,
@@ -6336,6 +6710,10 @@ unsafe fn try_gpu_home(
             ch as u64,
             bgc as u64,
             named_groups as u64,
+            customize_box as u64,
+            if customize_box { accent() as u64 } else { 0 },
+            ren.is_some() as u64,
+            ren.as_deref().map_or(0, |s| hash_bytes(1, s.as_bytes())),
         ]);
         captions.push(SceneCaption {
             key,
@@ -6344,7 +6722,7 @@ unsafe fn try_gpu_home(
             y: rect.top,
             w: cw,
             h: ch,
-            active_bar: false,
+            active_bar: cap.group.is_some_and(|gi| GROUP_BAR.get() == Some(GroupBar::Caption(gi))),
         });
     }
 
@@ -6399,6 +6777,10 @@ unsafe fn try_gpu_home(
         let has_icon = !placeholder && !super::start::icon(&app.1, super::start::tile_icon_px(p.size)).is_null();
         let tile_selected = bar_open && selection_key_of(d, p.a).is_some_and(|sk| sel_has(&sel_keys, &sk));
         let live_state = if placeholder { 0 } else { super::livetile::gpu_tile_state(app, p.size) };
+        let logo_ok = !placeholder
+            && super::custom::icon_override(&Data::path_of(app)).is_none()
+            && super::livetile::lookup(app).uwp_aumid().is_some_and(|a| super::uwptile::logo_ready(a, p.w, p.h));
+        let tile_icon_color = crate::opt(crate::Opt::StartTileIconColor) != 0;
         let key = hash_words(&[
             22,
             p.list as u64,
@@ -6413,7 +6795,9 @@ unsafe fn try_gpu_home(
             accent() as u64,
             bgc as u64,
             live_state,
+            logo_ok as u64,
             super::custom::rev(),
+            tile_icon_color as u64,
         ]);
         let tile_tilt = if !placeholder && crate::charms::settings::tiles_flags().press_tilt {
             super::start::pressed_point()
@@ -6453,7 +6837,10 @@ unsafe fn try_gpu_home(
         } else {
             let app = d.item(LIST_PINNED, lk)?;
             let has_icon = !super::start::icon(&app.1, super::start::tile_icon_px(lsize)).is_null();
-            hash_words(&[24, gpu_hash_u16(&app.1), lsize as u64, lw as u64, lh as u64, has_icon as u64, accent() as u64, bgc as u64])
+            let logo_ok = super::custom::icon_override(&Data::path_of(app)).is_none()
+                && super::livetile::lookup(app).uwp_aumid().is_some_and(|a| super::uwptile::logo_ready(a, lw, lh));
+            let tile_icon_color = crate::opt(crate::Opt::StartTileIconColor) != 0;
+            hash_words(&[24, gpu_hash_u16(&app.1), lsize as u64, lw as u64, lh as u64, has_icon as u64, logo_ok as u64, accent() as u64, bgc as u64, tile_icon_color as u64])
         };
         Some(SceneQuad {
             key,
@@ -6484,33 +6871,13 @@ unsafe fn try_gpu_home(
     v.push((hl.magnifier, Act::Model(M_HDR_SEARCH)));
     let ab_h = if bar_open { appbar_height(h, scale) } else { 0 };
     let effective_foot_top = if bar_open { h - ab_h } else { foot_top };
-    let mut ab_cmd_hash = 0u64;
-    let mut ab_over_code = 0u64;
-    let mut ab_focus_idx = usize::MAX;
-    if bar_open {
-        let input = bar_input_now(SEL_APPS.get());
-        let cmds = bar_commands(&input, CUSTOMIZE_MODE.get());
-        let g = appbar_layout(w, h, scale, cmds.len());
-        v.push((g.bar, Act::Model(M_AB_BG)));
-        let base_focus = focus.len();
-        for (i, cmd) in cmds.iter().enumerate() {
-            let code = bar_cmd_code(*cmd);
-            ab_cmd_hash = ab_cmd_hash.wrapping_mul(31).wrapping_add(code as u64);
-            let act = Act::Model(code);
-            if cx.over == Some(act) { ab_over_code = code as u64; }
-            if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
-            focus.push(act);
-            v.push((g.cells[i], act));
-        }
-        let cust_act = Act::Model(M_AB_CUSTOMIZE);
-        if cx.over == Some(cust_act) { ab_over_code = M_AB_CUSTOMIZE as u64; }
-        if cx.focus == focus.len() && focus_shown() { ab_focus_idx = focus.len() - base_focus; }
-        focus.push(cust_act);
-        v.push((g.cust_cell, cust_act));
+    let (ab_cmd_hash, bar_hover, bar_focus, overlay, overlay_kind) = if bar_open {
+        build_gpu_bar(w, h, scale, cx, v, focus)
     } else {
         v.push((footer_arrow_touch_rect(lm, h, scale), Act::AllApps));
         focus.push(Act::AllApps);
-    }
+        (0u64, None, None, None, GpuOverlayKind::None)
+    };
 
     let p_now = PERSON.get();
     if !p_now.desktop && !p_now.blur_only && !see_through() && imported_id(p_now.pattern).is_some() && PATTERN_BG.get().6 == 0 {
@@ -6541,7 +6908,7 @@ unsafe fn try_gpu_home(
     let foot_focus = !bar_open && focus.get(cx.focus).is_some_and(|a| matches!(a, Act::AllApps));
     let foot_focused = foot_focus && focus_shown();
     let foot_key = if bar_open {
-        hash_words(&[33, w as u64, ab_h as u64, ab_cmd_hash, ab_over_code, ab_focus_idx as u64, sel_keys.len() as u64, accent() as u64, win81_blur_on() as u64])
+        hash_words(&[33, w as u64, ab_h as u64, ab_cmd_hash, CUSTOMIZE_MODE.get() as u64, GROUP_BAR.get().is_some() as u64, sel_keys.len() as u64, accent() as u64, win81_blur_on() as u64])
     } else {
         hash_words(&[
             32, w as u64, h as u64, hash_bytes(0, cx.note.as_bytes()),
@@ -6552,7 +6919,7 @@ unsafe fn try_gpu_home(
     let ph = cross_group_placeholder(lay, step, gap, ty, scroll, voff)
         .map(|r| (r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)));
 
-    let alpha_tiles = alpha_glass || tile_glass() || (tile_rad() > 0 && !style().square());
+    let alpha_tiles = alpha_glass || tile_glass() || tile_rad() > 0;
     let scene = HomeScene {
         screen_w: w,
         screen_h: h,
@@ -6562,6 +6929,9 @@ unsafe fn try_gpu_home(
         bg_key,
         head_key,
         foot_key,
+        foot_hover: bar_hover,
+        foot_focus: bar_focus,
+        overlay,
         accent: accent(),
         focus_stroke: sc(2) as f32,
         alpha_tiles,
@@ -6586,8 +6956,13 @@ unsafe fn try_gpu_home(
                 let rc = RECT { left: 0, top: 0, right: cw, bottom: ch };
                 SelectObject(sdc, f.get(16, 300, false));
                 if let Some(gi) = cap.group {
-                    let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
-                    group_caption(sdc, cx, f.get(16, 300, false), rc, gi, &cap.title, &default, dim);
+                    if CUSTOMIZE_MODE.get() {
+                        let box_rc = RECT { left: 0, top: 0, right: cw.min(sc(267)), bottom: ch };
+                        paint_name_group_box(sdc, f, box_rc, gi, "", accent(), scale);
+                    } else {
+                        let default = if named_groups > 1 && gi > 0 { format!("{} {}", t_pinned(), gi + 1) } else { t_pinned().to_string() };
+                        group_caption(sdc, cx, f.get(16, 300, false), rc, gi, &cap.title, &default, dim);
+                    }
                 } else {
                     text(sdc, &cap.title, rc, dim, DT_LEFT);
                 }
@@ -6634,14 +7009,13 @@ unsafe fn try_gpu_home(
             },
             |sdc, sw, sh| {
                 if bar_open {
-                    let _g = super::host::host_begin_paint_g(sdc);
-                    let bar_cx = Ctx { w: sw, h: sh, view: cx.view, focus: ab_focus_idx, power: false, user: false, over: cx.over, confirm: 0, note: String::new() };
-                    let mut dv = Vec::new();
-                    let mut df = Vec::new();
-                    paint_appbar_overlay_at(sdc, &bar_cx, f, scale, 0, sh, &mut dv, &mut df);
+                    paint_gpu_bar_foot(sdc, sw, sh, cx, f, scale);
                 } else {
                     paint_gpu_foot(sdc, cx, f, sw, sh, bgc, lm, rm, scale, false, false, foot_focused);
                 }
+            },
+            |sdc, sw, sh| {
+                paint_gpu_overlay(sdc, sw, sh, f, scale, &overlay_kind);
             },
         )
     });
@@ -7140,11 +7514,10 @@ pub(super) fn begin() {
     PERSON_PAGE.set(0);
     COLOR_DRAG.set(None);
     PERSON.set(i18n::style::start81_personalization());
-    clear_custom();
     unload_dll_keep_cache();
     BG_KEY.set(None); // background() re-validates BG by (w, h, bgc, background_key) and keeps the 8 MB bitmap if unchanged
     drop_see_composed();
-    // Capture the live desktop synchronously right before ShowWindow(Start) covers it so the Desktop tile always updates.
+    // Refresh desktop thumbnail on open (only if not hidden) without discarding warm LAY/HOME/CUSTOM caches.
     refresh_desktop_bg_sync();
     let see = SEE_BMP.get();
     if see.2 > 0 {
@@ -7155,8 +7528,6 @@ pub(super) fn begin() {
     SEE_RETRY.set(0);
     SORT.set(0);
     JUMP.set(None);
-    LAY.take();
-    HOME.take();
     CHECK.set(None);
 }
 
@@ -7193,9 +7564,8 @@ pub(super) fn end() {
     clear_selection();
     DRAG_FAR_OUTSIDE.set(false);
     SORT_MENU_OPEN.set(false);
-    // Keep cached APPS_BG across closes too (freed on next atomic swap when its key changes).
+    // Keep cached APPS_BG, CUSTOM, LAY, and HOME across closes (all self-validate by key/serial) for instant warm opens.
     clear_item_launch();
-    clear_custom();
     // Unload the DLL module/catalog handles, but KEEP the already-rendered PATTERN_BG bitmap and its DLL_GEN so the next
     // Start open paints the imported pattern from cache on its very first frame (never a solid colour flash while GDI+
     // recomposes 1920x1080). Bounded: one screen-sized DIB (~8 MB), invalidated by clear_resource_bitmaps on DLL path
@@ -7217,8 +7587,6 @@ pub(super) fn end() {
     SEE_BMP.set((0, 0, 0, 0, 0));
     BG_RETRY.set(0);
     SEE_RETRY.set(0);
-    LAY.take();
-    HOME.take();
 }
 
 /// The arrow keys by where things are (the core asks first; None = its own stepping, e.g. for the header and footer
@@ -7357,13 +7725,13 @@ pub(super) unsafe fn act(n: u16) -> bool {
         n if (M_AB_SIZE0..M_AB_SIZE0 + 4).contains(&n) => {
             apply_size_choice((n - M_AB_SIZE0) as usize);
         }
-        n if (M_AB_LIVE0..M_AB_LIVE0 + 4).contains(&n) => {
+        n if (M_AB_LIVE0..M_AB_LIVE0 + 10).contains(&n) => {
             let apps = Data::now().apps.clone();
             let key = SEL_KEYS.with_borrow(|k| k.first().cloned());
             if let Some(k) = key.filter(|k| k != DESKTOP_PIN_PATH && !k.starts_with("winrust:")) {
                 let p = canonical_key_path(&apps, &k);
                 match n - M_AB_LIVE0 {
-                    0 => super::livetile::set_custom_feed(&p, Some("nowplaying=1")),
+                    0 => super::livetile::set_custom_feed(&p, Some("builtin=nowplaying")),
                     1 => {
                         let pics = std::env::var_os("USERPROFILE")
                             .map(|u| std::path::PathBuf::from(u).join("Pictures").to_string_lossy().into_owned())
@@ -7372,7 +7740,13 @@ pub(super) unsafe fn act(n: u16) -> bool {
                             super::livetile::set_custom_feed(&p, Some(&format!("gallery={pics}")));
                         }
                     }
-                    2 => super::livetile::toggle(&p),
+                    2 => super::livetile::set_custom_feed(&p, Some("builtin=clock")),
+                    3 => super::livetile::set_custom_feed(&p, Some("builtin=calendar")),
+                    4 => super::livetile::set_custom_feed(&p, Some("builtin=sysmon")),
+                    5 => super::livetile::set_custom_feed(&p, Some("builtin=battery")),
+                    6 => super::livetile::set_custom_feed(&p, Some("builtin=storage")),
+                    7 => super::livetile::set_custom_feed(&p, Some("builtin=network")),
+                    8 => super::livetile::toggle(&p),
                     _ => super::livetile::set_custom_feed(&p, None),
                 }
             }

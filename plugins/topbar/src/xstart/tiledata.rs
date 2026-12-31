@@ -103,12 +103,24 @@ pub enum Badge {
     Glyph(Glyph),
 }
 
-/// What one app shows: faces per tile size (0 medium, 1 wide, 2 large), badge, and optional live Now Playing mode.
+/// Built-in dynamic live tile kinds (configurable via `builtin=...` or `nowplaying=1` in custom feed files).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Builtin {
+    NowPlaying,
+    Clock,
+    Calendar,
+    SysMon,
+    Battery,
+    Storage,
+    Network,
+}
+
+/// What one app shows: faces per tile size (0 medium, 1 wide, 2 large), badge, and optional built-in dynamic mode.
 #[derive(Clone, Debug, Default)]
 pub struct AppTiles {
     pub faces: [Vec<Face>; 3],
     pub badge: Option<Badge>,
-    pub now_playing: bool,
+    pub builtin: Option<Builtin>,
 }
 
 impl AppTiles {
@@ -393,7 +405,7 @@ fn resolve_ms_appx(family: &str, tail: &str) -> Option<PathBuf> {
         return None;
     }
     let rel = tail.trim_start_matches(['/', '\\']).replace('/', "\\");
-    if rel.is_empty() || rel.contains("..") || rel.contains(':') {
+    if rel.is_empty() || has_parent_dir(Path::new(&rel)) || rel.contains(':') {
         return None;
     }
     for dir in cached_pkg_dirs(family) {
@@ -401,12 +413,17 @@ fn resolve_ms_appx(family: &str, tail: &str) -> Option<PathBuf> {
         if cand.starts_with(&dir) && cand.is_file() {
             return Some(cand);
         }
-        // Try common .scale-100 / .scale-140 / .scale-180 / .scale-200 variants for WinRT 8.1 assets.
+        // Try common .scale-* filename qualifiers and scale-* subdirectories for WinRT 8.1 assets.
         if let (Some(parent), Some(stem), Some(ext)) = (cand.parent(), cand.file_stem().and_then(|s| s.to_str()), cand.extension().and_then(|s| s.to_str())) {
+            let fname = format!("{stem}.{ext}");
             for sc in ["scale-180", "scale-140", "scale-100", "scale-200", "scale-150", "scale-125"] {
                 let v = parent.join(format!("{stem}.{sc}.{ext}"));
                 if v.starts_with(&dir) && v.is_file() {
                     return Some(v);
+                }
+                let sv = parent.join(sc).join(&fname);
+                if sv.starts_with(&dir) && sv.is_file() {
+                    return Some(sv);
                 }
             }
         }
@@ -414,36 +431,71 @@ fn resolve_ms_appx(family: &str, tail: &str) -> Option<PathBuf> {
     None
 }
 
-/// Resolves an image source to a local file: ms-appdata:///local|roaming|temp/... (through the package family and
-/// `packages`: %LOCALAPPDATA%\Packages) and ms-appx:///... (inside the app's own installed package folder).
-/// Plain paths and file:/// only when `allow_files` (the feed folder: a file the user or a mod put there; never for
-/// payloads of other apps). UNC paths, ".." and http(s) are never resolved.
+fn percent_decode_utf8(raw: &str) -> String {
+    let b = raw.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let h = |c: u8| match c {
+                b'0'..=b'9' => Some(c - b'0'),
+                b'a'..=b'f' => Some(c - b'a' + 10),
+                b'A'..=b'F' => Some(c - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (h(b[i + 1]), h(b[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.replace("%20", " "))
+}
+
+fn has_parent_dir(p: &Path) -> bool {
+    p.components().any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn clean_uri_tail(raw: &str) -> String {
+    let stripped = raw.split(['?', '#']).next().unwrap_or(raw);
+    percent_decode_utf8(stripped).replace('/', "\\").trim_start_matches('\\').to_string()
+}
+
+/// Resolves an image source to a local file: ms-appdata:///local|localcache|roaming|temp/... (through the package
+/// family and `packages`: %LOCALAPPDATA%\Packages) and ms-appx:///... / ms-appx://<pkg>/... (inside the app's own
+/// package folder). Plain paths and file:/// are allowed when `allow_files`, or when they point strictly inside
+/// `%LOCALAPPDATA%\Packages\<family>\` (used by some WinRT 8.0 apps). UNC paths, parent-dir traversal and http(s)
+/// are never resolved.
 pub fn resolve_image(src: &str, base: &str, family: &str, packages: &Path, allow_files: bool) -> Option<String> {
     let src = src.trim();
-    if src.is_empty() || src.contains("..") || src.starts_with("\\\\") || src.starts_with("//") {
+    if src.is_empty() || src.starts_with("\\\\") || src.starts_with("//") {
         return None;
     }
     let mut s = src.to_string();
     let low = s.to_ascii_lowercase();
     if !low.contains("://") && !(s.len() > 2 && s.as_bytes()[1] == b':') && !base.is_empty() {
-        s = format!("{}{}", base, s);
+        let t = s.trim_start_matches('/');
+        s = if base.ends_with('/') { format!("{base}{t}") } else { format!("{base}/{t}") };
     }
     let low = s.to_ascii_lowercase();
-    let p = if let Some(r) = low.strip_prefix("ms-appdata:///") {
-        let (dir, rest) = r.split_once('/')?;
+    let p = if let Some(r) = low.strip_prefix("ms-appdata:///").or_else(|| low.strip_prefix("ms-appdata://")) {
+        let r_trimmed = r.trim_start_matches(['/', '\\']);
+        let (dir, rest) = r_trimmed.split_once(['/', '\\'])?;
         let sub = match dir {
             "local" => "LocalState",
+            "localcache" => "LocalCache",
             "roaming" => "RoamingState",
             "temp" => "TempState",
             _ => return None,
         };
-        if family.is_empty() || family.contains(['\\', '/', ':']) {
+        if family.is_empty() || family.contains(['\\', '/', ':']) || has_parent_dir(Path::new(family)) {
             return None;
         }
-        // a rooted ("/Windows/x.png") or drive ("C:/x.png") tail would replace the package folder in join(): refused, and
-        // whatever is left must stay inside that folder
-        let tail = s[s.len() - rest.len()..].replace('/', "\\");
-        if tail.starts_with('\\') || tail.contains(':') {
+        let tail = clean_uri_tail(&s[s.len() - rest.len()..]);
+        if tail.is_empty() || has_parent_dir(Path::new(&tail)) || tail.contains(':') {
             return None;
         }
         let dir = packages.join(family).join(sub);
@@ -453,21 +505,44 @@ pub fn resolve_image(src: &str, base: &str, family: &str, packages: &Path, allow
         }
         p
     } else if let Some(r) = low.strip_prefix("ms-appx:///") {
-        let tail = &s[s.len() - r.len()..];
-        resolve_ms_appx(family, tail)?
+        let tail = clean_uri_tail(&s[s.len() - r.len()..]);
+        resolve_ms_appx(family, &tail)?
+    } else if let Some(r) = low.strip_prefix("ms-appx://") {
+        // Two-slash form: ms-appx://<package>/Assets/... -> drop host segment and resolve inside package folder.
+        let (_, rest) = r.split_once(['/', '\\'])?;
+        let tail = clean_uri_tail(&s[s.len() - rest.len()..]);
+        resolve_ms_appx(family, &tail)?
     } else if !allow_files && !low.contains("://") && !(s.len() > 2 && s.as_bytes()[1] == b':') {
-        // Bare package-relative asset path (e.g. "Assets/Tile.png" in WinRT 8.1 tile notifications).
-        resolve_ms_appx(family, &s)?
-    } else if !allow_files {
-        return None;
-    } else if let Some(r) = low.strip_prefix("file:///") {
-        PathBuf::from(s[s.len() - r.len()..].replace('/', "\\"))
-    } else if low.contains("://") {
-        return None;
-    } else if s.len() > 2 && s.as_bytes()[1] == b':' {
-        PathBuf::from(s)
+        let tail = clean_uri_tail(&s);
+        resolve_ms_appx(family, &tail)?
     } else {
-        return None;
+        let cand = if let Some(r) = low.strip_prefix("file:///") {
+            let dec = percent_decode_utf8(&s[s.len() - r.len()..]).replace('/', "\\");
+            PathBuf::from(dec)
+        } else if low.contains("://") {
+            return None;
+        } else if s.len() > 2 && s.as_bytes()[1] == b':' {
+            PathBuf::from(s.replace('/', "\\"))
+        } else {
+            return None;
+        };
+        if has_parent_dir(&cand) {
+            return None;
+        }
+        if !allow_files {
+            if family.is_empty() || family.contains(['\\', '/', ':']) {
+                return None;
+            }
+            let mut pkg_prefix = packages.join(family).to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if !pkg_prefix.ends_with('\\') {
+                pkg_prefix.push('\\');
+            }
+            let cand_low = cand.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
+            if !cand_low.starts_with(&pkg_prefix) {
+                return None;
+            }
+        }
+        cand
     };
     p.to_str().filter(|p| !p.starts_with("\\\\")).map(str::to_string)
 }
@@ -506,9 +581,13 @@ fn num_text(t: &Node) -> String {
 }
 
 fn legacy_style(kind: &str, i: usize, n: usize) -> (Style, bool, u8) {
-    let k = kind.trim_start_matches("peekimageand").trim_start_matches("imageand").trim_start_matches("smallimageand");
+    let k = kind
+        .trim_start_matches("peekimageand")
+        .trim_start_matches("imageand")
+        .trim_start_matches("smallimagesand")
+        .trim_start_matches("smallimageand");
     match k {
-        "block" => (if i == 0 { Style::Header } else { Style::Caption }, false, 1),
+        k if k.starts_with("block") => (if i == 0 { Style::Header } else { Style::Caption }, false, 1),
         "text02" => (if i == 0 { Style::Title } else { Style::Body }, i > 0, 0),
         "text03" => (Style::Body, false, 1),
         "text04" => (Style::Body, true, 0),
@@ -516,6 +595,18 @@ fn legacy_style(kind: &str, i: usize, n: usize) -> (Style, bool, u8) {
         _ if n == 1 => (Style::Body, true, 0),
         _ if i > 0 && n == 2 => (Style::Body, true, 0),
         _ => (if i == 0 { Style::Base } else { Style::Body }, false, 1),
+    }
+}
+
+fn tile_size_of_template(tpl: &str) -> Option<usize> {
+    if tpl.contains("310x310") || tpl.starts_with("tilelarge") {
+        Some(2)
+    } else if tpl.contains("310x150") || tpl.starts_with("tilewide") {
+        Some(1)
+    } else if tpl.contains("150x150") || tpl.starts_with("tilemedium") || (tpl.starts_with("tilesquare") && !tpl.contains("71x71")) {
+        Some(0)
+    } else {
+        None
     }
 }
 
@@ -531,15 +622,14 @@ pub fn parse_tile(xml: &str, family: &str, packages: &Path) -> Option<[Vec<Face>
     let vbrand = !visual.attr("branding").is_some_and(|b| b.eq_ignore_ascii_case("none"));
     let mut out: [Vec<Face>; 3] = Default::default();
     for b in visual.kids.iter().filter(|k| k.name == "binding") {
-        let tpl = b.attr("template").unwrap_or("").to_ascii_lowercase();
-        let size = if tpl.contains("310x310") || tpl.starts_with("tilelarge") {
-            2
-        } else if tpl.contains("310x150") || tpl.starts_with("tilewide") {
-            1
-        } else if tpl.contains("150x150") || tpl.starts_with("tilemedium") || (tpl.starts_with("tilesquare") && !tpl.contains("71x71")) {
-            0 // (TileSquare... without a size is the Windows 8 name of the medium tile)
-        } else {
-            continue; // small / unknown: the badge is all a small tile shows
+        let primary_tpl = b.attr("template").unwrap_or("").to_ascii_lowercase();
+        let fallback_tpl = b.attr("fallback").unwrap_or("").to_ascii_lowercase();
+        let (tpl, size) = match tile_size_of_template(&primary_tpl) {
+            Some(sz) => (primary_tpl, sz),
+            None => match tile_size_of_template(&fallback_tpl) {
+                Some(sz) => (fallback_tpl, sz),
+                None => continue,
+            },
         };
         let base = b.attr("baseuri").map(str::to_string).unwrap_or_else(|| vbase.clone());
         let brand = vbrand && !b.attr("branding").is_some_and(|x| x.eq_ignore_ascii_case("none"));
@@ -591,7 +681,7 @@ pub fn parse_tile(xml: &str, family: &str, packages: &Path) -> Option<[Vec<Face>
                 break;
             }
         }
-        let lone_image = kind.is_some_and(|k| k == "image" || k.starts_with("imagecollection"));
+        let lone_image = kind.is_some_and(|k| k == "image" || k == "imagecollection");
         let faces = &mut out[size];
         match image {
             Some(im) if im.place == Place::Peek => {
@@ -739,12 +829,21 @@ pub fn read_db(path: &Path, types: &[&str]) -> Result<Vec<Row>, String> {
     );
     unsafe {
         let mut db: *mut c_void = std::ptr::null_mut();
-        let rc = (q.open)(file.as_ptr(), &mut db, 1, std::ptr::null()); // SQLITE_OPEN_READONLY
+        let mut rc = (q.open)(file.as_ptr(), &mut db, 1, std::ptr::null()); // SQLITE_OPEN_READONLY
         if rc != 0 || db.is_null() {
             if !db.is_null() {
                 (q.close)(db);
+                db = std::ptr::null_mut();
             }
-            return Err(format!("open {rc}"));
+            // WAL fallback when WpnUserService holds wpndatabase.db locked on ARM32 15035.
+            let uri = format!("file:{}?mode=ro&immutable=1\0", path.to_string_lossy().replace('\\', "/"));
+            rc = (q.open)(uri.as_ptr(), &mut db, 0x41, std::ptr::null()); // SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+            if rc != 0 || db.is_null() {
+                if !db.is_null() {
+                    (q.close)(db);
+                }
+                return Err(format!("open {rc}"));
+            }
         }
         (q.busy)(db, 250);
         let mut st: *mut c_void = std::ptr::null_mut();
@@ -776,9 +875,15 @@ pub fn read_db(path: &Path, types: &[&str]) -> Result<Vec<Row>, String> {
     }
 }
 
-/// AUMID of "family!app" -> its package family.
+/// AUMID of "family!app" -> its package family (also accepts bare PackageFamilyName from WinRT 8.0/8.1 handlers).
 pub fn family_of(aumid: &str) -> &str {
-    aumid.split_once('!').map(|p| p.0).unwrap_or("")
+    if let Some((fam, _)) = aumid.split_once('!') {
+        fam
+    } else if aumid.contains('_') && !aumid.contains(['\\', '/', ':']) {
+        aumid
+    } else {
+        ""
+    }
 }
 
 /// Parses a Windows `<toast>` XML notification as a fallback live-tile face (text lines + optional hero/appLogoOverride image).
@@ -1105,7 +1210,20 @@ pub fn parse_feed(file_stem: &str, text: &str) -> (String, AppTiles) {
             app = l[4..].trim().to_string();
         } else if low.starts_with("nowplaying=") {
             let v = l[11..].trim();
-            t.now_playing = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes");
+            if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+                t.builtin = Some(Builtin::NowPlaying);
+            }
+        } else if low.starts_with("builtin=") {
+            t.builtin = match l[8..].trim().to_ascii_lowercase().as_str() {
+                "nowplaying" => Some(Builtin::NowPlaying),
+                "clock" => Some(Builtin::Clock),
+                "calendar" => Some(Builtin::Calendar),
+                "sysmon" => Some(Builtin::SysMon),
+                "battery" => Some(Builtin::Battery),
+                "storage" => Some(Builtin::Storage),
+                "network" => Some(Builtin::Network),
+                _ => None,
+            };
         } else if low.starts_with("gallery=") {
             faces.extend(parse_gallery_faces(&l[8..]));
         } else if low.starts_with("notes=") {
@@ -1166,7 +1284,7 @@ pub fn read_feed_dir(dir: &Path) -> HashMap<String, AppTiles> {
         let Ok(text) = std::fs::read(&p).map(|b| decode_payload(&b)) else { continue };
         let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
         let (k, t) = parse_feed(stem, &text);
-        if t.has_faces() || t.badge.is_some_and(|b| b != Badge::None) || t.now_playing {
+        if t.has_faces() || t.badge.is_some_and(|b| b != Badge::None) || t.builtin.is_some() {
             m.insert(k, t);
         }
     }
@@ -1262,7 +1380,7 @@ pub fn selftest() -> Result<(), String> {
     chk(ta.faces[0].len() == 1 && ta.faces[0][0].lines[0].text == "New Message" && ta.faces[0][0].image.is_some(), "toast fallback")?;
     // custom live-tile sources: nowplaying, ics, rss, notes
     let (_, np) = parse_feed("Spotify", "nowplaying=1\n");
-    chk(np.now_playing, "nowplaying directive")?;
+    chk(np.builtin == Some(Builtin::NowPlaying), "nowplaying directive")?;
     let ics = parse_ics_text("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Team Sync\nDTSTART:20261230T140000Z\nLOCATION:Room 2\nEND:VEVENT\nEND:VCALENDAR\n");
     chk(ics.len() == 1 && ics[0].lines[0].text == "Team Sync" && ics[0].lines[1].text == "2026-12-30 14:00", "ics parse")?;
     let rss = parse_rss_xml("<rss><channel><item><title>Headline 1</title><description>Summary 1</description></item></channel></rss>");

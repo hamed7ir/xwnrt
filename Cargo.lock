@@ -1642,6 +1642,8 @@ dependencies = [
 [[package]]
 name = "native-windows-gui"
 version = "1.0.13"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4f7003a669f68deb6b7c57d74fff4f8e533c44a3f0b297492440ef4ff5a28454"
 dependencies = [
  "bitflags 1.3.2",
  "lazy_static",
@@ -1695,6 +1697,8 @@ dependencies = [
 [[package]]
 name = "ntapi"
 version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3b335231dfd352ffb0f8017f3b6027a4917f7df785ea2143d8af2adc66980ae"
 dependencies = [
  "winapi",
 ]
@@ -3736,6 +3740,8 @@ dependencies = [
 [[package]]
 name = "windows"
 version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa86febe1d5f623619e56067e9c6f84c368cf94f9f36df738875a0dc5affd752"
 dependencies = [
  "windows-collections 0.101.0",
  "windows-core 0.101.0",
@@ -3779,6 +3785,8 @@ dependencies = [
 [[package]]
 name = "windows-core"
 version = "0.101.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "27abecb0bac0f1602c4e0d0c885aca58e9a2a25d852135b96e4d0f9daf989aac"
 dependencies = [
  "windows-implement 0.101.0",
  "windows-interface 0.101.0",
@@ -3973,6 +3981,8 @@ dependencies = [
 [[package]]
 name = "windows-targets"
 version = "0.52.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b724f72796e036ab90c1021d4780d4d3d648aca59e491e6b98e725b84e99973"
 dependencies = [
  "windows_aarch64_gnullvm",
  "windows_aarch64_msvc",

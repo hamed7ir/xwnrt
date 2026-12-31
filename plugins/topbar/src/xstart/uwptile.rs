@@ -159,9 +159,9 @@ pub(crate) fn rel_asset(rel: &str) -> Option<PathBuf> {
     if out.as_os_str().is_empty() { None } else { Some(out) }
 }
 
-/// Picks the native PNG tile asset: prefers `.scale-200` (300 px), `.scale-150` (225 px), `.scale-125`, `.scale-100`, then
-/// the unqualified manifest file, then other non-contrast `.scale-*` variants of the stem (highest scale first). Never
-/// returns a `contrast-*` high-contrast variant when a normal one exists.
+/// Picks the native PNG tile asset: prefers highest-resolution non-contrast `.scale-*` variant (including Win8.1
+/// `.scale-180`/`.scale-140` and Win10/11 `.scale-400`/`.scale-200`, qualifier variants like `_scale-200`, and
+/// `scale-*` subdirectories), only falling back to the unqualified manifest file if no scaled variant exists.
 pub(crate) fn pick_scaled_logo(root: &Path, rel: &str) -> Option<PathBuf> {
     let safe = rel_asset(rel)?;
     let full = root.join(&safe);
@@ -169,22 +169,35 @@ pub(crate) fn pick_scaled_logo(root: &Path, rel: &str) -> Option<PathBuf> {
     let fname = full.file_name()?.to_string_lossy().to_string();
     let stem = Path::new(&fname).file_stem()?.to_string_lossy().to_string();
     let ext = Path::new(&fname).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_else(|| ".png".to_string());
-    for suffix in [".scale-200", ".scale-150", ".scale-125", ".scale-100"] {
+    for suffix in [".scale-400", ".scale-200", ".scale-180", ".scale-150", ".scale-140", ".scale-125", ".scale-100"] {
         let p = dir.join(format!("{stem}{suffix}{ext}"));
         if p.is_file() {
             return Some(p);
         }
     }
-    if full.is_file() {
-        return Some(full);
+    // Check WinRT 8.1 scale-* qualifier subdirectories (e.g. Assets\scale-180\Logo.png)
+    for sub in ["scale-400", "scale-200", "scale-180", "scale-150", "scale-140", "scale-125", "scale-100"] {
+        let p = dir.join(sub).join(&fname);
+        if p.is_file() {
+            return Some(p);
+        }
     }
     let mut extra: Vec<(u32, PathBuf)> = Vec::new();
+    let stem_l = stem.to_ascii_lowercase();
+    let exl = ext.to_ascii_lowercase();
     if let Ok(rd) = std::fs::read_dir(&dir) {
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
             let nl = n.to_ascii_lowercase();
-            let exl = ext.to_ascii_lowercase();
-            if !nl.starts_with(&(stem.to_ascii_lowercase() + ".scale-")) || !nl.ends_with(&exl) || nl.contains("contrast-") {
+            if nl.len() < stem_l.len() + exl.len() || !nl.starts_with(&stem_l) || !nl.ends_with(&exl) || nl.contains("contrast-") {
+                continue;
+            }
+            let mid = &nl[stem_l.len()..nl.len() - exl.len()];
+            if !mid.starts_with('.') && !mid.starts_with('_') {
+                continue;
+            }
+            let Some(pos) = mid.find("scale-") else { continue };
+            if pos > 0 && !matches!(mid.as_bytes()[pos - 1], b'.' | b'_') {
                 continue;
             }
             if let Ok(md) = e.metadata() {
@@ -192,13 +205,19 @@ pub(crate) fn pick_scaled_logo(root: &Path, rel: &str) -> Option<PathBuf> {
                     continue;
                 }
             }
-            let num_part = n[stem.len() + 7..n.len() - ext.len()].split('_').next().unwrap_or("");
+            let num_part = mid[pos + 6..].split(|c: char| !c.is_ascii_digit()).next().unwrap_or("");
             let sc_num = num_part.parse::<u32>().unwrap_or(0);
             extra.push((sc_num, e.path()));
         }
     }
     extra.sort_by(|a, b| b.0.cmp(&a.0));
-    extra.into_iter().map(|(_, p)| p).next()
+    if let Some((_, p)) = extra.into_iter().next() {
+        return Some(p);
+    }
+    if full.is_file() {
+        return Some(full);
+    }
+    None
 }
 
 /// `BackgroundColor` from VisualElements -> COLORREF (`0x00BBGGRR`). `transparent` / missing / invalid -> None.
@@ -221,7 +240,9 @@ pub(crate) fn parse_background_color(s: &str) -> Option<u32> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Visuals {
     pub square: String,
+    pub small: Option<String>,
     pub wide: Option<String>,
+    pub large: Option<String>,
     pub bg: Option<u32>,
 }
 
@@ -233,7 +254,8 @@ fn deep_find<'a>(n: &'a super::livetile::tiledata::Node, name: &str) -> Option<&
 }
 
 /// Extracts VisualElements for `app_id` from AppxManifest XML (matching `Application Id` first, else first Application
-/// with VisualElements). Pure XML parse via tiledata's tested XML parser.
+/// with VisualElements). Supports Windows 8.0 (`Logo`, `WideLogo`, `SmallLogo`), Windows 8.1 (`m2:VisualElements`,
+/// `m2:DefaultTile`), and Windows 10/11 (`uap:VisualElements`, `uap:DefaultTile`). Pure XML parse via tiledata's XML parser.
 pub(crate) fn parse_visuals(xml: &str, app_id: &str) -> Option<Visuals> {
     let root = super::livetile::tiledata::parse_xml(xml)?;
     let apps = deep_find(&root, "applications")?;
@@ -244,14 +266,30 @@ pub(crate) fn parse_visuals(xml: &str, app_id: &str) -> Option<Visuals> {
         .find(|k| k.attr("id").is_some_and(|id| id.eq_ignore_ascii_case(app_id)))
         .or_else(|| apps.kids.iter().filter(|k| k.name == "application").find(|k| deep_find(k, "visualelements").is_some()))?;
     let ve = wanted.kids.iter().find(|k| k.name == "visualelements").or_else(|| deep_find(wanted, "visualelements"))?;
+    let dt = deep_find(ve, "defaulttile");
     let clean = |s: &str| {
         let t = s.trim();
         if t.is_empty() || t.eq_ignore_ascii_case("transparent") { None } else { Some(t.to_string()) }
     };
-    let square = ve.attr("square150x150logo").and_then(clean)?;
-    let wide = ve.attr("wide310x150logo").and_then(clean);
+    let square = ve.attr("square150x150logo").and_then(clean)
+        .or_else(|| ve.attr("logo").and_then(clean))
+        .or_else(|| dt.and_then(|d| d.attr("square310x310logo")).and_then(clean))
+        .or_else(|| dt.and_then(|d| d.attr("square71x71logo")).and_then(clean))
+        .or_else(|| ve.attr("square44x44logo").and_then(clean))
+        .or_else(|| ve.attr("smalllogo").and_then(clean))?;
+    let small = dt.and_then(|d| d.attr("square71x71logo")).and_then(clean)
+        .or_else(|| dt.and_then(|d| d.attr("square70x70logo")).and_then(clean))
+        .or_else(|| ve.attr("square70x70logo").and_then(clean))
+        .or_else(|| ve.attr("square44x44logo").and_then(clean))
+        .or_else(|| ve.attr("smalllogo").and_then(clean));
+    let wide = ve.attr("wide310x150logo").and_then(clean)
+        .or_else(|| dt.and_then(|d| d.attr("wide310x150logo")).and_then(clean))
+        .or_else(|| dt.and_then(|d| d.attr("widelogo")).and_then(clean))
+        .or_else(|| ve.attr("widelogo").and_then(clean));
+    let large = dt.and_then(|d| d.attr("square310x310logo")).and_then(clean)
+        .or_else(|| ve.attr("square310x310logo").and_then(clean));
     let bg = ve.attr("backgroundcolor").and_then(parse_background_color);
-    Some(Visuals { square, wide, bg })
+    Some(Visuals { square, small, wide, large, bg })
 }
 
 /// Source crop rect `(sx, sy, cw, ch)` for cover-fitting `sw x sh` into `dw x dh` with no distortion.
@@ -323,7 +361,7 @@ static PENDING: LazyLock<Mutex<HashSet<(String, i32, i32)>>> = LazyLock::new(|| 
 static FAILED: LazyLock<Mutex<HashSet<(String, i32, i32)>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 static MANIFESTS: LazyLock<Mutex<HashMap<String, Option<Arc<Vec<(PathBuf, String)>>>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 static TX: LazyLock<Option<SyncSender<Job>>> = LazyLock::new(|| {
-    let (tx, rx) = sync_channel::<Job>(64);
+    let (tx, rx) = sync_channel::<Job>(256);
     std::thread::Builder::new().name("uwp-tile-logos".into()).spawn(move || {
         while let Ok(job) = rx.recv() {
             run_job(job);
@@ -393,8 +431,11 @@ fn manifests_for_family(family: &str) -> Option<Arc<Vec<(PathBuf, String)>>> {
         if !ok_meta {
             continue;
         }
-        if let Ok(xml) = std::fs::read_to_string(&mp) {
-            list.push((root, xml));
+        if let Ok(bytes) = std::fs::read(&mp) {
+            let xml = super::livetile::tiledata::decode_payload(&bytes);
+            if !xml.is_empty() {
+                list.push((root, xml));
+            }
         }
     }
     let got = if list.is_empty() { None } else { Some(Arc::new(list)) };
@@ -469,9 +510,12 @@ unsafe fn compose_from_source(
     } else {
         let (bx, by, bw, bh) = bbox;
         let (bx0, by0, side, _) = logo_box(dst_w, dst_h);
-        let (fx, fy, fw, fh) = fit_centered(bw, bh, side);
-        let base_dx = bx0 + fx;
-        let base_dy = by0 + fy;
+        // Cap upscaling of small center glyphs to 1.35x so low-res 44-75px icons are never blurred 3-4x.
+        let max_side = ((bw.max(bh) as f32) * 1.35).round().max(32.0) as i32;
+        let eff_side = side.min(max_side);
+        let (fx, fy, fw, fh) = fit_centered(bw, bh, eff_side);
+        let base_dx = bx0 + (side - eff_side) / 2 + fx;
+        let base_dy = by0 + (side - eff_side) / 2 + fy;
         GdipDrawImageRectRectI(g, img, base_dx, base_dy, fw, fh, bx, by, bw, bh, UnitPixel, std::ptr::null(), 0, std::ptr::null_mut());
     }
     GdipDeleteGraphics(g);
@@ -534,7 +578,27 @@ fn run_job(job: Job) {
                     roots.push(r.clone());
                 }
             }
-            // Wide tiles prefer the app's native Wide310x150Logo asset (cover-fit into the wide tile).
+            // Small tiles prefer Square71x71Logo/SmallLogo; Large prefer Square310x310Logo; Wide prefer Wide310x150Logo.
+            let is_small = job.w <= 96 && job.h <= 96;
+            let is_large = job.w >= 240 && job.h >= 240;
+            if is_small {
+                if let Some(srel) = &v.small {
+                    if let Some(sf) = roots.iter().find_map(|r| pick_scaled_logo(r, srel)) {
+                        if let Some(lb) = load_and_compose(&sf, job.w, job.h, false, v.bg) {
+                            return Some(lb);
+                        }
+                    }
+                }
+            }
+            if is_large {
+                if let Some(lrel) = &v.large {
+                    if let Some(lf) = roots.iter().find_map(|r| pick_scaled_logo(r, lrel)) {
+                        if let Some(lb) = load_and_compose(&lf, job.w, job.h, false, v.bg) {
+                            return Some(lb);
+                        }
+                    }
+                }
+            }
             if is_wide {
                 if let Some(wrel) = &v.wide {
                     if let Some(wf) = roots.iter().find_map(|r| pick_scaled_logo(r, wrel)) {
@@ -555,7 +619,7 @@ fn run_job(job: Job) {
     match made {
         Some(lb) if job.epoch == GEN.load(SeqCst) => {
             let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() >= 48 {
+            if cache.len() >= 256 {
                 if let Some(old) = cache.keys().next().cloned() {
                     cache.remove(&old); // drops Arc (frees GDI+ bitmap via Drop)
                 }
@@ -569,6 +633,15 @@ fn run_job(job: Job) {
 }
 
 static BG_CACHE: std::sync::LazyLock<Mutex<HashMap<String, u32>>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Fast check for GPU tile cache keys: true when `(aumid, w, h)` is already decoded in `CACHE`.
+pub(crate) fn logo_ready(aumid: &str, w: i32, h: i32) -> bool {
+    if aumid.is_empty() || w <= 0 || h <= 0 {
+        return false;
+    }
+    let key = (aumid.to_ascii_lowercase(), w, h);
+    CACHE.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key)
+}
 
 /// Cached `VisualElements.BackgroundColor` (COLORREF `0x00BBGGRR`) for `aumid`, if known. Zero I/O on UI thread.
 pub(crate) fn brand_bg(aumid: &str) -> Option<u32> {
@@ -599,8 +672,8 @@ pub(crate) unsafe fn draw_uwp_logo(dc: HDC, aumid: &str, rc: RECT, rad: i32) -> 
                 let epoch = GEN.load(SeqCst);
                 let sent = TX.as_ref().map(|tx| tx.try_send(Job { aumid: aumid_lc, w, h, epoch, notify }).is_ok()).unwrap_or(false);
                 if !sent {
+                    // Channel transiently full (e.g. toggling "Show more tiles"): remove from PENDING so next paint retries.
                     PENDING.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                    FAILED.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
                 }
             }
         }
@@ -711,7 +784,9 @@ mod tests {
             fs::write(assets.join(n), b"x").unwrap();
         }
         let picked = pick_scaled_logo(&dir, r"Assets\Tile.png").unwrap();
-        assert_eq!(picked.file_name().unwrap().to_string_lossy(), "Tile.scale-200.png");
+        assert_eq!(picked.file_name().unwrap().to_string_lossy(), "Tile.scale-400.png");
+        fs::remove_file(assets.join("Tile.scale-400.png")).unwrap();
+        assert_eq!(pick_scaled_logo(&dir, r"Assets\Tile.png").unwrap().file_name().unwrap().to_string_lossy(), "Tile.scale-200.png");
         fs::remove_file(assets.join("Tile.scale-200.png")).unwrap();
         assert_eq!(pick_scaled_logo(&dir, r"Assets\Tile.png").unwrap().file_name().unwrap().to_string_lossy(), "Tile.scale-150.png");
         fs::remove_file(assets.join("Tile.scale-150.png")).unwrap();

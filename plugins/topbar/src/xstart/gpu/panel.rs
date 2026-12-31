@@ -67,7 +67,18 @@ pub(crate) fn render_panel(
     presenter: &mut Presenter,
     scene: &PanelScene,
     paint_chrome: impl FnMut(HDC, i32, i32),
+    paint_sprite: impl FnMut(usize, usize, HDC, i32, i32),
+) -> Result<(), String> {
+    render_panel_with_overlay(presenter, scene, None, paint_chrome, paint_sprite, |_, _, _| {})
+}
+
+pub(crate) fn render_panel_with_overlay(
+    presenter: &mut Presenter,
+    scene: &PanelScene,
+    overlay: Option<&super::scene::SceneOverlay>,
+    paint_chrome: impl FnMut(HDC, i32, i32),
     mut paint_sprite: impl FnMut(usize, usize, HDC, i32, i32),
+    paint_overlay: impl FnMut(HDC, i32, i32),
 ) -> Result<(), String> {
     let w = scene.screen_w.max(1) as u32;
     let h = scene.screen_h.max(1) as u32;
@@ -75,11 +86,20 @@ pub(crate) fn render_panel(
     let d2 = presenter.d2().clone();
 
     let alpha_glass = presenter.is_alpha();
-    let (chrome_bmp, vp_bmps, brush) = with_cache(|c| -> Result<_, String> {
+    let (chrome_bmp, ov_bmp, vp_bmps, brush) = with_cache(|c| -> Result<_, String> {
         let chrome_bmp = if alpha_glass {
             c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.chrome_key, w, h, paint_chrome)?
         } else {
             c.bg.get_or_paint(&d2, &mut c.scratch, scene.chrome_key, w, h, paint_chrome)?
+        };
+        let ov_bmp = if let Some(ov) = overlay {
+            if ov.w > 0 && ov.h > 0 {
+                Some(c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, ov.key, ov.w as u32, ov.h as u32, paint_overlay)?)
+            } else {
+                None
+            }
+        } else {
+            None
         };
         let mut vp_bmps = Vec::with_capacity(scene.viewports.len());
         for (vp_i, vp) in scene.viewports.iter().enumerate() {
@@ -102,7 +122,7 @@ pub(crate) fn render_panel(
             vp_bmps.push(list);
         }
         let brush = c.brush(&d2, colorref_to_d2d(0x00FF_FFFF, 1.0))?;
-        Ok((chrome_bmp, vp_bmps, brush))
+        Ok((chrome_bmp, ov_bmp, vp_bmps, brush))
     })?;
 
     let screen_rc = rect_f(0, 0, scene.screen_w, scene.screen_h);
@@ -179,6 +199,10 @@ pub(crate) fn render_panel(
             }
 
             d2.PopAxisAlignedClip();
+        }
+
+        if let (Some(ov), Some(bmp)) = (overlay, &ov_bmp) {
+            super::scene::draw_scene_overlay(&d2, &brush, ov, bmp, scene.focus_stroke);
         }
 
         if let Err(e) = d2.EndDraw(None, None) {

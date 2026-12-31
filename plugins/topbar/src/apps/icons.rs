@@ -169,15 +169,17 @@ unsafe fn item_icon_at(f: &windows::Win32::UI::Shell::IShellItemImageFactory, px
         if apps_folder { f.GetImage(size, SIIGBF_RESIZETOFIT) } else { Err(e) }
     });
     let Ok(bmp) = img else { return null_mut() };
-    let color = bmp.0 as HBITMAP;
+    let mut color = bmp.0 as HBITMAP;
     let mut bm: BITMAP = zeroed();
-    let (mw, mh) = if GetObjectW(color as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
+    let (mut mw, mut mh) = if GetObjectW(color as _, size_of::<BITMAP>() as i32, &mut bm as *mut _ as *mut _) != 0 && bm.bmWidth > 0 && bm.bmHeight > 0 {
         (bm.bmWidth, bm.bmHeight)
     } else {
         (px, px)
     };
     // An all-transparent/empty bitmap paired with an all-zero mask renders as a solid black square in
     // GDI+ (`mac::bitmap_of`); return null so callers fall back to the target or system icon (#1033).
+    // Also detect SHIL_JUMBO top-left padding (legacy 32/48px Win32 icon sitting in the top-left of a
+    // 256x256 canvas) and crop to the non-empty square so it doesn't shrink to a tiny dot on Medium tiles.
     if let Some(byte_len) = (mw as usize).checked_mul(mh as usize).and_then(|n| n.checked_mul(4)) {
         let mut bi: BITMAPINFO = zeroed();
         bi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: mw, biHeight: -mh, biPlanes: 1, biBitCount: 32, biCompression: 0, ..zeroed() };
@@ -190,9 +192,52 @@ unsafe fn item_icon_at(f: &windows::Win32::UI::Shell::IShellItemImageFactory, px
         } else {
             0
         };
-        if got > 0 && argb.iter().all(|&b| b == 0) {
-            DeleteObject(color);
-            return null_mut();
+        if got > 0 {
+            let (mut max_x, mut max_y, mut any) = (0i32, 0i32, false);
+            for y in 0..mh {
+                let row_off = (y as usize) * (mw as usize) * 4;
+                for x in 0..mw {
+                    let o = row_off + (x as usize) * 4;
+                    if argb[o] != 0 || argb[o + 1] != 0 || argb[o + 2] != 0 || argb[o + 3] != 0 {
+                        any = true;
+                        if x > max_x { max_x = x; }
+                        if y > max_y { max_y = y; }
+                    }
+                }
+            }
+            if !any {
+                DeleteObject(color);
+                return null_mut();
+            }
+            if mw >= 128 && mh >= 128 && max_x < mw / 2 && max_y < mh / 2 {
+                let side = if max_x < 32 && max_y < 32 {
+                    32
+                } else if max_x < 48 && max_y < 48 {
+                    48
+                } else {
+                    (max_x + 1).max(max_y + 1).min(mw).min(mh)
+                };
+                let mut cbi: BITMAPINFO = zeroed();
+                cbi.bmiHeader = BITMAPINFOHEADER { biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: side, biHeight: -side, biPlanes: 1, biBitCount: 32, biCompression: 0, ..zeroed() };
+                let mut bits: *mut std::ffi::c_void = null_mut();
+                let cropped = windows_sys::Win32::Graphics::Gdi::CreateDIBSection(null_mut(), &cbi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+                if !cropped.is_null() && !bits.is_null() {
+                    let dst = std::slice::from_raw_parts_mut(bits as *mut u8, (side as usize) * (side as usize) * 4);
+                    let row_bytes = (side as usize) * 4;
+                    let src_stride = (mw as usize) * 4;
+                    for y in 0..(side as usize) {
+                        let s0 = y * src_stride;
+                        let d0 = y * row_bytes;
+                        dst[d0..d0 + row_bytes].copy_from_slice(&argb[s0..s0 + row_bytes]);
+                    }
+                    DeleteObject(color);
+                    color = cropped;
+                    mw = side;
+                    mh = side;
+                } else if !cropped.is_null() {
+                    DeleteObject(cropped);
+                }
+            }
         }
     }
     let Some(len) = (mw as usize).div_ceil(16).checked_mul(2).and_then(|s| s.checked_mul(mh as usize)) else {

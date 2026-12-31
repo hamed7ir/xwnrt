@@ -93,16 +93,17 @@ fn appdata_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(PathBuf::from)
 }
 fn read_opt_in(dir: &std::path::Path, name: &str) -> Option<u32> {
-    std::fs::read_to_string(dir.join(name)).ok().and_then(|s| s.trim().parse().ok())
+    winrust_common::bar_options::read(dir, name)
 }
 
 fn write_opt_in(dir: &std::path::Path, name: &str, v: u32) {
-    let f = dir.join(name);
-    let _ = if v == 0 { std::fs::remove_file(f) } else { std::fs::write(f, v.to_string()) };
+    if let Err(e) = winrust_common::bar_options::write(dir, name, v) {
+        winrust_common::trace::log("settings", &format!("failed to save {name}: {e}"));
+    }
 }
 
 pub(super) fn read_opt(name: &str) -> u32 {
-    appdata_dir().and_then(|d| read_opt_in(&d, name)).unwrap_or(0)
+    appdata_dir().and_then(|d| read_opt_in(&d, name)).unwrap_or_else(|| winrust_common::bar_options::default_value(name))
 }
 
 pub(super) fn write_opt(name: &str, v: u32, hint: usize) {
@@ -223,7 +224,7 @@ pub(crate) fn flag_state(id: u8) -> Option<bool> {
         56 => clock_format().date_first,
         57 => clock_format().inline,
         70..=77 => return enhancements::flag(id),
-        97..=108 | 114..=126 | 128..=131 => ported::state(id),
+        97..=108 | 114..=126 | 128..=132 => ported::state(id),
         60..=69 => return editors::extra_flag_state(id),
         START_POWER_FLAG_BASE..=96 => appdata_dir().is_none_or(|d| start_power_shown_in(&d, id - START_POWER_FLAG_BASE)),
         _ => {
@@ -265,7 +266,7 @@ pub(crate) fn toggle_flag(id: u8) {
             set_clock_format(f);
         }
         70..=77 => enhancements::toggle(id),
-        97..=108 | 114..=126 | 128..=131 => ported::toggle(id),
+        97..=108 | 114..=126 | 128..=132 => ported::toggle(id),
         60..=69 => editors::extra_toggle_flag(id),
         START_POWER_FLAG_BASE..=96 => {
             if let Some(d) = appdata_dir() {

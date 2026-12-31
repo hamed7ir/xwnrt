@@ -738,7 +738,7 @@ pub(crate) fn load_apps(icon_px: i32) {
             .filter(|p| p.as_str() != start::DESKTOP_PIN_PATH)
             .map(|p| (String::new(), wide(p)))
             .collect();
-        for tile_px in [crate::sc(36), crate::sc(48)] {
+        for tile_px in [crate::sc(24), crate::sc(48)] {
             if tile_px != icon_px {
                 start::warm_apps(&pin_pairs, tile_px);
             }
@@ -749,6 +749,33 @@ pub(crate) fn load_apps(icon_px: i32) {
             }
         }
     }
+}
+
+/// Throttled background app-list reload on Start open: skips full Start Menu + AppsFolder COM scan if scanned
+/// within the last 30 s and neither Start Menu Programs directory changed mtime.
+pub(super) fn maybe_reload_apps(icon_px: i32) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static LAST_MTIME: AtomicU64 = AtomicU64::new(0);
+    let now = unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() };
+    let mut sig = 0xcbf29ce484222325u64;
+    for var in ["ProgramData", "APPDATA"] {
+        if let Some(base) = std::env::var_os(var) {
+            let dir = std::path::PathBuf::from(base).join(r"Microsoft\Windows\Start Menu\Programs");
+            if let Ok(md) = std::fs::metadata(&dir) {
+                let t = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos() as u64).unwrap_or(0);
+                sig = (sig ^ t).wrapping_mul(0x100000001b3);
+            }
+        }
+    }
+    let prev_ms = LAST_MS.load(Relaxed);
+    let prev_mt = LAST_MTIME.load(Relaxed);
+    if prev_ms != 0 && now.saturating_sub(prev_ms) < 30_000 && prev_mt == sig {
+        return;
+    }
+    LAST_MS.store(now, Relaxed);
+    LAST_MTIME.store(sig, Relaxed);
+    std::thread::spawn(move || load_apps(icon_px));
 }
 
 /// UI-thread background pre-warm fired once shortly after topbar startup so Start opens instantaneously on first click.

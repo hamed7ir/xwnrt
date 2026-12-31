@@ -27,6 +27,7 @@ pub fn remove_file(path: &Path) -> Result<(), String> {
 }
 
 /// Only try to prune the directory if we actually found something of ours.
+/// A busy directory can stay once the owned files have been removed.
 pub fn remove(dir: &Path, files: &[PathBuf]) -> Result<(), String> {
     if files.is_empty() || !plain_dir(dir)? { return Ok(()); }
     for file in files {
@@ -35,7 +36,9 @@ pub fn remove(dir: &Path, files: &[PathBuf]) -> Result<(), String> {
         }
     }
     match fs::remove_dir(dir) {
-        Err(e) if !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => Err(e.to_string()),
+        Err(e) if e.raw_os_error() != Some(32) && !matches!(e.kind(), ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty) => {
+            Err(format!("{}: {e}", dir.display()))
+        }
         _ => Ok(()),
     }
 }
@@ -94,6 +97,25 @@ mod tests {
         remove(&d, &files).unwrap();
         release.join().unwrap();
         assert!(!d.exists());
+    }
+
+    #[test]
+    fn removes_owned_files_even_if_the_directory_is_busy() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let d = dir("busy-directory");
+        let files = [d.join("app.exe")];
+        let handle = fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&d).unwrap();
+        assert_eq!(fs::remove_dir(&d).unwrap_err().raw_os_error(), Some(32));
+        fs::write(&files[0], b"ours").unwrap();
+        remove(&d, &files).unwrap();
+        assert!(!files[0].exists());
+        assert!(d.is_dir());
+        drop(handle);
+        fs::remove_dir(&d).unwrap();
     }
 
     #[test]

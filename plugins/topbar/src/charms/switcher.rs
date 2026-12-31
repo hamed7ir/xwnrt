@@ -257,6 +257,10 @@ fn fit(src: SIZE, b: RECT) -> RECT {
     rc(b.left + (bw - w) / 2, b.top + (bh - h) / 2, b.left + (bw - w) / 2 + w, b.top + (bh - h) / 2 + h)
 }
 
+pub(crate) fn router_wnd() -> HWND {
+    with(|s| if s.open { s.wnd as HWND } else { null_mut() })
+}
+
 pub unsafe fn open() {
     if !is_open() { show(); }
 }
@@ -280,6 +284,7 @@ unsafe fn show() {
     draw::set_fade(wnd, 0);
     ShowWindow(wnd, SW_SHOWNOACTIVATE);
     draw::focus(wnd);
+    crate::wheelrouter::refresh();
     if SetTimer(wnd, T_ANIM, 15, None) == 0 {
         with(|s| { s.t0 = None; s.opening = false; s.fade = 255; });
         draw::set_fade(wnd, 255);
@@ -328,7 +333,12 @@ pub unsafe fn close() {
     with(|s| (s.open, s.t0, s.opening) = (false, Some(Instant::now()), false));
     if !alive || style::reduce_motion() || SetTimer(wnd, T_ANIM, 15, None) == 0 {
         with(|s| s.t0 = None);
-        if alive { KillTimer(wnd, T_ANIM); ShowWindow(wnd, SW_HIDE); }
+        if alive {
+            KillTimer(wnd, T_ANIM);
+            ShowWindow(wnd, SW_HIDE);
+            desktops::reset(wnd);
+        }
+        crate::wheelrouter::refresh();
     }
 }
 
@@ -341,13 +351,16 @@ unsafe fn step() {
     draw::set_fade(wnd, fade);
     with(|s| s.fade = fade);
     desktops::place(wnd, fade, false);
-    InvalidateRect(wnd, null(), 0);
+    if winrust_common::glass::is_per_pixel(wnd) {
+        InvalidateRect(wnd, null(), 0);
+    }
     if !moving {
         KillTimer(wnd, T_ANIM);
         with(|s| s.t0 = None);
         if !opening {
             ShowWindow(wnd, SW_HIDE);
             desktops::reset(wnd);
+            crate::wheelrouter::refresh();
             winrust_common::trace::log("switcher", "switcher closed");
         }
     }
@@ -387,9 +400,12 @@ unsafe extern "system" fn proc_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRES
             0
         }
         WM_NCDESTROY => {
+            desktops::reset(h);
+            winrust_common::backdrop::forget(h);
             if with(|s| s.wnd as HWND) == h {
                 with(|s| { s.wnd = 0; s.open = false; s.t0 = None; s.opening = false; });
             }
+            crate::wheelrouter::refresh();
             DefWindowProcW(h, m, wp, lp)
         }
         WM_ERASEBKGND => 1,

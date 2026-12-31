@@ -74,36 +74,50 @@ pub unsafe fn font(px: i32, weight: i32, face: &str) -> HFONT {
 }
 
 pub unsafe fn fill(dc: HDC, r: RECT, c: u32) {
-    let b = CreateSolidBrush(c);
-    FillRect(dc, &r, b);
-    DeleteObject(b as _);
+    let old = SetDCBrushColor(dc, c);
+    FillRect(dc, &r, GetStockObject(DC_BRUSH) as HBRUSH);
+    SetDCBrushColor(dc, old);
 }
 
-/// A rounded box (anti-aliased through GDI+; square in the square styles).
+/// A rounded box (square in the square styles; fast GDI RoundRect on ARM32 to avoid ~30 GDI+ allocations/frame).
 pub unsafe fn round(dc: HDC, r: RECT, c: u32, radius: i32) {
     let radius = if style::style().square() { 0 } else { radius };
     if radius <= 0 {
         return fill(dc, r, c);
     }
-    let mut g: *mut GpGraphics = null_mut();
-    if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
-        return fill(dc, r, c);
+    #[cfg(target_arch = "arm")]
+    {
+        let old_b = SelectObject(dc, GetStockObject(DC_BRUSH));
+        let old_p = SelectObject(dc, GetStockObject(NULL_PEN));
+        let old_c = SetDCBrushColor(dc, c);
+        RoundRect(dc, r.left, r.top, r.right + 1, r.bottom + 1, radius * 2, radius * 2);
+        SetDCBrushColor(dc, old_c);
+        SelectObject(dc, old_p);
+        SelectObject(dc, old_b);
+        return;
     }
-    GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
-    let mut path: *mut GpPath = null_mut();
-    GdipCreatePath(FillModeAlternate, &mut path);
-    let (x, y, w, h, d) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, (radius * 2) as f32);
-    GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
-    GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
-    GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
-    GdipClosePathFigure(path);
-    let mut b: *mut GpSolidFill = null_mut();
-    GdipCreateSolidFill(0xFF00_0000 | (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF), &mut b);
-    GdipFillPath(g, b as *mut GpBrush, path);
-    GdipDeleteBrush(b as *mut GpBrush);
-    GdipDeletePath(path);
-    GdipDeleteGraphics(g);
+    #[cfg(not(target_arch = "arm"))]
+    {
+        let mut g: *mut GpGraphics = null_mut();
+        if GdipCreateFromHDC(dc, &mut g) != 0 || g.is_null() {
+            return fill(dc, r, c);
+        }
+        GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+        let mut path: *mut GpPath = null_mut();
+        GdipCreatePath(FillModeAlternate, &mut path);
+        let (x, y, w, h, d) = (r.left as f32, r.top as f32, (r.right - r.left) as f32, (r.bottom - r.top) as f32, (radius * 2) as f32);
+        GdipAddPathArc(path, x, y, d, d, 180.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y, d, d, 270.0, 90.0);
+        GdipAddPathArc(path, x + w - d, y + h - d, d, d, 0.0, 90.0);
+        GdipAddPathArc(path, x, y + h - d, d, d, 90.0, 90.0);
+        GdipClosePathFigure(path);
+        let mut b: *mut GpSolidFill = null_mut();
+        GdipCreateSolidFill(0xFF00_0000 | (c & 0xFF) << 16 | (c & 0xFF00) | (c >> 16 & 0xFF), &mut b);
+        GdipFillPath(g, b as *mut GpBrush, path);
+        GdipDeleteBrush(b as *mut GpBrush);
+        GdipDeletePath(path);
+        GdipDeleteGraphics(g);
+    }
 }
 
 /// Text in `r` (DT_* flags; single line, vertically centred unless DT_WORDBREAK is given).

@@ -11,7 +11,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     ID2D1Bitmap, ID2D1Bitmap1, ID2D1DeviceContext, ID2D1SolidColorBrush,
     D2D1_ANTIALIAS_MODE_ALIASED, D2D1_INTERPOLATION_MODE_LINEAR,
-    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_ROUNDED_RECT,
 };
 use windows_sys::Win32::Graphics::Gdi::HDC;
 
@@ -34,7 +34,7 @@ impl SceneCache {
             bg: BitmapCache::new(4),
             faces: BitmapCache::new(512),
             rows: BitmapCache::new(1024),
-            chrome: BitmapCache::new(8),
+            chrome: BitmapCache::new(16),
             brush: None,
         }
     }
@@ -145,6 +145,80 @@ pub(crate) struct SceneCaption {
     pub(crate) active_bar: bool,
 }
 
+/// Lightweight GPU-cached floating overlay (Resize / Custom Live / GroupBar hint / Alphabet jump grid)
+/// painted once into `c.chrome` and drawn with instant GPU hover/focus rects and optional zoom scaling.
+pub(crate) struct SceneOverlay {
+    pub(crate) key: u64,
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) w: i32,
+    pub(crate) h: i32,
+    pub(crate) scale: f32,
+    pub(crate) hover_rect: Option<(i32, i32, i32, i32, u32, f32)>,
+    pub(crate) focus_rect: Option<(i32, i32, i32, i32, u32)>,
+}
+
+pub(super) unsafe fn draw_scene_overlay(
+    d2: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    ov: &SceneOverlay,
+    bmp: &ID2D1Bitmap1,
+    focus_stroke: f32,
+) {
+    let scaled = (ov.scale - 1.0).abs() > 0.001;
+    let rc = if scaled {
+        scaled_rect_around(ov.x, ov.y, ov.w, ov.h, ov.scale)
+    } else {
+        rect_f(ov.x, ov.y, ov.w, ov.h)
+    };
+    let interp = if scaled { D2D1_INTERPOLATION_MODE_LINEAR } else { D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR };
+    d2.DrawBitmap(bmp as &ID2D1Bitmap, Some(&rc), 1.0, interp, None, None);
+    if !scaled {
+        if let Some((hx, hy, hw, hh, col, alpha)) = ov.hover_rect {
+            if hw > 0 && hh > 0 && alpha > 0.005 {
+                let hr = rect_f(hx, hy, hw, hh);
+                brush.SetColor(&colorref_to_d2d(col, alpha));
+                d2.FillRectangle(&hr, brush);
+            }
+        }
+        if let Some((fx, fy, fw, fh, col)) = ov.focus_rect {
+            if fw > 0 && fh > 0 {
+                let fr = rect_f(fx, fy, fw, fh);
+                brush.SetColor(&colorref_to_d2d(col, 235.0 / 255.0));
+                d2.DrawRectangle(&fr, brush, focus_stroke.max(2.0), None);
+            }
+        }
+    }
+}
+
+pub(super) unsafe fn draw_foot_highlights(
+    d2: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    foot_hover: Option<(i32, i32, i32, i32, f32)>,
+    foot_focus: Option<(i32, i32, i32, i32)>,
+    focus_stroke: f32,
+) {
+    if let Some((hx, hy, hw, hh, rad)) = foot_hover {
+        if hw > 0 && hh > 0 {
+            let hr = rect_f(hx, hy, hw, hh);
+            brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 52.0 / 255.0 });
+            if rad > 0.5 {
+                let rr = D2D1_ROUNDED_RECT { rect: hr, radiusX: rad, radiusY: rad };
+                d2.FillRoundedRectangle(&rr, brush);
+            } else {
+                d2.FillRectangle(&hr, brush);
+            }
+        }
+    }
+    if let Some((fx, fy, fw, fh)) = foot_focus {
+        if fw > 0 && fh > 0 {
+            let fr = rect_f(fx, fy, fw, fh);
+            brush.SetColor(&D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 235.0 / 255.0 });
+            d2.DrawRectangle(&fr, brush, focus_stroke.max(2.0), None);
+        }
+    }
+}
+
 pub(crate) struct HomeScene {
     pub(crate) screen_w: i32,
     pub(crate) screen_h: i32,
@@ -154,6 +228,9 @@ pub(crate) struct HomeScene {
     pub(crate) bg_key: u64,
     pub(crate) head_key: u64,
     pub(crate) foot_key: u64,
+    pub(crate) foot_hover: Option<(i32, i32, i32, i32, f32)>,
+    pub(crate) foot_focus: Option<(i32, i32, i32, i32)>,
+    pub(crate) overlay: Option<SceneOverlay>,
     pub(crate) accent: u32,
     pub(crate) focus_stroke: f32,
     pub(crate) alpha_tiles: bool,
@@ -171,6 +248,7 @@ pub(crate) fn render_home(
     mut paint_tile: impl FnMut(usize, HDC, i32, i32),
     paint_head: impl FnMut(HDC, i32, i32),
     paint_foot: impl FnMut(HDC, i32, i32),
+    paint_overlay: impl FnMut(HDC, i32, i32),
 ) -> Result<(), String> {
     let w = scene.screen_w.max(1) as u32;
     let h = scene.screen_h.max(1) as u32;
@@ -179,7 +257,7 @@ pub(crate) fn render_home(
 
     let alpha_glass = presenter.is_alpha();
     let sel_badge_px = (scene.focus_stroke * 12.0).round().clamp(22.0, 34.0) as u32;
-    let (bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush) =
+    let (bg_bmp, head_bmp, foot_bmp, ov_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush) =
         SCENE_CACHE.with_borrow_mut(|c| -> Result<_, String> {
             let bg_bmp = if alpha_glass {
                 None
@@ -190,6 +268,15 @@ pub(crate) fn render_home(
             let foot_h = (scene.screen_h - scene.foot_top).max(1) as u32;
             let head_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.head_key, w, head_h, paint_head)?;
             let foot_bmp = c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, scene.foot_key, w, foot_h, paint_foot)?;
+            let ov_bmp = if let Some(ov) = &scene.overlay {
+                if ov.w > 0 && ov.h > 0 {
+                    Some(c.chrome.get_or_paint_overlay(&d2, &mut c.scratch, ov.key, ov.w as u32, ov.h as u32, paint_overlay)?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut cap_bmps = Vec::with_capacity(scene.captions.len());
             for cap in &scene.captions {
                 if cap.w <= 0 || cap.h <= 0 {
@@ -289,7 +376,7 @@ pub(crate) fn render_home(
                 None
             };
             let brush = c.brush(&d2, colorref_to_d2d(0x00FF_FFFF, 1.0))?;
-            Ok((bg_bmp, head_bmp, foot_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush))
+            Ok((bg_bmp, head_bmp, foot_bmp, ov_bmp, cap_bmps, tile_bmps, lifted_bmp, sel_badge_bmp, brush))
         })?;
 
     let screen_rc = rect_f(0, 0, scene.screen_w, scene.screen_h);
@@ -433,6 +520,10 @@ pub(crate) fn render_home(
         d2.PopAxisAlignedClip();
         d2.DrawBitmap(&head_bmp as &ID2D1Bitmap, Some(&head_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
         d2.DrawBitmap(&foot_bmp as &ID2D1Bitmap, Some(&foot_rc), 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
+        draw_foot_highlights(&d2, &brush, scene.foot_hover, scene.foot_focus, scene.focus_stroke);
+        if let (Some(ov), Some(bmp)) = (&scene.overlay, &ov_bmp) {
+            draw_scene_overlay(&d2, &brush, ov, bmp, scene.focus_stroke);
+        }
 
         if let Some((lq, bmp)) = &lifted_bmp {
             let rc = scaled_rect_around(lq.x, lq.y, lq.w, lq.h, lq.scale);

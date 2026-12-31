@@ -312,7 +312,7 @@ fn cell_ok(col: i32, row: i32, w: i32, h: i32, cols: i32) -> bool {
     if col < 0 || row < 0 || col + w > cols || row + h > MAX_SAVED_ROW {
         return false;
     }
-    (w == 1 && h == 1) || (col % 2 == 0 && row % 2 == 0)
+    (w == 1 && h == 1) || row % 2 == 0
 }
 
 fn occ_mark(occ: &mut Vec<[bool; 8]>, col: i32, row: i32, w: i32, h: i32) {
@@ -346,9 +346,9 @@ fn occ_free(occ: &[[bool; 8]], col: i32, row: i32, w: i32, h: i32) -> bool {
 /// First free cell slot below the fixed columns: row bands top to bottom, even columns for Medium/Wide/Large, any
 /// column for Small.
 fn first_free10(occ: &[[bool; 8]], cols: i32, w: i32, h: i32) -> (i32, i32) {
-    let step = if w == 1 && h == 1 { 1 } else { 2 };
-    for row in (0..).step_by(step) {
-        for col in (0..=(cols - w).max(0)).step_by(step) {
+    let rstep = if w == 1 && h == 1 { 1 } else { 2 };
+    for row in (0..).step_by(rstep) {
+        for col in 0..=(cols - w).max(0) {
             if occ_free(occ, col, row, w, h) {
                 return (col, row);
             }
@@ -1069,7 +1069,8 @@ fn gpu_hash_act10(a: Option<Act>) -> u64 {
 }
 
 unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act)>, Vec<Act>, usize)> {
-    use super::gpu::panel::{render_panel, PanelScene, PanelSprite, PanelViewport};
+    use super::gpu::panel::{render_panel_with_overlay, PanelScene, PanelSprite, PanelViewport};
+    use super::gpu::scene::SceneOverlay;
     use super::gpu::tiles::{hash_bytes, hash_words};
 
     let alpha_glass = super::host::alpha_gpu_steady();
@@ -1078,7 +1079,6 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
         || !d.query.is_empty()
         || cx.power
         || cx.user
-        || alphabet_open()
         || group_pick_active()
         || lifted().is_some()
         || OPEN.get()
@@ -1158,23 +1158,27 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
             if visible(r, tile_area) {
                 let idx = tile_items.len();
                 tile_items.push(Tile10Item::Tile(p.k, p.size));
-                let ipx = match p.size { TileSize::Small => sc(24), TileSize::Large => sc(48), _ => sc(36) };
+                let ipx = super::start::tile_icon_px(p.size);
                 let has_ic = !icon(&app.1, ipx).is_null();
                 let is_sel = sel_has(&Data::path_of(app));
                 let live_state = super::livetile::gpu_tile_state(app, p.size);
+                let (tw_px, th_px) = (r.right - r.left, r.bottom - r.top);
+                let logo_ok = super::custom::icon_override(&Data::path_of(app)).is_none()
+                    && super::livetile::lookup(app).uwp_aumid().is_some_and(|a| super::uwptile::logo_ready(a, tw_px, th_px));
+                let icon_col = (crate::opt(crate::Opt::StartTileIconColor) != 0) as u64;
                 let key = hash_words(&[
-                    102, p.k as u64, p.size as u64, has_ic as u64, t_glass as u64, t_names as u64,
+                    102, p.k as u64, p.size as u64, has_ic as u64, logo_ok as u64, icon_col, t_glass as u64, t_names as u64,
                     hash_bytes(0, app.0.as_bytes()), hash_bytes(0, Data::path_of(app).as_bytes()),
-                    (r.right - r.left) as u64, (r.bottom - r.top) as u64,
+                    tw_px as u64, th_px as u64,
                     pal().accent as u64, pal().bg as u64, pal().text as u64, tile_rad() as u64,
                     live_state, is_sel as u64, super::custom::rev(),
                 ]);
                 tile_sprites.push(PanelSprite {
-                    key, idx, x: r.left, y: r.top, w: r.right - r.left, h: r.bottom - r.top,
+                    key, idx, x: r.left, y: r.top, w: tw_px, h: th_px,
                     hover_alpha: if cx.over == Some(a) { 0.14 } else { 0.0 },
                     hover_color: hover_col, hover_rad: rad_px(tile_rad()),
                     focus_ring: focus_shown() && cx.focus == base + p.k,
-                    opaque: false,
+                    opaque: !t_glass && tile_rad() == 0,
                 });
                 push_clipped(&mut v, r, tile_area, a);
             }
@@ -1372,11 +1376,33 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
         ],
     };
 
+    let alpha_lay = if alphabet_open() {
+        Some(alphabet_layout(cx, rc(sc(RAIL), 0, sc(RAIL + LIST_W).min(cx.w), cx.h), d.apps.iter().map(|app| letter_of(&app.0)), &mut v, &mut focus))
+    } else {
+        None
+    };
+    let alpha_ov = alpha_lay.as_ref().map(|al| {
+        let pw = (al.panel.right - al.panel.left).max(1);
+        let ph = (al.panel.bottom - al.panel.top).max(1);
+        SceneOverlay {
+            key: hash_words(&[71, pw as u64, ph as u64, al.avail_mask, pal().bg as u64, pal().text as u64, pal().accent as u64]),
+            x: al.panel.left,
+            y: al.panel.top,
+            w: pw,
+            h: ph,
+            scale: al.zoom_scale,
+            hover_rect: al.hover_rect.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top, pal().text, 0.18)),
+            focus_rect: al.focus_rect.map(|r| (r.left, r.top, r.right - r.left, r.bottom - r.top, pal().accent)),
+        }
+    });
+    let alpha_cols = alpha_lay.as_ref().map_or(1, |al| al.cols);
+
     let clean_cx = Ctx { w: cx.w, h: cx.h, view: cx.view, focus: usize::MAX, power: false, user: false, over: None, confirm: 0, note: String::new() };
     let res = super::host::with_gpu(|p| {
-        render_panel(
+        render_panel_with_overlay(
             p,
             &scene,
+            alpha_ov.as_ref(),
             |sdc, sw, sh| {
                 let _g = super::host::host_begin_paint_g(sdc);
                 if !alpha_glass {
@@ -1445,13 +1471,19 @@ unsafe fn try_gpu_paint(cx: &Ctx, d: &Data, f: &Fonts) -> Option<(Vec<(RECT, Act
                     }
                 }
             },
+            |sdc, _, _| {
+                if let Some(ref al) = alpha_lay {
+                    let _g = super::host::host_begin_paint_g(sdc);
+                    paint_alphabet_static(sdc, f, al);
+                }
+            },
         )
     });
 
     match res {
         Some(Ok(())) => {
             super::host::mark_gpu_frame_presented();
-            Some((v, focus, 1))
+            Some((v, focus, alpha_cols))
         }
         Some(Err(e)) => {
             open_trace(&format!("gpu-start10-error {e} fallback=gdi"));

@@ -29,6 +29,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::*,
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer},
         System::{
             Com::*,
             DataExchange::COPYDATASTRUCT,
@@ -157,7 +158,66 @@ fn skipped() -> bool {
     std::fs::read_to_string(data_dir().join("picker-skip.txt")).is_ok_and(|t| t.lines().any(|l| l.trim().to_lowercase() == me))
 }
 
+/// True when hosted inside an AppContainer (UWP / WinRT sandbox).
+fn is_app_container() -> bool {
+    unsafe {
+        let mut tok = HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut is_ac = 0u32;
+        let mut ret = 0u32;
+        let ok = GetTokenInformation(
+            tok,
+            TokenIsAppContainer,
+            Some(&mut is_ac as *mut u32 as *mut c_void),
+            std::mem::size_of::<u32>() as u32,
+            &mut ret,
+        )
+        .is_ok();
+        let _ = CloseHandle(tok);
+        ok && is_ac != 0
+    }
+}
+
+/// Windows UWP/WinRT picker hosts & shell brokers expect internal COM interfaces and brokered
+/// StorageFile capabilities that only `comdlg32.dll`'s genuine class provides.
+fn is_uwp_or_broker_host() -> bool {
+    matches!(
+        exe_name().to_ascii_lowercase().as_str(),
+        "pickerhost.exe"
+            | "runtimebroker.exe"
+            | "applicationframehost.exe"
+            | "wwahost.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchapp.exe"
+            | "searchui.exe"
+            | "searchhost.exe"
+            | "lockapp.exe"
+            | "dllhost.exe"
+            | "explorer.exe"
+    )
+}
+
+fn passthrough_real_com() -> bool {
+    is_app_container() || is_uwp_or_broker_host() || skipped()
+}
+
 type Dgco = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+
+/// Forwards directly to `comdlg32.dll`'s own `DllGetClassObject` (bypassing our TreatAs wrapper).
+unsafe fn real_class_object(save: bool, riid: *const GUID, ppv: *mut *mut c_void) -> HRESULT {
+    let Ok(m) = LoadLibraryW(w!("comdlg32.dll")) else {
+        return E_FAIL;
+    };
+    let Some(p) = GetProcAddress(m, s!("DllGetClassObject")) else {
+        return E_FAIL;
+    };
+    let f: Dgco = std::mem::transmute(p);
+    let clsid = if save { FileSaveDialog } else { FileOpenDialog };
+    f(&clsid, riid, ppv)
+}
 
 /// Windows' own dialog, made by comdlg32 itself (the registry would hand out ours again).
 fn real_dialog(save: bool) -> Option<IFileDialog> {
@@ -1360,6 +1420,9 @@ pub unsafe extern "system" fn DllGetClassObject(rclsid: *const GUID, riid: *cons
         } else {
             return CLASS_E_CLASSNOTAVAILABLE;
         };
+        if passthrough_real_com() {
+            return real_class_object(save, riid, ppv);
+        }
         let f: IClassFactory = Factory { save }.into();
         f.query(riid, ppv)
     });

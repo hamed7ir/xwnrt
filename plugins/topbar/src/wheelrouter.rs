@@ -121,7 +121,7 @@ unsafe extern "system" fn ll_wheel(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT
             }
             return CallNextHookEx(null_mut(), code, wp, lp);
         }
-        if !crate::charms::settings::modal() {
+        if !(crate::charms::settings::modal() || crate::charms::switcher_modal()) {
             let ms = &*(lp as *const MSLLHOOKSTRUCT);
             let pt: POINT = ms.pt;
             let under = WindowFromPoint(pt);
