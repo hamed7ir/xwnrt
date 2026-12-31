@@ -1,5 +1,7 @@
 # xwnrt
 
+![xwnrt 0.9.1 poster with a Surface 2 photograph, fullscreen Start, Charms and the optional file picker](docs/branding/xwnrt-0.9.1.webp)
+
 xwnrt is a Rust shell replacement built on [WinRust](https://github.com/Lemxy/WinRust). It brings a Windows 8.1-inspired fullscreen Start screen, WinRT/UWP live tiles, Charms and an edge AppSwitcher to **Windows 11 x64** and **Windows 10 ARM32 Build 15035**.
 
 ## What you get
